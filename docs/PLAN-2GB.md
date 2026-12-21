@@ -52,6 +52,20 @@ What Maya's own sources and documents say (commit `51748ca`, v1.2.35):
   - Maya's design document still calls Pascal "compile-checked only (plan: experimental)"
     ([GPU_DESIGN.md](../docs/qwen4moe/GPU_DESIGN.md), item 12), and its README says Pascal is "experimental, not
     validated yet".
+- **Upstream Pascal work already in this fork's base** (`51748ca`; read from upstream's git history, since the pull
+  request pages could not be read from here):
+  - **#1685** (commit `4e46a8b7`, 12 December 2026), "qwen4moe: allow Pascal-only GPUs (sm_60/61) in setup and
+    catalog". Before it, `maya.py` refused Qwen4 below `sm_70` and ran a Pascal-only machine on the CPU, although
+    `cmake/qwen4moe.cmake` already built the Pascal kernels. Since it, `qwen4_min_cc()` allows `sm_60`/`sm_61` when no
+    Volta or newer card is present. So on the ML350, Maya's setup takes the GTX 1050 for Qwen4 instead of falling back to
+    the CPU. Changed: `maya.py`, `serve/model_pull.py` and their tests; no kernel or engine code.
+  - **#1919** (commit `af974528` by Orly Andico, 19 December 2026), "nemochonk: keep nc_wait_flag's spin loop on
+    Pascal (TP all-reduce never waited)". It is in the **Mistral 5 Nano** engine (`src/nemochonk/gpu/nc_gpu_backend.cu`,
+    6 lines), for a model split across two cards (reported on 2× Tesla P40). On `sm_61`, `ptxas` deleted a spin loop
+    whose flag load was `ld.global.cv`, so the all-reduce did not wait and wrote different garbage on every run. The fix
+    uses `ld.volatile.global.u32` below `sm_70`. **It does not touch the Qwen4 engine and does not do any of M0.**
+    It is a warning for this port: a search of `src/qwen4moe/` found no `ld.global.cv` loads, but any wait on a flag
+    that this fork adds for Pascal must use a load that `ptxas` keeps.
 - **What a small card gets today** (from [QWEN4.md](../docs/QWEN4.md), [FITQ.md](../docs/qwen4moe/FITQ.md) and
   [SWITCHES.md](../docs/qwen4moe/SWITCHES.md)):
   - routed experts that do not fit in VRAM are held in RAM and computed on the host by the **CPU lane**
@@ -130,7 +144,7 @@ cache, the fork's lock. Results go into this fork's own `docs/BENCH-2GB.md`, not
 
 | | Scope | Done when |
 |---|---|---|
-| M0 | **Build and baseline on the GTX 1050.** `maya-qwen4moe` built with CUDA 12.4 for `61-real` (Maya's Pascal-only path). Maya's CUDA tests that run on a single card, plus the CPU suite (M1–M7 drivers). Each Qwen4 file started as is, recording what Maya does: the plan it prints, or the error and its numbers. Maya's fixed VRAM measured with the tiny model: context, scratch, graphs | built; every test result recorded with its reason; the gap in MiB known for each file |
+| M0 | **Build and baseline on the GTX 1050.** Not done by upstream: #1685 only lets the setup choose a Pascal-only card for Qwen4, and #1919 is in another engine ("Where Maya stands"). `maya-qwen4moe` built with CUDA 12.4 for `61-real` (Maya's Pascal-only path). Maya's CUDA tests that run on a single card, plus the CPU suite (M1–M7 drivers). Each Qwen4 file started as is, recording what Maya does: the plan it prints, or the error and its numbers. Maya's fixed VRAM measured with the tiny model: context, scratch, graphs | built; every test result recorded with its reason; the gap in MiB known for each file |
 | M1 | **The head on the CPU, in part.** A host shard of the output head in the planner and the head step, computed by the CPU in canonical arithmetic, overlapped with the card's rows. Routed experts all on the CPU, KV pages in RAM | UD-IQ2_XS loads on the 2 GB card with no hand-picked flags; p2's 128 greedy tokens equal llama.cpp's reference (`m5/ref-p2.ids`), as 2gbVramStrata's M5 reached; `--repeatable` gives the same tokens as Maya's CPU backend |
 | M2 | **The 2 GB profile.** On a card under 3 GiB the engine picks its settings itself: head split, experts on the CPU, the KV window, prompt chunk and decode scratch sized to the free VRAM | `maya-qwen4moe --model M` with no flags fits and decodes p1–p3; speed measured against 2gbVramStrata's Qwen4 UD-IQ2_XS without the draft (19.0 tok/s) |
 | M3 | **Dense requantized at load.** Q8_0/BF16 dense matrices to Q5_K (or what the device decodes best on Pascal), for UD-Q2_K_XL and UD-Q3_K_XL | each fits; KL against llama.cpp's own file on the 14,000-token corpus of 2gbVramStrata's M4; the quality gate (22 prompts × 3) no worse than the file unrequantized on the CPU backend |
@@ -167,6 +181,11 @@ the test plan, nothing runs on it while the current performance tests are runnin
   [docs/qwen4moe/SWITCHES.md](https://github.com/mw00/project-maya/blob/main/docs/qwen4moe/SWITCHES.md),
   `src/qwen4moe/q4_dev_weights.{h,cpp}`, `src/qwen4moe/q4_dev_backend.cpp`, `src/qwen4moe/q4_dev_lane.h`,
   `cmake/qwen4moe.cmake`, `maya.py`.
+- Upstream commits, read from its git history: #1685
+  ([4e46a8b7](https://github.com/mw00/project-maya/commit/4e46a8b7)) and #1919
+  ([af974528](https://github.com/mw00/project-maya/commit/af974528), the pull request's head; its change reached `main`
+  in another commit), with the pull requests at https://github.com/mw00/project-maya/pull/1685 and
+  https://github.com/mw00/project-maya/pull/1919.
 - 2gbVramStrata, branch `planner-2gb`:
   [docs/PLAN-2GB.md](https://github.com/mullasci/2gbVramStrata/blob/planner-2gb/docs/PLAN-2GB.md),
   [docs/BENCH-2GB.md](https://github.com/mullasci/2gbVramStrata/blob/planner-2gb/docs/BENCH-2GB.md).
