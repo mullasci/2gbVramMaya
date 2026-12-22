@@ -1,6 +1,12 @@
 # 2gbVramMaya: the plan for a 2 GB card
 
-Draft for approval, 21 December 2026. No code has been changed yet.
+Draft for approval, 21 December 2026; decisions of 22 December recorded. No code has been changed yet.
+
+**Decided on 22 December 2026:**
+- **Model files:** GGUF only. FITQ is out of scope for the time being.
+- **First model:** Qwen4-35B-A3B UD-IQ2_XS.
+- **Upstream:** every change is shaped so it can be offered to Maya upstream as a pull request
+  ("Shaped for upstream", below).
 
 This fork takes Project Maya's Qwen4 engine, `maya-qwen4moe`, down to the card of the ML350: Qwen4-35B-A3B on a
 **2 GB** GeForce GTX 1050. It is the same goal as `mullasci/2gbVramStrata` (branch `planner-2gb`), on Maya's engine
@@ -37,8 +43,15 @@ Maya's Qwen4 engine (`src/qwen4moe/`, `tests/qwen4moe/`, `tools/qwen4/`, `docs/q
 3. not state or imply that this fork's authors wrote Maya's parts, and not use "Project Maya" or "Peasant Smith" to
    promote the fork beyond that notice.
 
-Code or ideas taken from 2gbVramStrata are under its MIT licence (and Strata's): its copyright notice goes with any
-code copied from it.
+**No code is copied from 2gbVramStrata, Strata or llama.cpp.** Maya's CONTRIBUTING.md accepts only original work
+written for Maya: "Do not port code from another inference engine carrying a third-party licence or copyright
+obligation". So 2gbVramStrata gives this fork its ideas and its measurements, never its code.
+
+**What contributing upstream grants.** A pull request that changes a file in the engine's paths licenses that
+contribution under the Project Maya Attribution License 1.0. It also grants Peasant Smith "a perpetual, worldwide,
+non-exclusive, royalty-free, irrevocable licence to use, modify, sublicense and relicense the contribution under any
+terms" ([CONTRIBUTING.md](../CONTRIBUTING.md#qwen4-engine-contributions)). That applies to each pull request this fork
+opens upstream, automatically.
 
 ## Where Maya stands on a small Pascal card
 
@@ -91,7 +104,7 @@ say"). They are the same files Maya reads. The FITQ figure is Maya's own ([FITQ.
 | Qwen4 UD-IQ2_XS | 1,492 MiB | 398 MiB (Q6_K) | 1,890 MiB | about 1,832 MiB |
 | Qwen4 UD-Q2_K_XL | 1,607 MiB | 398 MiB | 2,005 MiB | about 1,832 MiB |
 | Qwen4 UD-Q3_K_XL | 1,922 MiB | 398 MiB | 2,320 MiB | about 1,832 MiB |
-| Qwen4 FITQ-4.0bpw | "without the routed experts: 2.6 GB" | | 2.6 GB | about 1,832 MiB |
+| Qwen4 FITQ-4.0bpw (out of scope for now) | "without the routed experts: 2.6 GB" | | 2.6 GB | about 1,832 MiB |
 
 The budget is 2gbVramStrata's measured one: 1,992 MiB seen by CUDA, less 96 MiB for contexts and 64 MiB of reserve.
 Maya's own fixed needs (its CUDA context, scratch, decode graphs, KV window) are not known yet; M0 measures them.
@@ -124,17 +137,56 @@ What Maya needs for that, and what it already has:
 | KV pages in RAM | `MAYA_Q4_GPU_KV_RAM=1`, pages read in place by the GPU | measure on Pascal over PCIe 3.0; a window on the card if reading in place is too slow (2gbVramStrata keeps 4,096 positions on the card) |
 | Embedding and n-gram table on the host | yes | none |
 | **Head rows on the CPU** | the head can be split across GPUs (`run_sharded_head`), not onto the host | **new:** a host shard of the head, computed by a CPU path in the lane's canonical arithmetic, so `--repeatable` keeps its promise |
-| **Dense requantized at load** | BF16 → 8-bit at load exists (`dense8`); no Q8_0 → Q5_K | **new:** requantize Q8_0/BF16 dense matrices to a K-quant the device decodes, behind a KL check and the quality gate |
-| **A 2 GB profile** | Pascal tunings for 8 GB cards | **new:** on a card under 3 GiB, choose the settings above by themselves, as 2gbVramStrata's `small_card_settings()` does |
+| **Dense requantized at load** | BF16 → 8-bit at load exists (`dense8`); no Q8_0 → Q5_K | **new:** requantize Q8_0/BF16 dense matrices to a K-quant the device decodes, behind a KL check and the quality gate. It changes the answers, so it is an opt-in `MAYA_*` setting, off by default |
+| **A 2 GB profile** | Pascal tunings for 8 GB cards | **new:** on a card where Maya today refuses the model, choose the settings above by themselves, as 2gbVramStrata's `small_card_settings()` does. Cards that work today keep their settings and answers |
 | Dense layers on the CPU | no: a layer that does not fit is refused | only if the steps above are not enough (not needed by 2gbVramStrata) |
 
 **Rules for every change:**
 - Keep `--repeatable`'s promise: the same tokens on every backend and machine. Any new CPU path uses the canonical
   arithmetic of `q4_dev_lane.h`.
 - Keep every change behind the small-card profile or an option, so other cards behave exactly as upstream. That keeps
-  the fork easy to rebase on Maya's frequent releases.
+  the fork easy to rebase on Maya's frequent releases, and it is what upstream asks (next section).
 - Maya's test suite stays green. The M1–M7 drivers of the test plan (`maya-qwen4-cpu-test-plan.md`, section 7b) run
   it, plus Maya's CUDA tests on the GTX 1050 from M0 on.
+
+## Shaped for upstream
+
+Each change follows Maya's [CONTRIBUTING.md](../CONTRIBUTING.md) and its pull request template
+(`.github/PULL_REQUEST_TEMPLATE.md`):
+
+- **One topic per pull request, based on upstream `main`.** The fork's branch `planner-2gb` holds the work in progress
+  and this plan; each pull request is cut from upstream `main` and carries only its own topic.
+- **Original work only.** See "The licence", above.
+- **Default parity:**
+  - Cards that work today keep their answers and defaults.
+  - A change that reproduces the same bits (the head's host rows, in the CPU lane's canonical arithmetic) can work on
+    its own where Maya today refuses the model.
+  - A change that alters answers (dense requantization at load) is an opt-in `MAYA_*` environment variable, off by
+    default.
+- **Settings documented:** every new setting gets a row in `docs/SETTINGS.md` (and `docs/FLAGS.md` for a new flag),
+  is listed in `docs/qwen4moe/SWITCHES.md` as Maya does for its Qwen4 switches, and is claimed in
+  `docs/qwen4moe/PARITY.md` (`tools/qwen4/parity_inventory.py --check` must pass).
+- **Tests with each change:** new code is covered by Maya's own kinds of tests: the CPU-emulated GPU tests
+  (`tests/qwen4moe/gpu/`), the CPU tests (`q4_test_*`) and the serve contract. CI (`tests.yml`) must pass; the M1–M7
+  drivers run the same suite on the ML350.
+- **Measured before and after** on the GTX 1050 with the same harness, the numbers in the pull request's description,
+  and whether the output changes said plainly.
+- **Backend coverage, as the template asks:** NVIDIA CUDA implemented and tested (on `sm_61`); CPU marked where the
+  CPU lane changes; AMD HIP, Intel Arc SYCL and Apple Metal marked "Needs maintainer coverage (no hardware)", or the
+  feature gated with an explicit message on those backends.
+- **The fork's own text stays in the fork:** this plan, the benchmark report and the fork's README notice are not part
+  of any upstream pull request.
+
+The pull requests, in order (each also lands on `planner-2gb`):
+
+| # | Topic | Milestone | Answers on cards that work today |
+|---|---|---|---|
+| 1 | The output head's rows on the host: a host shard in the weight plan and the head step, computed in the CPU lane's canonical arithmetic | M1 | unchanged (the shard is used only when the head does not fit) |
+| 2 | A small-card profile: the settings chosen on a card where the model does not fit today | M2 | unchanged |
+| 3 | Dense matrices requantized at load, opt-in (`MAYA_*`, off by default) | M3 | unchanged unless set |
+| 4 | Pascal decode products and CPU-lane AVX2 kernels | M4 | unchanged bits under `--repeatable`; speed only |
+| 5 | Prompt chunks and the KV window sized for a small card; the indexer within 48 KB of shared memory | M5 | unchanged |
+| 6 | MTP drafting with the head's rows split | M6 | unchanged |
 
 ## Milestones
 
@@ -147,8 +199,8 @@ cache, the fork's lock. Results go into this fork's own `docs/BENCH-2GB.md`, not
 | M0 | **Build and baseline on the GTX 1050.** Not done by upstream: #1685 only lets the setup choose a Pascal-only card for Qwen4, and #1919 is in another engine ("Where Maya stands"). `maya-qwen4moe` built with CUDA 12.4 for `61-real` (Maya's Pascal-only path). Maya's CUDA tests that run on a single card, plus the CPU suite (M1–M7 drivers). Each Qwen4 file started as is, recording what Maya does: the plan it prints, or the error and its numbers. Maya's fixed VRAM measured with the tiny model: context, scratch, graphs | built; every test result recorded with its reason; the gap in MiB known for each file |
 | M1 | **The head on the CPU, in part.** A host shard of the output head in the planner and the head step, computed by the CPU in canonical arithmetic, overlapped with the card's rows. Routed experts all on the CPU, KV pages in RAM | UD-IQ2_XS loads on the 2 GB card with no hand-picked flags; p2's 128 greedy tokens equal llama.cpp's reference (`m5/ref-p2.ids`), as 2gbVramStrata's M5 reached; `--repeatable` gives the same tokens as Maya's CPU backend |
 | M2 | **The 2 GB profile.** On a card under 3 GiB the engine picks its settings itself: head split, experts on the CPU, the KV window, prompt chunk and decode scratch sized to the free VRAM | `maya-qwen4moe --model M` with no flags fits and decodes p1–p3; speed measured against 2gbVramStrata's Qwen4 UD-IQ2_XS without the draft (19.0 tok/s) |
-| M3 | **Dense requantized at load.** Q8_0/BF16 dense matrices to Q5_K (or what the device decodes best on Pascal), for UD-Q2_K_XL and UD-Q3_K_XL | each fits; KL against llama.cpp's own file on the 14,000-token corpus of 2gbVramStrata's M4; the quality gate (22 prompts × 3) no worse than the file unrequantized on the CPU backend |
-| M4 | **Pascal products and the CPU path.** Profile a token. If the card's dense products read well under its bandwidth, port the idea of 2gbVramStrata's M3 Pascal matrix-vector products (a warp a row) into `q4g_p4.cu`. Tune the CPU lane's IQ/K-quant kernels for AVX2 on this Xeon | decode faster than M2 by a measured amount, the tokens unchanged under `--repeatable` |
+| M3 | **Dense requantized at load, opt-in.** Q8_0/BF16 dense matrices to Q5_K (or what the device decodes best on Pascal), behind a `MAYA_*` setting off by default, for UD-Q2_K_XL and UD-Q3_K_XL | each fits; KL against llama.cpp's own file on the 14,000-token corpus of 2gbVramStrata's M4; the quality gate (22 prompts × 3) no worse than the file unrequantized on the CPU backend |
+| M4 | **Pascal products and the CPU path.** Profile a token. If the card's dense products read well under its bandwidth, write Pascal matrix-vector products for `q4g_p4.cu`, clean-room: 2gbVramStrata's M3 measured that a warp a row reads the large matrices at 90–103 GB/s on this card, and that measurement is the reference, not its code. Tune the CPU lane's IQ/K-quant kernels for AVX2 on this Xeon | decode faster than M2 by a measured amount, the tokens unchanged under `--repeatable` |
 | M5 | **Prompts and long contexts.** Prompt chunks sized for 2 GB; the KV in RAM with a window on the card; Qwen4's sparse-attention indexer within Pascal's 48 KB of shared memory a block; prompts of 32K, 64K and 120K tokens | the long prompts of 2gbVramStrata's M5 read, with the hidden password found in every run; prompt and decode rates recorded beside 2gbVramStrata's (49.6 / 45.1 / 39.0 tok/s prompt reads) |
 | M6 | **MTP drafting on 2 GB.** The MTP block's dense part on the card, its head rows split like the trunk's | drafts accepted; with drafting, the tokens equal plain greedy decoding's; speed against 2gbVramStrata's M6 (UD-IQ2_XS 20.3 / 23.1 / 21.6 tok/s) |
 | A | **The agentic tests** of 2gbVramStrata (A1–F1), against Maya's server | each run; results in this fork's `docs/BENCH-2GB.md` |
@@ -162,18 +214,20 @@ cache, the fork's lock. Results go into this fork's own `docs/BENCH-2GB.md`, not
 **What needs the ML350:** every build for `sm_61` that is measured, every timed run, every test on the card. As with
 the test plan, nothing runs on it while the current performance tests are running.
 
-## Open questions for you
+## Decisions
 
-1. **The first model file:** UD-IQ2_XS (the closest to fitting, and 2gbVramStrata's first) or another?
-2. **FITQ:** Maya's own quant runs its products in 8-bit integers. Pascal has `dp4a` but no tensor cores, and FITQ's
-   trunk is 2.6 GB. Should FITQ be in scope, or GGUF only?
-3. **Upstream:** should the changes be shaped so they could be offered to Maya upstream (small, optional, tested),
-   or only for this fork?
-4. **The fork's layout:** work on a branch `planner-2gb`, as in 2gbVramStrata, with this plan as `docs/PLAN-2GB.md`?
+| Question | Decision (22 December 2026) |
+|---|---|
+| The first model file | UD-IQ2_XS |
+| FITQ | out of scope for the time being; GGUF only |
+| Upstream | every change shaped for an upstream pull request |
+| Still open | approval of this plan as a whole; whether to open an issue upstream before the first pull request, to agree the small-card design with Maya's maintainers |
 
 ## Sources
 
 - Project Maya at `51748ca`, written by its own authors: [README](https://github.com/mw00/project-maya/blob/main/README.md),
+  [CONTRIBUTING.md](https://github.com/mw00/project-maya/blob/main/CONTRIBUTING.md),
+  [the pull request template](https://github.com/mw00/project-maya/blob/main/.github/PULL_REQUEST_TEMPLATE.md),
   [LICENSES.md](https://github.com/mw00/project-maya/blob/main/LICENSES.md),
   [docs/QWEN4.md](https://github.com/mw00/project-maya/blob/main/docs/QWEN4.md),
   [docs/qwen4moe/FITQ.md](https://github.com/mw00/project-maya/blob/main/docs/qwen4moe/FITQ.md),
