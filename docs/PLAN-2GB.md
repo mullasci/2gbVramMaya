@@ -1,6 +1,6 @@
 # 2gbVramMaya: the plan for a 2 GB card
 
-Draft for approval, 21 December 2026; decisions of 22 December recorded. No code has been changed yet.
+**Approved on 22 December 2026.** No code has been changed yet.
 
 **Decided on 22 December 2026:**
 - **Model files:** GGUF only. FITQ is out of scope for the time being.
@@ -221,7 +221,9 @@ the test plan, nothing runs on it while the current performance tests are runnin
 | The first model file | UD-IQ2_XS |
 | FITQ | out of scope for the time being; GGUF only |
 | Upstream | every change shaped for an upstream pull request |
-| Still open | approval of this plan as a whole; whether to open an issue upstream before the first pull request, to agree the small-card design with Maya's maintainers |
+| This plan | approved |
+| Upstream issue | an issue first, to agree the small-card design with Maya's maintainers: drafted for review, not yet filed |
+| Pull requests | none is opened until explicitly instructed |
 
 ## Sources
 
