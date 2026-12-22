@@ -1,6 +1,7 @@
 # 2gbVramMaya: the plan for a 2 GB card
 
-**Approved on 22 December 2026.** No code has been changed yet.
+**Approved on 22 December 2026.** No engine code has been changed yet. **M0's driver ran on the ML350 on 22 December
+2026** ([M0's results](#m0s-results)); the CPU suite that M0 also asks for has not been run.
 
 **Decided on 22 December 2026:**
 - **Model files:** GGUF only. FITQ is out of scope for the time being.
@@ -107,7 +108,8 @@ say"). They are the same files Maya reads. The FITQ figure is Maya's own ([FITQ.
 | Qwen4 FITQ-4.0bpw (out of scope for now) | "without the routed experts: 2.6 GB" | | 2.6 GB | about 1,832 MiB |
 
 The budget is 2gbVramStrata's measured one: 1,992 MiB seen by CUDA, less 96 MiB for contexts and 64 MiB of reserve.
-Maya's own fixed needs (its CUDA context, scratch, decode graphs, KV window) are not known yet; M0 measures them.
+M0 has since measured Maya's own: 1,815 MiB with the same 64 MiB of reserve, and 1,367 MiB with Maya's default reserve of
+512 MiB. The state, scratch and KV pages come out of that too ([M0's results](#m0s-results)).
 
 **So no Qwen4 file fits under Maya's current rules, before a single byte of scratch.** 2gbVramStrata faced the same
 sizes and solved them by placing:
@@ -190,6 +192,8 @@ The pull requests, in order (each also lands on `planner-2gb`):
 
 ## Milestones
 
+**Status:** M0's driver complete, its CPU suite still to run; M1 to M6 and A not started.
+
 The same shape as 2gbVramStrata's. "Done when" uses its measured numbers as **reference points**, not as predictions
 for Maya. Every measurement is on the ML350, under the same rules as `BENCH-2GB.md`: clocks set, 3 runs, warm page
 cache, the fork's lock. Results go into this fork's own `docs/BENCH-2GB.md`, not into 2gbVramStrata's.
@@ -197,7 +201,7 @@ cache, the fork's lock. Results go into this fork's own `docs/BENCH-2GB.md`, not
 | | Scope | Done when |
 |---|---|---|
 | M0 | **Build and baseline on the GTX 1050.** Not done by upstream: #1685 only lets the setup choose a Pascal-only card for Qwen4, and #1919 is in another engine ("Where Maya stands"). `maya-qwen4moe` built with CUDA 12.4 for `61-real` (Maya's Pascal-only path). Maya's CUDA tests that run on a single card, plus the CPU suite (M1–M7 drivers). Each Qwen4 file started as is, recording what Maya does: the plan it prints, or the error and its numbers. Maya's fixed VRAM measured with the tiny model: context, scratch, graphs | built; every test result recorded with its reason; the gap in MiB known for each file. Driver: `bench/2gb/drivers/m0.sh` (waits until the server is free, then runs) |
-| M1 | **The head on the CPU, in part.** A host shard of the output head in the planner and the head step, computed by the CPU in canonical arithmetic, overlapped with the card's rows. Routed experts all on the CPU, KV pages in RAM | UD-IQ2_XS loads on the 2 GB card with no hand-picked flags; p2's 128 greedy tokens equal llama.cpp's reference (`m5/ref-p2.ids`), as 2gbVramStrata's M5 reached; `--repeatable` gives the same tokens as Maya's CPU backend |
+| M1 | **The head on the CPU, in part.** A host shard of the output head in the planner and the head step, computed by the CPU in canonical arithmetic, overlapped with the card's rows. Routed experts all on the CPU, KV pages in RAM | UD-IQ2_XS loads on the 2 GB card with no hand-picked flags; p2's 128 greedy tokens equal llama.cpp's reference (`m5/ref-p2.ids`), as 2gbVramStrata's M5 reached; `--repeatable` gives the same tokens as Maya's CPU backend (tokens, not logit bits: see [M0's results](#m0s-results)) |
 | M2 | **The 2 GB profile.** On a card under 3 GiB the engine picks its settings itself: head split, experts on the CPU, the KV window, prompt chunk and decode scratch sized to the free VRAM | `maya-qwen4moe --model M` with no flags fits and decodes p1–p3; speed measured against 2gbVramStrata's Qwen4 UD-IQ2_XS without the draft (19.0 tok/s) |
 | M3 | **Dense requantized at load, opt-in.** Q8_0/BF16 dense matrices to Q5_K (or what the device decodes best on Pascal), behind a `MAYA_*` setting off by default, for UD-Q2_K_XL and UD-Q3_K_XL | each fits; KL against llama.cpp's own file on the 14,000-token corpus of 2gbVramStrata's M4; the quality gate (22 prompts × 3) no worse than the file unrequantized on the CPU backend |
 | M4 | **Pascal products and the CPU path.** Profile a token. If the card's dense products read well under its bandwidth, write Pascal matrix-vector products for `q4g_p4.cu`, clean-room: 2gbVramStrata's M3 measured that a warp a row reads the large matrices at 90–103 GB/s on this card, and that measurement is the reference, not its code. Tune the CPU lane's IQ/K-quant kernels for AVX2 on this Xeon | decode faster than M2 by a measured amount, the tokens unchanged under `--repeatable` |
@@ -213,6 +217,75 @@ cache, the fork's lock. Results go into this fork's own `docs/BENCH-2GB.md`, not
 
 **What needs the ML350:** every build for `sm_61` that is measured, every timed run, every test on the card. As with
 the test plan, nothing runs on it while the current performance tests are running.
+
+## M0's results
+
+Run on the ML350 on 22 December 2026, 22:26 to 22:36, at commit `c0d98553` (Maya 1.2.35), with nvcc 12.4.131 and g++ 13.4.
+Results on the server: `~/maya-bench/results/M0/20261222-221725`, status `COMPLETE` with one failed build step. An earlier
+attempt that day built nothing: nvcc 12.4 does not take g++ 15, which `c0d98553` works around.
+
+**Build.** `maya-qwen4moe` is built for `sm_61` with its CUDA backend. The failed step is Maya's kernel lint, a style rule on
+`q4g_fitq.cu:1142` (FITQ, out of scope).
+
+**Tests.** 63 passed, 0 failed, 0 skipped as a whole. What that does and does not cover:
+- Five of the 63 are the CUDA tests: `q4_test_kvarn_gpu`, `q4_test_packed_attn`, `q4_gpu_test_dec_multi_device`,
+  `q4_gpu_test_twice_small` (FITQ models only) and `q4_gpu_test_row_top_device`.
+- The CPU-emulated kernel tests (`q4_gpu_test_*_w16/32/64`) were **not** run: Maya's CI script builds with
+  `Q4_BUILD_EMU_TESTS=OFF`. `m0.sh`'s header says they are included; they are not.
+- 20 comparisons inside `q4_test_oracle` skipped, for want of the quantized tiny models (`LLAMA_QUANTIZE` not set).
+- **Still to run for M0:** the CPU suite (drivers M1–M7).
+
+**Every Qwen4 file is refused at start**, before any weight is loaded, so there is no speed and no token to compare yet.
+With `--ctx 4096` and Maya's defaults, in MiB:
+
+| Model file | Available | State, scratch, KV | Weights besides the routed experts | Short by |
+|---|---:|---:|---:|---:|
+| UD-IQ2_XS | 1,367 | 615 | 1,895 | **1,143** |
+| UD-Q2_K_XL | 1,367 | 615 | 2,010 | **1,258** |
+| UD-Q3_K_XL | 1,367 | 615 | 2,325 | **1,573** |
+| UD-Q4_K_M | 1,367 | 615 | 2,442 | **1,690** |
+
+These are the engine's own planned figures, from its refusal.
+
+**Where the memory goes** (UD-IQ2_XS, one setting changed at a time):
+
+| Item | MiB | From |
+|---|---:|---|
+| CUDA context | about 98 | the card's peak use in a refused start |
+| Maya's default reserve | 512 | `vram_reserve` in `q4_dev.h`; `--reserve-gb 0.0625` makes it 64 |
+| KV pages at 4,096 positions | 83 | `MAYA_Q4_GPU_KV_RAM=1`: 615 to 532 |
+| Prompt scratch, chunk of 512 against 32 | 313 | `--prefill-chunk`: 512 needs 615 in all, 256 needs 464, 128 needs 388, 32 needs 302 |
+| Context from 4,096 to 131,072, KV in RAM | 315 | 532 to 847 |
+
+The tiny model runs on the card, with a peak of 104 MiB over idle, context included. Its decode graphs were not measured
+separately, and memory was sampled only every 100 ms. The driver's host memory figure (0 MiB) is not valid: these runs end
+before its first reading.
+
+**With the settings Maya already has** (KV in RAM, 64 MiB reserve, prompt chunk of 32), short by, in MiB:
+
+| Model file | Context 4,096 | Context 131,072 |
+|---|---:|---:|
+| UD-IQ2_XS | **299** | **614** |
+| UD-Q2_K_XL | 414 | 729 |
+| UD-Q3_K_XL | 729 | 1,044 |
+| UD-Q4_K_M | 846 | 1,161 |
+
+**What this changes in the plan:**
+- **M1 is feasible for UD-IQ2_XS at 4,096 positions**, with about three quarters of the 398 MiB output head on the CPU. It
+  needs the small reserve and prompt chunk too, so M1 depends on settings that were planned for M2.
+- **At 131,072 positions the head alone is not enough:** with all of it on the CPU, UD-IQ2_XS is still 216 MiB short. M5
+  must also shrink the state that grows with the context (315 MiB from 4,096 to 131,072), or M3's requantizing must
+  apply to UD-IQ2_XS too.
+- **UD-Q2_K_XL misses by 16 MiB** at 4,096 positions with the whole head on the CPU; it and the larger files need M3, as
+  planned.
+- A prompt chunk of 32 costs prompt speed; how much is not measured.
+
+**The card against the CPU backend** (tiny models, 64 greedy tokens): the same tokens. The logits are not the same bits even
+with `--repeatable`: they differ by at most 2.1e-4 with f16 KV and 6.6e-6 with f32 KV, for logits up to about 4. Two runs on
+the card are identical. This is Maya's design, not a Pascal fault: `--repeatable` promises the same bits between the GPU
+kernels and the GPU backend's CPU *lane*, while the CPU *backend* is only a tolerance baseline
+([GPU_DESIGN.md](../docs/qwen4moe/GPU_DESIGN.md), section 9, item 3). So M1's host rows are to be checked bit for bit
+against the card's kernels, and against the CPU backend by tokens, where a near tie could in principle differ.
 
 ## Decisions
 
