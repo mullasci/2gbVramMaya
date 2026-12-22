@@ -268,6 +268,10 @@ stage_begin() {
     [ -x "$PY" ] || refuse "no test venv at $PY: run lib/venv.sh first (or set PY)"
     # as your own user, as the fork's drivers: root changes what some tests see (mlock limits, file permissions)
     if [ "$(id -u)" = 0 ] && [ "$MAYA_DRYRUN_OFF_HOST" != 1 ]; then refuse "run as your normal user, not root"; fi
+    # everything cheap to check is checked before the wait, which can take hours: gguf-py, the clocks (both again
+    # after it), and the stage's own needs (a driver may define stage_preflight before stage_begin)
+    if [ "$WAIT_FOR_FREE" = 1 ]; then ensure_gguf_py; check_clocks; fi
+    if declare -F stage_preflight >/dev/null; then stage_preflight; fi
     if [ "$WAIT_FOR_FREE" = 1 ]; then wait_free_and_lock; else take_lock; fi
     check_idle
     check_clocks

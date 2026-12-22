@@ -20,15 +20,41 @@
 # Options (environment): M0_MODELS="UD-IQ2_XS UD-Q2_K_XL ..." (default: the four the fork has, those present),
 #   M0_MODEL_DIR (default ~/2gbvram/models), M0_PROMPT (default ~/2gbvram/m5/p2.ids), M0_REF (default
 #   ~/2gbvram/m5/ref-p2.ids), CUDACXX / CUDAHOSTCXX (passed to Maya's build script), WAIT_FOR_FREE=0 to refuse
-#   instead of waiting.
+#   instead of waiting. CTEST_JOBS (default 1 here).
+# Checked before the wait: the tools, gguf-py, the clocks, and a host compiler that nvcc takes (host-compiler.txt).
 STAGE=M0
 : "${WAIT_FOR_FREE:=1}"
-export GPU_EXPECTED=1 WAIT_FOR_FREE
+: "${CTEST_JOBS:=1}"   # one test at a time: some run on the card, and 2 GB does not hold several
+export GPU_EXPECTED=1 WAIT_FOR_FREE CTEST_JOBS
 . "$(dirname "$0")/lib/common.sh"
+
+# The host compiler: one that nvcc compiles and links a CUDA program for sm_61 with. nvcc 12.4 does not take g++ 15,
+# Ubuntu 26.04's default, and Maya's build script tries only the default compilers. CUDAHOSTCXX set by hand is
+# checked the same way. Maya's script uses it for the C++ files too.
+pick_host_compiler() {
+    local nvcc="${CUDACXX:-$(command -v nvcc || true)}" d c cands
+    if [ -z "$nvcc" ] && [ -x /usr/local/cuda/bin/nvcc ]; then nvcc=/usr/local/cuda/bin/nvcc; fi
+    [ -n "$nvcc" ] || refuse "no nvcc (CUDA 12.x toolkit; Ubuntu: nvidia-cuda-toolkit), or set CUDACXX"
+    d=$(mktemp -d) || refuse "mktemp failed"
+    printf '#include <string>\n#include <cstdio>\n__global__ void k(int * p) { *p = 1; }\nint main() { std::string s("x"); std::printf("%%s", s.c_str()); return 0; }\n' > "$d/probe.cu"
+    cands="${CUDAHOSTCXX:-c++ g++-14 g++-13 g++-12 g++-11}"
+    for c in $cands; do
+        c=$(command -v "$c") || continue
+        echo "== $nvcc -ccbin $c" >> "$R/host-compiler.txt"
+        if "$nvcc" --generate-code=arch=compute_61,code=sm_61 -ccbin "$c" "$d/probe.cu" -o "$d/probe" >> "$R/host-compiler.txt" 2>&1; then
+            rm -rf "$d"; export CUDAHOSTCXX="$c"
+            say "host compiler for nvcc: $c ($("$c" --version | head -1))"
+            return
+        fi
+    done
+    rm -rf "$d"
+    refuse "nvcc ($nvcc) takes none of: $cands (host-compiler.txt). Install g++-13, or set CUDAHOSTCXX"
+}
+stage_preflight() {
+    need_tools cmake ninja c++ nvidia-smi
+    pick_host_compiler
+}
 stage_begin "$@"
-need_tools cmake ninja c++ nvidia-smi
-command -v nvcc >/dev/null 2>&1 || [ -n "${CUDACXX:-}" ] || [ -x /usr/local/cuda/bin/nvcc ] \
-    || refuse "no nvcc (CUDA 12.x toolkit; Ubuntu: nvidia-cuda-toolkit), or set CUDACXX"
 
 : "${M0_MODEL_DIR:=$HOME/2gbvram/models}"
 : "${M0_PROMPT:=$HOME/2gbvram/m5/p2.ids}"
@@ -62,7 +88,13 @@ ENG=$(find "$B" -maxdepth 2 -type f -name maya-qwen4moe -perm -u+x | head -1)
 "$ENG" --backends >> "$R/engine-version.txt" 2>&1
 say "engine: $ENG ($(head -1 "$R/engine-version.txt"); backends: $(tail -1 "$R/engine-version.txt"))"
 grep -qw cuda "$R/engine-version.txt" || fail_stage "the engine has no cuda backend: see build.log"
-[ "$rc" = 0 ] || BUILD_FAILURES=1
+# The engine is there, but a step of Maya's script failed: say which and go on. At 51748ca its kernel lint fails on
+# q4g_fitq.cu:1142 (FITQ, a style rule) while every kernel compiles for sm_61.
+if [ "$rc" != 0 ]; then
+    { cat "$B/q4-ci-summary.txt"; grep -E -A1 "lint: .*(has|uses) |FAILED" "$R/build.log"; } > "$R/build-failures.txt" 2>/dev/null
+    BUILD_FAILURES=1
+    say "a step of Maya's build script failed, the engine is built: going on (build-failures.txt)"
+fi
 
 # ---- 3. tests ----
 build_test_programs "$B"
