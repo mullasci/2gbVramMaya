@@ -21,7 +21,13 @@ set -u
 set -o pipefail
 
 # ---- configuration (override in the environment) ----
-: "${MAYA_DIR:=$HOME/maya}"                    # the Maya checkout (P1), pinned commit
+DRV_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+LIB="$DRV_DIR/lib"
+# the Maya checkout: MAYA_DIR, else the checkout these drivers sit in (bench/2gb/drivers of 2gbVramMaya), else ~/maya
+if [ -z "${MAYA_DIR:-}" ] && [ -d "$DRV_DIR/../../../src/qwen4moe" ]; then
+    MAYA_DIR="$(cd "$DRV_DIR/../../.." && pwd)"
+fi
+: "${MAYA_DIR:=$HOME/maya}"
 : "${MB:=$HOME/maya-bench}"                    # everything this plan writes
 : "${LOCK:=$HOME/2gbvram/bench.lock}"          # the fork's lock (borrowed, never written to)
 : "${PY:=$MB/venv/bin/python}"                 # the test venv (lib/venv.sh makes it)
@@ -44,9 +50,6 @@ set -o pipefail
 # The tests get the environment they are started with, as in Maya's CI: no CUDA_VISIBLE_DEVICES or locale is set
 # here (one test checks CUDA_VISIBLE_DEVICES is absent). The builds are CPU-only, so no Maya program can use the GPU;
 # gpu_check confirms it before and after every stage.
-
-DRV_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-LIB="$DRV_DIR/lib"
 
 say() { echo "$(date '+%F %T') [$STAGE] $*" | tee -a "$R/log.txt" >&2; }
 
@@ -241,9 +244,15 @@ finish_checks() {   # GPU and clocks after the stage
 # copy Maya's setup puts in third_party/llama.cpp (plan P4). Maya pins llama.cpp 3cf03257 (setup.py), the commit the
 # fork's llama.cpp build uses too.
 ensure_gguf_py() {
-    local g="${MAYA_GGUF_PY:-$MAYA_DIR/third_party/llama.cpp/gguf-py}"
-    [ -d "$g/gguf" ] || refuse "llama.cpp's gguf-py not found ($g). Run Maya's setup (plan P4), which puts llama.cpp" \
-        "3cf0325 in $MAYA_DIR/third_party/llama.cpp, or set MAYA_GGUF_PY to the gguf-py folder of a llama.cpp 3cf0325 checkout"
+    # MAYA_GGUF_PY, else Maya setup's copy (third_party/llama.cpp), else lib/gguf_py.sh's ($MB/llama.cpp-3cf0325)
+    local g="${MAYA_GGUF_PY:-}" c
+    if [ -z "$g" ]; then
+        for c in "$MAYA_DIR/third_party/llama.cpp/gguf-py" "$MB/llama.cpp-3cf0325/gguf-py"; do
+            [ -d "$c/gguf" ] && { g=$c; break; }
+        done
+    fi
+    [ -n "$g" ] && [ -d "$g/gguf" ] || refuse "llama.cpp's gguf-py not found. Run lib/gguf_py.sh once (it fetches it into" \
+        "$MB/llama.cpp-3cf0325), or Maya's setup, or set MAYA_GGUF_PY to the gguf-py folder of a llama.cpp 3cf0325 checkout"
     export MAYA_GGUF_PY="$g"
     local c; c=$(git -C "$g/.." rev-parse HEAD 2>/dev/null || echo "not a git checkout")
     echo "gguf-py: $g (llama.cpp commit: $c)" >> "$R/env.txt"

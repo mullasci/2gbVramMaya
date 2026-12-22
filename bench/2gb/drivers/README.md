@@ -10,8 +10,8 @@ finished.** Every stage checks that itself and refuses to start otherwise.
 
 | | How |
 |---|---|
-| Maya checkout at the pinned commit | plan P1: `~/maya` (or set `MAYA_DIR`) |
-| Maya's setup has run once | plan P4. It also puts llama.cpp `3cf0325` in `~/maya/third_party/llama.cpp`; its `gguf-py` is imported by several tools and tests. Without it, set `MAYA_GGUF_PY` to the `gguf-py` folder of a llama.cpp `3cf0325` checkout (the commit your fork's llama.cpp build uses) |
+| Maya checkout | the checkout these drivers sit in (`bench/2gb/drivers` of 2gbVramMaya) is used by itself; otherwise `~/maya`, or set `MAYA_DIR` |
+| llama.cpp's `gguf-py` at `3cf0325` | `lib/gguf_py.sh` (once; a 36 MB partial download from GitHub) puts it in `~/maya-bench/llama.cpp-3cf0325`, where the drivers find it. Maya's setup's copy (`third_party/llama.cpp`) or `MAYA_GGUF_PY` work too |
 | Build tools | `cmake`, `ninja`, `g++` (Ubuntu: `sudo apt-get install -y cmake ninja-build g++ python3-venv`) |
 | The test venv | `lib/venv.sh` (once; downloads from PyPI): `~/maya-bench/venv`, separate from Maya's own `.venv`, with the packages Maya's CI installs for its tests. `lib/venv.sh --extra` also adds `openai` |
 | `llama-quantize` of llama.cpp `c1ba741d` (recommended) | `lib/llama_quantize.sh` builds it (CPU only, from GitHub) into `~/maya-bench/llama.cpp-c1ba741d`; then `export LLAMA_QUANTIZE=~/maya-bench/llama.cpp-c1ba741d/build/bin/llama-quantize`. With it, the tiny-model step also makes the 20 quantized tiny Qwen4 models, so the tests that read them run too. It must be that commit: it is the one Maya's `tests/qwen4moe/tiny_manifest.json` names. In a check on 21 December 2026, its copies matched the manifest bit for bit; with `3cf0325` (`setup.py`'s pin, your fork's build), 8 of the 20 differed, built with native tuning or without. A mismatch stops the stage. Without `LLAMA_QUANTIZE`, the drivers use Maya CI's setting `Q4_TINY_OPTIONAL=1`: those parts skip, and `env.txt` says so |
@@ -25,7 +25,8 @@ that a memory lock fails without the `CAP_IPC_LOCK` capability). Only the clock 
 
 ```bash
 cd ~/maya-bench/drivers
-lib/venv.sh                 # once
+lib/venv.sh                 # once (needs python3-venv: sudo apt-get install -y python3-venv python3-pip)
+lib/gguf_py.sh              # once
 lib/llama_quantize.sh       # once (recommended), then: export LLAMA_QUANTIZE=~/maya-bench/llama.cpp-c1ba741d/build/bin/llama-quantize
 nohup ./m0.sh > m0.out 2>&1 &   # M0: waits until the server is free, then runs (uses the GTX 1050)
 ./run_all.sh                # M1 .. M7 in order; stops at the first stage that does not complete
@@ -84,7 +85,7 @@ These results belong to the separate Maya report (plan, section 10). Nothing her
 
 | Variable | Default | Effect |
 |---|---|---|
-| `MAYA_DIR` | `~/maya` | the Maya checkout |
+| `MAYA_DIR` | the checkout the drivers sit in, else `~/maya` | the Maya checkout |
 | `MB` | `~/maya-bench` | where builds, results and the venv go |
 | `LOCK` | `~/2gbvram/bench.lock` | the shared lock |
 | `BUILD_JOBS` | 10 | compile jobs |
