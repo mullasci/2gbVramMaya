@@ -3435,8 +3435,10 @@ Q4_DEV void q4d_ld4_xc(const float * p, float & x0, float & x1, float & x2, floa
     }
 }
 
+// A load past the L1 cache, for what other work-groups of the same launch have written: L1 is not coherent across
+// multiprocessors, and global loads go through it on 7.0 and newer, and on Pascal in a file built with -dlcm=ca.
 Q4_DEV float q4d_ld_cg_f32(const float * p) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+#if defined(__CUDA_ARCH__)
     float v;
     asm volatile("ld.global.cg.f32 %0, [%1];" : "=f"(v) : "l"(p));
     return v;

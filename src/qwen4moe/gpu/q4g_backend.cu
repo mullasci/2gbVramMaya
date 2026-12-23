@@ -1305,7 +1305,7 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
             if (gfast) {
                 q4g_gemv_fast(s, k, P_eff, 0, 0, gpu_caps(l.dev).scale_n_cu());
             } else if (xfast) {
-                q4g_gemv_exact(s, k, 0, 0, a.T <= 8 && smem_tiled_decode(l.dev), gpu_caps(l.dev).scale_n_cu());
+                q4g_gemv_exact(s, k, 0, 0, a.T <= 8 && tiled_gemvx(l.dev), gpu_caps(l.dev).scale_n_cu());
             } else if (fast) {
                 q4g_gemv_q8(s, k);
             } else {
@@ -3207,6 +3207,16 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
 #else
         (void) gpu_caps(dev);
         return false;
+#endif
+    }
+    // The tiled body of the exact GEMV (gpu/q4g_gemvx.cu), which gives the generic body's bits. Pascal's
+    // multiprocessors have the shared memory for it as well (compute capability 6.1 and 6.2; 6.0 has 64 KB).
+    bool tiled_gemvx(int dev) const {
+#if defined(Q4_GPU_CUDA)
+        const q4_gpu_caps & c = gpu_caps(dev);
+        return smem_tiled_decode(dev) || (c.cc >= 60 && c.cc < 70 && c.smem_per_sm >= (96u * 1024u));
+#else
+        return smem_tiled_decode(dev);
 #endif
     }
     bool fast_hc_rank256(int dev) const {

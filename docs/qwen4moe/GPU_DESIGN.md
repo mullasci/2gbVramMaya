@@ -1648,8 +1648,14 @@ on random A35-shaped layers before freezing them (4.0). Order: G0 → G1, G2
     until a tiny copy exists.
 11. **Emulation cost**: fibers switch with `swapcontext` (a system call per switch on glibc), so heavy kernels are slow
     in the emulation; tests use the tiny models and short contexts (600 inputs).
-12. **Pascal (sm_60/61)**: compile-checked only (plan: experimental); sm_60 has no `__dp4a`, so the int8 fast path
-    falls back to the scalar code there.
+12. **Pascal (sm_60/61)**: experimental (plan); measured on one GTX 1050 (sm_61). sm_60 has no `__dp4a`, so the int8
+    fast path falls back to the scalar code there. Global loads go past the L1 cache on sm_61 unless the build opts in
+    (ptxas `-dlcm=ca`; from sm_70 on they are cached by default), while 4.2 and 4.3 read x "through the cache" again for
+    every row. So a build for Pascal alone compiles the files whose kernels were measured to gain with it
+    (`cmake/qwen4moe.cmake`): the same bits. L1 is not coherent across multiprocessors, so what other work-groups of the
+    same launch have written must be loaded past it (`q4d_ld_cg_f32`). The exact GEMV (`gpu/q4k_gemvx.h`) loses with L1
+    caching; for Q5_K and IQ4_XS it takes its tiled body (`gpu/q4g_gemvx.cu`, x in LDS once per 8 rows, the same bits)
+    where a multiprocessor has 96 KB of LDS: sm_80 and newer, and sm_61.
 13. **Batching across sequences** is not in `q4_backend.h` (one sequence per `append`); GEMV columns T > 1 come from
     verification and prefill only. A batched append would be a later interface change.
 14. **PLE row cache (4.10)**: its size option (`ple_cache_mb`, 3.10) and its counters (hits, lookups, bytes read) need
