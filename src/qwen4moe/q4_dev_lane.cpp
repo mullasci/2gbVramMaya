@@ -16,9 +16,14 @@
 #include "q4_quant.h"
 #include "q4_threads.h"
 
+#include <algorithm>
+#include <atomic>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <functional>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -108,113 +113,197 @@ matrix to_matrix(const q4_wdesc & w) {
     return m;
 }
 
-// Q6_K rows on AVX2, the bits of row_dots: the same products and fused multiply-adds in the same order, the 16 lanes of
-// q4c_dot16 side by side. In a row of whole 512-value groups lane l runs over the 32-value segments l, l + 16, ..., and
-// a Q6_K block is eight such segments; so a block's codes are transposed to one 8-lane vector per place in the segment,
-// and the activations once per call. (Not for other types or widths: row_dots.)
+// Q6_K rows on AVX2, the bits of row_dots. A block of 256 values is eight segments of 32, so in a row of whole
+// 512-value groups lane l of q4c_dot16 runs over the 32-value segments l, l + 16, ...: two registers of eight lanes
+// hold a row's chains, and each chain takes the same values in the same order. (Other types and widths: row_dots.)
+//
+// What makes it fast (Xeon E5-2640 v4, ten cores, 217,000 rows of 2048 values: 8.4 ms, where one row at a time took
+// 13.3 and reading the rows alone takes 6.4):
+//   - four rows side by side, so that the eight chains do not wait for each other's additions;
+//   - no conversion from integer to float: 0x4200 | 2 u in the high half of a word is the float f = 32 + u / 2 for a
+//     code u of 0 .. 63, and the weight s (u - 32), s the scale of the value's half segment, is 2 s f - 96 s. Both
+//     factors and the weight are exact (at most 23 significant bits), so one fused operation gives the weight itself;
+//   - the rows ahead are asked for in small portions throughout. Asked for in one go, or left to the hardware, which
+//     does not follow four rows at a time, they make a thread wait for memory and compute by turns.
 #if defined(__x86_64__) || defined(_M_X64)
 #    define Q4_LANE_AVX2 1
 #    if defined(__GNUC__) || defined(__clang__)
 #        define Q4_LANE_TARGET __attribute__((target("avx2,fma,f16c")))
+#        define Q4_LANE_INLINE __attribute__((target("avx2,fma,f16c"), always_inline)) inline
 #    else
 #        define Q4_LANE_TARGET
+#        define Q4_LANE_INLINE __forceinline
 #    endif
+
+// the first 32-byte boundary in v, which has room for eight values more than are used
+float * aligned32(std::vector<float> & v) {
+    return v.data() + (32 - (uintptr_t) v.data() % 32) % 32 / sizeof(float);
+}
 
 bool q6k_avx2_takes(const q4_wdesc & w) {
     static const bool cpu = q4::cpu::runs_avx2(q4::cpu::features());
     return cpu && w.type == q4::T_Q6_K && w.n_in % 512 == 0;
 }
 
-// xt[g * 512 + e * 16 + l] = x[g * 512 + l * 32 + e]
-void q6k_transpose_x(const float * x, int64_t k, float * xt) {
+// The activations in the order q6k_rows_avx2 reads them: per group of 512 values and per two places of the segments,
+// lanes 0-7 at the first place and at the second, then lanes 8-15.
+void q6k_order_x(const float * x, int64_t k, float * to) {
     for (int64_t g = 0; g < k; g += 512) {
-        for (int e = 0; e < 32; ++e) {
-            for (int l = 0; l < 16; ++l) {
-                xt[g + e * 16 + l] = x[g + l * 32 + e];
-            }
-        }
-    }
-}
-
-// One block: q[e * 8 + s] = the code of value e of segment s, less 32; sc[h * 8 + s] = d * the scale of its half h.
-Q4_LANE_TARGET void q6k_block_avx2(const uint8_t * b, int8_t * q, float * sc) {
-    const __m256i m4 = _mm256_set1_epi8(15), m2 = _mm256_set1_epi8(3), off = _mm256_set1_epi8(32);
-    __m256i       r[8], a[8], c[8];
-    for (int h = 0; h < 2; ++h) {
-        const __m256i l0 = _mm256_loadu_si256((const __m256i *) (b + 64 * h));
-        const __m256i l1 = _mm256_loadu_si256((const __m256i *) (b + 64 * h + 32));
-        const __m256i qh = _mm256_loadu_si256((const __m256i *) (b + 128 + 32 * h));
-        const __m256i hi[4] = {_mm256_and_si256(qh, m2), _mm256_and_si256(_mm256_srli_epi16(qh, 2), m2),
-                               _mm256_and_si256(_mm256_srli_epi16(qh, 4), m2),
-                               _mm256_and_si256(_mm256_srli_epi16(qh, 6), m2)};
-        const __m256i lo[4] = {_mm256_and_si256(l0, m4), _mm256_and_si256(l1, m4),
-                               _mm256_and_si256(_mm256_srli_epi16(l0, 4), m4),
-                               _mm256_and_si256(_mm256_srli_epi16(l1, 4), m4)};
-        for (int c4 = 0; c4 < 4; ++c4) {
-            r[4 * h + c4] = _mm256_sub_epi8(_mm256_or_si256(lo[c4], _mm256_slli_epi16(hi[c4], 4)), off);
-        }
-    }
-    for (int i = 0; i < 4; ++i) {
-        a[i]     = _mm256_unpacklo_epi8(r[2 * i], r[2 * i + 1]);
-        a[i + 4] = _mm256_unpackhi_epi8(r[2 * i], r[2 * i + 1]);
-    }
-    for (int i = 0; i < 2; ++i) {  // c[0..3]: values 0-7 (and 16-23) of the segments, c[4..7]: 8-15 (and 24-31)
-        c[4 * i]     = _mm256_unpacklo_epi16(a[4 * i], a[4 * i + 1]);
-        c[4 * i + 1] = _mm256_unpackhi_epi16(a[4 * i], a[4 * i + 1]);
-        c[4 * i + 2] = _mm256_unpacklo_epi16(a[4 * i + 2], a[4 * i + 3]);
-        c[4 * i + 3] = _mm256_unpackhi_epi16(a[4 * i + 2], a[4 * i + 3]);
-    }
-    for (int i = 0; i < 2; ++i) {
-        for (int j = 0; j < 2; ++j) {
-            const __m256i v[2] = {_mm256_unpacklo_epi32(c[4 * i + j], c[4 * i + j + 2]),
-                                  _mm256_unpackhi_epi32(c[4 * i + j], c[4 * i + j + 2])};
-            for (int n = 0; n < 2; ++n) {
-                const int e = 8 * i + 4 * j + 2 * n;
-                _mm_storeu_si128((__m128i *) (q + 8 * e), _mm256_castsi256_si128(v[n]));
-                _mm_storeu_si128((__m128i *) (q + 8 * (e + 16)), _mm256_extracti128_si256(v[n], 1));
-            }
-        }
-    }
-    uint16_t d16;
-    std::memcpy(&d16, b + 208, 2);
-    const float d = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(d16)));
-    for (int s = 0; s < 8; ++s) {
-        sc[s]     = d * (float) (int8_t) b[192 + 2 * s];
-        sc[8 + s] = d * (float) (int8_t) b[192 + 2 * s + 1];
-    }
-}
-
-// y[t] = row . x_t for t < T, xt = the transposed activations, k values each
-Q4_LANE_TARGET void q6k_row_avx2(const uint8_t * row, int64_t k, const float * xt, int32_t T, float * y,
-                                 std::vector<int8_t> & q, std::vector<float> & sc) {
-    const int64_t nb = k / 256;
-    q.resize((size_t) k);
-    sc.resize((size_t) nb * 16);
-    for (int64_t b = 0; b < nb; ++b) {
-        q6k_block_avx2(row + b * 210, q.data() + b * 256, sc.data() + b * 16);
-    }
-    for (int32_t t = 0; t < T; ++t) {
-        const float * x  = xt + (int64_t) t * k;
-        __m256        s0 = _mm256_setzero_ps(), s1 = _mm256_setzero_ps();
-        for (int64_t b = 0; b < nb; b += 2, x += 512) {
-            const int8_t * q0 = q.data() + b * 256;
-            const float *  sb = sc.data() + b * 16;
-            for (int h = 0; h < 2; ++h) {
-                const __m256 d0 = _mm256_loadu_ps(sb + 8 * h), d1 = _mm256_loadu_ps(sb + 16 + 8 * h);
-                for (int e = 16 * h; e < 16 * h + 16; ++e) {
-                    const __m256 w0 = _mm256_cvtepi32_ps(
-                        _mm256_cvtepi8_epi32(_mm_loadl_epi64((const __m128i *) (q0 + 8 * e))));
-                    const __m256 w1 = _mm256_cvtepi32_ps(
-                        _mm256_cvtepi8_epi32(_mm_loadl_epi64((const __m128i *) (q0 + 256 + 8 * e))));
-                    s0 = _mm256_fmadd_ps(_mm256_mul_ps(d0, w0), _mm256_loadu_ps(x + 16 * e), s0);
-                    s1 = _mm256_fmadd_ps(_mm256_mul_ps(d1, w1), _mm256_loadu_ps(x + 16 * e + 8), s1);
+        for (int p = 0; p < 32; p += 2) {
+            for (int l0 = 0; l0 < 16; l0 += 8) {
+                for (int e = p; e < p + 2; ++e) {
+                    for (int l = l0; l < l0 + 8; ++l) {
+                        *to++ = x[g + l * 32 + e];
+                    }
                 }
             }
         }
-        float acc[16];
-        _mm256_storeu_ps(acc, s0);
-        _mm256_storeu_ps(acc + 8, s1);
-        y[t] = q4c_sum16(acc);
+    }
+}
+
+// a block of 256 values: its eight segments are eight lanes
+struct alignas(32) q6k_block {
+    __m256i codes[2][4];  // places 16 h + 4 j ..: a byte 2 u each, the lanes' first two places, then their next two
+    __m256  two_s[2];     // places 16 h .. 16 h + 15: 2 s
+    __m256  off[2];       // 96 s
+};
+
+Q4_LANE_INLINE __m256i q6k_join(const uint8_t * lo, const uint8_t * hi) {
+    return _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_loadu_si128((const __m128i *) lo)),
+                                   _mm_loadu_si128((const __m128i *) hi), 1);
+}
+
+Q4_LANE_INLINE __m256 q6k_scales(__m256 two_d, __m128i sc) {
+    return _mm256_mul_ps(two_d, _mm256_cvtepi32_ps(_mm256_cvtepi16_epi32(sc)));
+}
+
+// places 16 h .. 16 h + 15 of a block
+Q4_LANE_INLINE void q6k_decode_half(const uint8_t * b, int h, q6k_block & to) {
+    // 2 u: bits 1-4 from the low plane, bits 5-6 from the high one
+    const __m256i lo4 = _mm256_set1_epi8(0x1e), hi2 = _mm256_set1_epi8(0x60);
+    const __m256i l0 = q6k_join(b + 16 * h, b + 64 + 16 * h);  // segments 0 and 2 | 4 and 6
+    const __m256i l1 = q6k_join(b + 32 + 16 * h, b + 96 + 16 * h);
+    const __m256i hp = q6k_join(b + 128 + 16 * h, b + 160 + 16 * h);
+    const __m256i s0 = _mm256_or_si256(_mm256_and_si256(_mm256_add_epi8(l0, l0), lo4),
+                                       _mm256_and_si256(_mm256_slli_epi16(hp, 5), hi2));
+    const __m256i s1 = _mm256_or_si256(_mm256_and_si256(_mm256_add_epi8(l1, l1), lo4),
+                                       _mm256_and_si256(_mm256_slli_epi16(hp, 3), hi2));
+    const __m256i s2 = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(l0, 3), lo4),
+                                       _mm256_and_si256(_mm256_add_epi8(hp, hp), hi2));
+    const __m256i s3 = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(l1, 3), lo4),
+                                       _mm256_and_si256(_mm256_srli_epi16(hp, 1), hi2));
+    const __m256i a0 = _mm256_unpacklo_epi16(s0, s1), a1 = _mm256_unpackhi_epi16(s0, s1);
+    const __m256i a2 = _mm256_unpacklo_epi16(s2, s3), a3 = _mm256_unpackhi_epi16(s2, s3);
+    to.codes[h][0]   = _mm256_unpacklo_epi32(a0, a2);
+    to.codes[h][1]   = _mm256_unpackhi_epi32(a0, a2);
+    to.codes[h][2]   = _mm256_unpacklo_epi32(a1, a3);
+    to.codes[h][3]   = _mm256_unpackhi_epi32(a1, a3);
+}
+
+Q4_LANE_INLINE void q6k_decode_avx2(const uint8_t * b, q6k_block & to) {
+    uint16_t d16;
+    std::memcpy(&d16, b + 208, 2);
+    const __m128  d     = _mm_cvtph_ps(_mm_cvtsi32_si128(d16));
+    const __m256  two_d = _mm256_broadcastss_ps(_mm_add_ss(d, d)), c48 = _mm256_set1_ps(48.0f);
+    const __m128i sc    = _mm_loadu_si128((const __m128i *) (b + 192));  // two a segment, one a half
+    to.two_s[0]         = q6k_scales(two_d, _mm_srai_epi16(_mm_slli_epi16(sc, 8), 8));
+    to.two_s[1]         = q6k_scales(two_d, _mm_srai_epi16(sc, 8));
+    to.off[0]           = _mm256_mul_ps(to.two_s[0], c48);
+    to.off[1]           = _mm256_mul_ps(to.two_s[1], c48);
+    q6k_decode_half(b, 0, to);
+    q6k_decode_half(b, 1, to);
+}
+
+Q4_LANE_INLINE void q6k_ask(uintptr_t & at) {
+    _mm_prefetch((const char *) at, _MM_HINT_T0);
+    at += 64;
+}
+
+// q4c_sum16 of v[0 .. 7] = lo, v[8 .. 15] = hi: the same additions
+Q4_LANE_INLINE float q6k_sum16(__m256 lo, __m256 hi) {
+    const __m256 a = _mm256_add_ps(lo, hi);
+    const __m128 b = _mm_add_ps(_mm256_castps256_ps128(a), _mm256_extractf128_ps(a, 1));
+    const __m128 c = _mm_add_ps(b, _mm_movehl_ps(b, b));
+    return _mm_cvtss_f32(_mm_add_ss(c, _mm_shuffle_ps(c, c, 1)));
+}
+
+constexpr int q6k_rows = 4;  // rows side by side
+
+// One group of 512 values of the four rows with one input: chain[2 r] and chain[2 r + 1] are lanes 0-7 and 8-15 of row
+// r. ASK: a line of the rows ahead is asked for at every step.
+template <bool ASK>
+Q4_LANE_INLINE void q6k_group_avx2(const q6k_block (&w)[q6k_rows][2], const float * x, __m256 * chain,
+                                   uintptr_t & ahead) {
+    const __m256i c42 = _mm256_set1_epi8(0x42), top = _mm256_set1_epi32((int) 0xffff0000u);
+    __m256        a0 = chain[0], b0 = chain[1], a1 = chain[2], b1 = chain[3];
+    __m256        a2 = chain[4], b2 = chain[5], a3 = chain[6], b3 = chain[7];
+// two places of the eight lanes of block B of row R: ACC = fma(weight, x, ACC) for the first, then for the second
+#    define Q4_LANE_PLACES(ACC, R, B, UNPACK)                                                     \
+        {                                                                                         \
+            const __m256i c  = UNPACK(_mm256_load_si256(&w[R][B].codes[h][j]), c42);              \
+            const __m256  s2 = w[R][B].two_s[h];                                                  \
+            const __m256  f0 = _mm256_castsi256_ps(_mm256_slli_epi32(c, 16));                     \
+            const __m256  f1 = _mm256_castsi256_ps(_mm256_and_si256(c, top));                     \
+            ACC              = _mm256_fmadd_ps(_mm256_fmsub_ps(f0, s2, w[R][B].off[h]), x0, ACC); \
+            ACC              = _mm256_fmadd_ps(_mm256_fmsub_ps(f1, s2, w[R][B].off[h]), x1, ACC); \
+        }
+#    define Q4_LANE_STEP(UNPACK)                                                   \
+        if constexpr (ASK) {                                                       \
+            q6k_ask(ahead);                                                        \
+        }                                                                          \
+        {                                                                          \
+            const __m256 x0 = _mm256_load_ps(x), x1 = _mm256_load_ps(x + 8);       \
+            Q4_LANE_PLACES(a0, 0, 0, UNPACK)                                       \
+            Q4_LANE_PLACES(a1, 1, 0, UNPACK)                                       \
+            Q4_LANE_PLACES(a2, 2, 0, UNPACK)                                       \
+            Q4_LANE_PLACES(a3, 3, 0, UNPACK)                                       \
+        }                                                                          \
+        {                                                                          \
+            const __m256 x0 = _mm256_load_ps(x + 16), x1 = _mm256_load_ps(x + 24); \
+            Q4_LANE_PLACES(b0, 0, 1, UNPACK)                                       \
+            Q4_LANE_PLACES(b1, 1, 1, UNPACK)                                       \
+            Q4_LANE_PLACES(b2, 2, 1, UNPACK)                                       \
+            Q4_LANE_PLACES(b3, 3, 1, UNPACK)                                       \
+        }                                                                          \
+        x += 32;
+    for (int h = 0; h < 2; ++h) {
+        for (int j = 0; j < 4; ++j) {
+            Q4_LANE_STEP(_mm256_unpacklo_epi8)
+            Q4_LANE_STEP(_mm256_unpackhi_epi8)
+        }
+    }
+#    undef Q4_LANE_STEP
+#    undef Q4_LANE_PLACES
+    chain[0] = a0, chain[1] = b0, chain[2] = a1, chain[3] = b1;
+    chain[4] = a2, chain[5] = b2, chain[6] = a3, chain[7] = b3;
+}
+
+// dot[t * 4 + r] = row r . x_t for the four rows and t < T, k values a row; xt: the activations as q6k_order_x leaves
+// them, 32-byte aligned; chains: room for 8 T registers. What follows the rows in memory is asked for ahead.
+Q4_LANE_TARGET void q6k_rows_avx2(const uint8_t * const (&row)[q6k_rows], int64_t k, const float * xt, int32_t T,
+                                  __m256 * chains, float * dot) {
+    alignas(64) q6k_block w[q6k_rows][2];
+    uintptr_t             ahead = ((uintptr_t) row[q6k_rows - 1] + (uintptr_t) (k / 256 * 210)) & ~(uintptr_t) 63;
+    for (int32_t i = 0; i < 8 * T; ++i) {
+        chains[i] = _mm256_setzero_ps();
+    }
+    for (int64_t g = 0; g < k / 512; ++g) {  // 1680 bytes of the four rows: 28 lines asked for
+        for (int r = 0; r < q6k_rows; ++r) {
+            q6k_ask(ahead);
+            q6k_ask(ahead);
+            q6k_ask(ahead);
+            q6k_decode_avx2(row[r] + 420 * g, w[r][0]);
+            q6k_decode_avx2(row[r] + 420 * g + 210, w[r][1]);
+        }
+        q6k_group_avx2<true>(w, xt + 512 * g, chains, ahead);
+        for (int32_t t = 1; t < T; ++t) {
+            q6k_group_avx2<false>(w, xt + (int64_t) t * k + 512 * g, chains + 8 * t, ahead);
+        }
+    }
+    for (int32_t t = 0; t < T; ++t) {
+        for (int r = 0; r < q6k_rows; ++r) {
+            dot[t * q6k_rows + r] = q6k_sum16(chains[8 * t + 2 * r], chains[8 * t + 2 * r + 1]);
+        }
     }
 }
 #endif
@@ -374,37 +463,69 @@ void q4_lane_matrix_rows(const q4_wdesc & w, int32_t r0, int32_t r1, const float
     if (T == 0 || r0 == r1) {
         return;
     }
-    const matrix       m = to_matrix(w);
-    std::vector<float> xt;  // the activations as q6k_row_avx2 reads them; empty: row_dots
-#if defined(Q4_LANE_AVX2)
-    if (q6k_avx2_takes(w)) {
-        xt.resize((size_t) T * (size_t) m.n_in);
+    const matrix m   = to_matrix(w);
+    auto         one = [&](row_dots & rd, std::vector<float> & v, int64_t r) {
+        v.resize((size_t) T);
+        rd.run(m.type, m.row((int32_t) r), m.n_in, x, xs, T, v.data());
         for (int32_t t = 0; t < T; ++t) {
-            q6k_transpose_x(x + (int64_t) t * xs, m.n_in, xt.data() + (int64_t) t * m.n_in);
-        }
-    }
-#endif
-    auto rows = [&](int64_t b, int64_t e) {
-        row_dots            rd;
-        std::vector<float>  v((size_t) T), sc;
-        std::vector<int8_t> q;
-        for (int64_t r = r0 + b; r < r0 + e; ++r) {
-#if defined(Q4_LANE_AVX2)
-            if (!xt.empty()) {
-                q6k_row_avx2(m.row((int32_t) r), m.n_in, xt.data(), T, v.data(), q, sc);
-            } else
-#endif
-            {
-                rd.run(m.type, m.row((int32_t) r), m.n_in, x, xs, T, v.data());
-            }
-            for (int32_t t = 0; t < T; ++t) {
-                y[(int64_t) t * ys + r] = v[(size_t) t];
-            }
+            y[(int64_t) t * ys + r] = v[(size_t) t];
         }
     };
-    if (pool != nullptr && pool->size() > 1) {
-        pool->parallel_for(r1 - r0, rows, 64);
-    } else {
-        rows(0, r1 - r0);
+    std::function<void(int64_t, int64_t)> rows = [&](int64_t b, int64_t e) {  // rows b to e
+        row_dots           rd;
+        std::vector<float> v;
+        for (int64_t r = b; r < e; ++r) {
+            one(rd, v, r);
+        }
+    };
+#if defined(Q4_LANE_AVX2)
+    std::vector<float> ordered;
+    if (q6k_avx2_takes(w)) {
+        ordered.resize((size_t) T * (size_t) m.n_in + 8);
+        float * const xt = aligned32(ordered);
+        for (int32_t t = 0; t < T; ++t) {
+            q6k_order_x(x + (int64_t) t * xs, m.n_in, xt + (int64_t) t * m.n_in);
+        }
+        rows = [&, xt](int64_t b, int64_t e) {
+            row_dots           rd;
+            std::vector<float> v, dot((size_t) T * q6k_rows), room((size_t) T * 64 + 8);
+            __m256 * const     chains = reinterpret_cast<__m256 *>(aligned32(room));
+            for (int64_t r = b; r < e; r += q6k_rows) {
+                const int64_t   n = std::min<int64_t>(q6k_rows, e - r);
+                const uint8_t * p[q6k_rows];
+                for (int64_t i = 0; i < q6k_rows; ++i) {  // (fewer than four left: the last one again)
+                    p[i] = m.row((int32_t) (r + std::min(i, n - 1)));
+                }
+                q6k_rows_avx2(p, m.n_in, xt, T, chains, dot.data());
+                for (int64_t i = 0; i < n; ++i) {
+                    bool plain = true;
+                    for (int32_t t = 0; t < T; ++t) {
+                        const float d = dot[(size_t) (t * q6k_rows + i)];
+                        y[(int64_t) t * ys + r + i] = d;
+                        plain = plain && std::fabs(d) > 0.0f && std::fabs(d) < std::numeric_limits<float>::infinity();
+                    }
+                    if (!plain) {  // a scale or an input that is not finite, or a zero's sign: row_dots has the bits
+                        one(rd, v, r + i);
+                    }
+                }
+            }
+        };
     }
+#endif
+    const int64_t n = r1 - r0, threads = pool != nullptr ? pool->size() : 1;
+    if (threads == 1) {
+        rows(r0, r1);
+        return;
+    }
+    // Shares of up to 512 rows, taken by whoever is free: large enough that the rows asked for ahead at the end of one
+    // do not matter, small enough that no thread is left with much when the others are done.
+    const int64_t        share = std::max<int64_t>(64, std::min<int64_t>(512, n / (4 * threads) / 4 * 4));
+    std::atomic<int64_t> next{0};
+    pool->parallel_for(threads, [&](int64_t b, int64_t e) {
+        for (; b < e; ++b) {
+            for (int64_t s = next.fetch_add(share); s < n; s = next.fetch_add(share)) {
+                rows(r0 + s, r0 + std::min(n, s + share));
+            }
+        }
+    });
 }

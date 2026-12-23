@@ -22,7 +22,9 @@
 //   scale      q4_wdesc::scale (the F8_E4M3 weight scale) is refused on every matrix, and the message names it: the
 //              routed-expert kernels apply no per-tensor scale, so the lane must not compute one either
 //   matrix     q4_lane_matrix_rows (the rows of the output head the card has no room for): a range of rows of a 2-D
-//              matrix, with and without a pool, against q4c_gemv_row; nothing outside the range is written; what it refuses
+//              matrix, with and without a pool, against q4c_gemv_row; nothing outside the range is written; Q6_K also
+//              with rows left over, odd addresses, and factors and inputs that are zero or not finite; what it
+//              refuses
 //   refuse     the shapes, scales and types q4_lane_check rejects, the expert id its bound rejects, and the null and
 //              negative arguments of the call
 //
@@ -40,6 +42,7 @@
 #include "q4_threads.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -616,9 +619,10 @@ Q4T_CASE(matrix) {
         check_matrix_rows(n + ", all, T 1, no pool", s.desc(), 0, 300, x.data(), 520, 1, nullptr);
         check_matrix_rows(n + ", none", s.desc(), 300, 300, x.data(), 520, 1, &pool);
     }
-    // Q6_K (the type of the real files' heads, with a path of its own on AVX2): blocks of random bits, every code and
-    // scale, block factors from small to large and of both signs; a width that path takes and one it does not
-    for (int32_t k : {2048, 512, 768}) {
+    // Q6_K (the type of the real files' heads, with a path of its own on AVX2, four rows at a time): blocks of random
+    // bits, every code and scale, block factors from small to large and of both signs; widths that path takes and one
+    // it does not; one, two and three rows left over; rows at an odd address
+    for (int32_t k : {2048, 1024, 512, 768}) {
         store s(q4::T_Q6_K, k, 300);
         for (size_t i = 0; i < s.b.size(); ++i) {
             s.b[i] = (uint8_t) (r.normal() * 1000.0f + 32768.0f);
@@ -633,6 +637,63 @@ Q4T_CASE(matrix) {
         const std::string n = "matrix rows q6_K of " + std::to_string(k);
         check_matrix_rows(n + ", T 3, a pool", s.desc(), 128, 300, x.data(), k, 3, &pool);
         check_matrix_rows(n + ", T 1", s.desc(), 0, 300, x.data(), k, 1, nullptr);
+        check_matrix_rows(n + ", T 1, a pool, 299 rows", s.desc(), 1, 300, x.data(), k, 1, &pool);
+        check_matrix_rows(n + ", T 1, a pool, the first 130 rows", s.desc(), 0, 130, x.data(), k, 1, &pool);
+        check_matrix_rows(n + ", T 2, 2 rows", s.desc(), 10, 12, x.data(), k, 2, nullptr);
+        check_matrix_rows(n + ", T 1, 1 row", s.desc(), 7, 8, x.data(), k, 1, nullptr);
+        std::vector<uint8_t> moved(s.b.size() + 1);
+        std::memcpy(moved.data() + 1, s.b.data(), s.b.size());
+        q4_wdesc odd = s.desc();
+        odd.data     = moved.data() + 1;
+        check_matrix_rows(n + " at an odd address, T 3", odd, 0, 299, x.data(), k, 3, nullptr);
+
+        // Rows and inputs that are not plain numbers: a block factor of +0, -0 (in the whole row), infinity, NaN and
+        // the smallest f16 (in one block), scales of -128, codes that are all zero; inputs with zeros of both signs and
+        // the smallest float, then an infinity.
+        const size_t   rb = (size_t) q4::row_bytes(q4::T_Q6_K, k), blocks = rb / 210;
+        const uint16_t factor[] = {0x0000, 0x8000, 0x7c00, 0xfc00, 0x7e00, 0x0001};
+        for (size_t i = 0; i < 6; ++i) {
+            for (size_t b = i < 2 ? 0 : i % blocks; b < (i < 2 ? blocks : i % blocks + 1); ++b) {
+                std::memcpy(&s.b[(3 + 2 * i) * rb + 210 * b + 208], &factor[i], 2);
+            }
+        }
+        for (size_t b = 0; b < rb; b += 210) {
+            std::memset(&s.b[20 * rb + b + 192], 0x80, 16);
+            std::memset(&s.b[21 * rb + b], 0x00, 128);  // the codes 32, which stand for 0
+            std::memset(&s.b[21 * rb + b + 128], 0xaa, 64);
+        }
+        for (int32_t i = 0; i < k; i += 7) {
+            x[(size_t) i]           = i % 2 != 0 ? 0.0f : -0.0f;
+            x[(size_t) (k + i)]     = 1e-45f;
+        }
+        x[(size_t) (2 * k + 5)] = INFINITY;
+        check_matrix_rows(n + ", odd factors and inputs, T 3", s.desc(), 0, 40, x.data(), k, 3, nullptr);
+        check_matrix_rows(n + ", odd factors, T 1", s.desc(), 0, 40, x.data(), k, 1, &pool);
+
+        // Two rows for which the AVX2 path's own arithmetic has other bits than the canonical one, so it must leave
+        // them to it: an infinite factor over codes that are not zero and inputs above zero (infinity, not NaN), and a
+        // sum of products too small for a float and of negative zeros (-0, not +0).
+        for (size_t b = 0; b < rb; b += 210) {
+            uint8_t * inf = &s.b[22 * rb + b], * tiny = &s.b[23 * rb + b];
+            const uint16_t small = 0x8001, infinite = 0x7c00;
+            for (size_t i = 0; i < 128; ++i) {
+                tiny[i] = i % 2 != 0 ? 0x00 : 0x11;  // the codes 32 and 33: 0 and 1
+            }
+            std::memset(tiny + 128, 0xaa, 64);
+            std::memset(tiny + 192, 0x01, 16);
+            std::memcpy(tiny + 208, &small, 2);
+            if (b == 0) {
+                std::memset(inf, 0x11, 128);
+                std::memset(inf + 128, 0xaa, 64);
+                std::memset(inf + 192, 0x01, 16);
+                std::memcpy(inf + 208, &infinite, 2);
+            }
+        }
+        for (int32_t i = 0; i < k; ++i) {
+            x[(size_t) i]       = std::fabs(r.normal()) + 0.1f;
+            x[(size_t) (k + i)] = 1e-45f;
+        }
+        check_matrix_rows(n + ", rows for the canonical path", s.desc(), 20, 24, x.data(), k, 2, nullptr);
     }
     store              s(q4::T_Q8_0, 64, 8);
     std::vector<float> x(64), y(8);

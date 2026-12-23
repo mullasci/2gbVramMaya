@@ -184,7 +184,7 @@ The pull requests, in order (each also lands on `planner-2gb`):
 
 | # | Topic | Milestone | Answers on cards that work today |
 |---|---|---|---|
-| 1 | The output head's rows on the host: a host shard in the weight plan and the head step, computed in the CPU lane's canonical arithmetic | M1 | unchanged (the shard is used only when the head does not fit) |
+| 1 | The output head's rows on the host: a host shard in the weight plan and the head step, computed in the CPU lane's canonical arithmetic, on AVX2 for Q6_K | M1, M2 | unchanged (the shard is used only when the head does not fit) |
 | 2 | GGUF experts in RAM read in blocks, automatic on Pascal | M2 | unchanged; speed only |
 | 3 | Pascal: the tiled exact GEMV, and L1 caching of global loads | M2 | unchanged; speed only |
 | 4 | The hyper-connection mixer by tiles, automatic on Pascal | M2 | unchanged; speed only |
@@ -196,7 +196,7 @@ The pull requests, in order (each also lands on `planner-2gb`):
 
 ## Milestones
 
-**Status:** M0 complete; M1 implemented and tested, one criterion open (23 December 2026); M2 at 11.8 tok/s after four fixes, its bar of 19.0 still open; M3 to M6 and A not started.
+**Status:** M0 complete; M1 implemented and tested, one criterion open (23 December 2026); M2 at 12.6 tok/s after five fixes, its bar of 19.0 still open; M3 to M6 and A not started.
 
 The same shape as 2gbVramStrata's. "Done when" uses its measured numbers as **reference points**, not as predictions
 for Maya. Every measurement is on the ML350, under the same rules as `BENCH-2GB.md`: clocks set, 3 runs, warm page
@@ -516,8 +516,8 @@ recurrent layers.
 a byte at a time from VRAM, as the expert kernels did from RAM, so copying rows in blocks first should help there as well.
 
 **Proposed order:** the tiled kernel and L1 caching together, both with today's bits ([done](#m2s-second-results)); a
-hyper-connection mix with today's bits at the faster kernel's speed ([done](#m2s-third-results)); then the recurrent output, the
-CPU's head rows, and the exact matrix product for `--repeatable`.
+hyper-connection mix with today's bits at the faster kernel's speed ([done](#m2s-third-results)); the CPU's head rows
+([done](#m2s-fourth-results)); then the recurrent output, and the exact matrix product for `--repeatable`.
 
 ## M2's second results
 
@@ -604,6 +604,62 @@ CPU reads its head rows at 22 GB/s where the RAM gives 57, which makes that wait
 three widths; `q4_gpu_test_hc_tile_device` holds it to today's kernel on the card at the model's size. Eleven bugs planted on
 purpose were all caught. All 8 CUDA tests pass on the card. Of the 140 Qwen4 tests of the CPU build, 137 pass under WSL and the 3
 `test_tiers` on the ML350, as before. The kernels compile for compute capability 6.1, 7.0, 8.0 and 9.0. Not compiled: AMD HIP.
+
+## M2's fourth results
+
+23 December 2026, on the ML350. The rows of the output head that the CPU computes.
+
+**What was built.** The function for Q6_K heads on CPUs with AVX2 now takes four rows at a time, turns the 6-bit codes into exact
+weights without converting integers to floats, and asks the memory for the rows ahead in small portions throughout. The bits are
+the same as before. A row whose result is zero or not finite is computed again by the generic function, because the shortcut could
+give other bits there. No new setting.
+
+| 217,000 rows of 2,048 values, 10 cores | Time | Read at |
+|---|---:|---:|
+| Before | 13.3 ms | 27 GB/s |
+| After | **8.4 ms** | 43 GB/s |
+| Reading the rows only | 6.4 ms | 57 GB/s |
+
+**What held it back** was not what it looked like. In the cache the new arithmetic takes a third less time, but on the whole tensor
+that alone gained little: a thread that reads four rows at once gets no help from the CPU's own prefetching, so it waited and
+computed by turns. Spreading the memory requests brought the gain. The old function would have reached 9.6 ms with two threads a
+core; the new one gains nothing from them.
+
+**Speed** (p2, 32 tokens, alternating runs, median)
+
+| | Before | After |
+|---|---:|---:|
+| UD-IQ2_XS: decode | 11.7 tok/s | **12.6 tok/s** |
+| UD-IQ2_XS: decode, `--repeatable` | 4.9 tok/s | **5.1 tok/s** |
+| UD-Q2_K_XL, 4,096 positions: decode | 10.6 tok/s | **11.7 tok/s** |
+
+The tokens are the same as before: 128 in both modes for UD-IQ2_XS, 32 for UD-Q2_K_XL. Prompts do not change, they compute one row
+of logits.
+
+**What still disturbs it.** In the engine the CPU's rows take 8.5 to 9.3 ms, but 12.5 while the Linux kernel compacts memory: its
+thread `kcompactd0` then keeps one CPU busy for seconds at a time. It did so in three of the nine runs that recorded it. Other
+programs were not the cause; what starts it is not known.
+
+**What is left of M2's bar.** A token takes 80 ms; 19.0 tok/s allows 53. From a trace on a quiet server (85 ms under the profiler):
+
+| Part | ms a token |
+|---|---:|
+| Experts, read over the bus | 30.1 |
+| Recurrent layers: q k v gate 9.0, output 8.4 | 17.4 |
+| Hyper-connections: down and inject 5.6, mix 4.4 | 10.0 |
+| Waiting for the CPU's head rows | 7.0 |
+| Attention products | 5.2 |
+| The head's rows on the card | 3.1 |
+| Everything else | 11.8 |
+
+One cheap item is left: the recurrent output, which reads its weights at 25 GB/s. The bar is 27 ms away and the experts take 30, so
+most of their time has to go. The CPU is idle while the card computes the layers; it could compute part of a layer's experts at the
+same time. That is the next larger piece of work.
+
+**Tests.** The function's test now covers one to three rows left over, odd addresses, several inputs at once, and factors and
+inputs that are zero, infinite or not a number, against the canonical dot. It catches all of 16 bugs planted on purpose. All 8 CUDA
+tests pass on the card. Of the 140 Qwen4 tests of the CPU build, 137 pass under WSL and the 3 `test_tiers` on the ML350, as before.
+The function and its test also build with Microsoft's compiler and pass on Windows.
 
 ## Decisions
 

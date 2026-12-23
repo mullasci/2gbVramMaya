@@ -1341,7 +1341,8 @@ them.
   Each package writes the CPU twins of its own kernels from these (`q4c_norm`, `q4c_hc_up_mix`, ...) in
   `tests/qwen4moe/gpu/q4c_<family>.h`; the CPU lane (6.2) needs only `q4c_gemv_row` and `q4x_silu`. With
   AVX-512 the 16 chains are the 16 vector lanes (decode 16 segments into a transposed 16 × Lr tile, then Lr vector
-  FMAs); AVX2 uses two vectors.
+  FMAs); AVX2 uses two vectors. The Q6_K rows of an output head on the CPU (4.7) are computed four at a time on AVX2
+  (`q6k_rows_avx2` in `q4_dev_lane.cpp`); a result that is zero or not finite is computed again with `q4c_dot16`.
 - Verified (1.3): the same bits at widths 16, 32, 64 and under SYCL 16 and 32, equal to the scalar CPU code.
 - Why not the reference's own `dot` (eight interleaved partial sums, mul then add, `q4_ref.cpp:43`): layer outputs
   cannot equal the reference's bit for bit anyway (it sums norms and softmax in double and calls the platform's
