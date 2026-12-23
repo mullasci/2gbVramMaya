@@ -1,7 +1,7 @@
 # 2gbVramMaya: the plan for a 2 GB card
 
-**Approved on 22 December 2026.** No engine code has been changed yet. **M0's driver ran on the ML350 on 22 December
-2026** ([M0's results](#m0s-results)); the CPU suite that M0 also asks for has not been run.
+**Approved on 22 December 2026.** No engine code has been changed yet. **M0 is complete**, run on the ML350 on
+22 and 23 December 2026 ([M0's results](#m0s-results)).
 
 **Decided on 22 December 2026:**
 - **Model files:** GGUF only. FITQ is out of scope for the time being.
@@ -192,7 +192,7 @@ The pull requests, in order (each also lands on `planner-2gb`):
 
 ## Milestones
 
-**Status:** M0's driver complete, its CPU suite still to run; M1 to M6 and A not started.
+**Status:** M0 complete (23 December 2026); M1 to M6 and A not started.
 
 The same shape as 2gbVramStrata's. "Done when" uses its measured numbers as **reference points**, not as predictions
 for Maya. Every measurement is on the ML350, under the same rules as `BENCH-2GB.md`: clocks set, 3 runs, warm page
@@ -227,13 +227,40 @@ attempt that day built nothing: nvcc 12.4 does not take g++ 15, which `c0d98553`
 **Build.** `maya-qwen4moe` is built for `sm_61` with its CUDA backend. The failed step is Maya's kernel lint, a style rule on
 `q4g_fitq.cu:1142` (FITQ, out of scope).
 
-**Tests.** 63 passed, 0 failed, 0 skipped as a whole. What that does and does not cover:
+**Tests of the CUDA build.** 63 passed, 0 failed, 0 skipped as a whole. What that does and does not cover:
 - Five of the 63 are the CUDA tests: `q4_test_kvarn_gpu`, `q4_test_packed_attn`, `q4_gpu_test_dec_multi_device`,
   `q4_gpu_test_twice_small` (FITQ models only) and `q4_gpu_test_row_top_device`.
 - The CPU-emulated kernel tests (`q4_gpu_test_*_w16/32/64`) were **not** run: Maya's CI script builds with
-  `Q4_BUILD_EMU_TESTS=OFF`. `m0.sh`'s header says they are included; they are not.
-- 20 comparisons inside `q4_test_oracle` skipped, for want of the quantized tiny models (`LLAMA_QUANTIZE` not set).
-- **Still to run for M0:** the CPU suite (drivers M1–M7).
+  `Q4_BUILD_EMU_TESTS=OFF`. `m0.sh`'s header says they are included; they are not. The CPU suite below ran them.
+- 20 comparisons inside `q4_test_oracle` skipped, for want of the quantized tiny models (`LLAMA_QUANTIZE` not set). The
+  CPU suite below ran them.
+
+**The CPU suite** (drivers M1 to M7, 22 December 23:28 to 23 December 00:24, commit `f2535e40`, whose engine code is the
+same, with `llama-quantize` of `c1ba741d`). Every stage is `COMPLETE`:
+
+| Stage | Passed | Skipped | Failed | Notes |
+|---|---:|---:|---:|---|
+| M1, full CPU build | 272 | 5 | 0 | all 82 CPU-emulated `q4_gpu_test_*` tests and all 72 oracle dumps pass |
+| M2 | 1 | 1 | 0 | `q4_real_oracle` skipped: no UD-IQ1_S file |
+| M3 | 14 | 0 | 0 | |
+| M4, AddressSanitizer | 2 | 0 | 0 | |
+| M5, Maya's CPU-only CI steps | 25 | 0 | 0 | |
+| M6, script checks | 75 | 0 | 0 | |
+| M7, Python tests | 3,839 | 228 | 8 | 2 more are expected failures |
+
+M7's 8 failures come from this server, not from the engine, and failed again in the driver's rerun:
+- **Seven need a machine without a Pascal card.** Maya sees the GTX 1050, hides the files and options that need `sm_70` or
+  newer, and the tests expect them listed. They pass with `nvidia-smi` hidden:
+  `serve.test_ling_shared` (`test_same_as_v1180`), `serve.test_model_api` (`test_pull_takes_an_other_id`),
+  `test_setup_ds1214_unsloth` (4 tests) and `test_setup_ds4` (`test_not_offered_before_they_are_published`).
+- **One needs more free disk.** `test_setup_qwen4moe` (`test_preflight_before_build_includes_ple_flag`) wants 38 GB free where
+  the temporary files go; `/tmp` has 33 GB. It passes when told that 500 GB are free.
+
+Most of M7's skips are for things not installed or not configured here: a real engine and model for the contract tests,
+Textual, Node.js, `gguf` and `torch`.
+
+The suite's first start was voided by the watchdog on 13 to 15 pages of swap activity; swap was then switched off on the
+server.
 
 **Every Qwen4 file is refused at start**, before any weight is loaded, so there is no speed and no token to compare yet.
 With `--ctx 4096` and Maya's defaults, in MiB:
