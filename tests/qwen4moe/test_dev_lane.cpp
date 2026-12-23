@@ -21,6 +21,8 @@
 //              never written, the rows are the twin's
 //   scale      q4_wdesc::scale (the F8_E4M3 weight scale) is refused on every matrix, and the message names it: the
 //              routed-expert kernels apply no per-tensor scale, so the lane must not compute one either
+//   matrix     q4_lane_matrix_rows (the rows of the output head the card has no room for): a range of rows of a 2-D
+//              matrix, with and without a pool, against q4c_gemv_row; nothing outside the range is written; what it refuses
 //   refuse     the shapes, scales and types q4_lane_check rejects, the expert id its bound rejects, and the null and
 //              negative arguments of the call
 //
@@ -189,6 +191,9 @@ struct layer_pair {
     }
 };
 
+void check_matrix_rows(const std::string & what, const q4_wdesc & w, int32_t r0, int32_t r1, const float * x, int64_t xs,
+                       int32_t T, q4::thread_pool * pool);
+
 // ----------------------------------------------------------------------------------------------------------------
 // quant_goldens.bin: the stored blocks of every type of the real files (tools/qwen4/make_quant_goldens.cpp, its
 // header lines 16-25)
@@ -321,6 +326,9 @@ Q4T_CASE(goldens) {
         }
         const q4_lane_layer lm = L.merged(), ls = L.separate();
         const std::string   t  = tname(g.type);
+        q4_wdesc            wm = L.gate.desc();
+        wm.expert_stride       = 0;
+        check_matrix_rows("goldens " + t + ", rows of a matrix", wm, 3, n_ff, x.data(), n_embd, 2, nullptr);
         check_same("goldens " + t + " merged, T = 1", lm, 0, x.data(), n_embd, 1, n_embd);
         check_same("goldens " + t + " separate, T = 2", ls, 1, x.data(), n_embd, 2, n_embd);
         // the two layouts carry the same weights: the same bits
@@ -576,6 +584,78 @@ Q4T_CASE(scale) {
     // and the same layer with the scales back at 1 runs (the untouched descriptors of the same stores)
     const q4_lane_layer fine = L.separate();
     check_same("scale 1: gate, up and down", fine, 1, x.data(), 64, 2, 64);
+}
+
+// rows r0 to r1 of a matrix, B against q4c_gemv_row, with the rest of y left as it was
+void check_matrix_rows(const std::string & what, const q4_wdesc & w, int32_t r0, int32_t r1, const float * x, int64_t xs,
+                       int32_t T, q4::thread_pool * pool) {
+    const int64_t      ys = w.n_out + 3;
+    std::vector<float> got((size_t) (T * ys), -731.0f), want = got;
+    q4_lane_matrix_rows(w, r0, r1, x, xs, T, got.data(), ys, pool);
+    for (int32_t t = 0; t < T; ++t) {
+        for (int32_t r = r0; r < r1; ++r) {
+            want[(size_t) (t * ys + r)] =
+                q4c_gemv_row(w.type, w.data + (uint64_t) r * q4::row_bytes(w.type, w.n_in), x + t * xs, w.n_in);
+        }
+    }
+    q4t::check_bits(what, got, want);
+}
+
+Q4T_CASE(matrix) {
+    q4t::rng        r(11);
+    q4::thread_pool pool(4);
+    for (uint32_t type : {(uint32_t) q4::T_F32, (uint32_t) q4::T_Q8_0, (uint32_t) q4::T_Q4_0}) {
+        store s(type, 512, 300);
+        fill_random(s, r);
+        std::vector<float> x((size_t) 3 * 520);
+        for (auto & v : x) {
+            v = r.normal();
+        }
+        const std::string n = std::string("matrix rows ") + tname(type);
+        check_matrix_rows(n + ", 128 to the end, T 3, a pool", s.desc(), 128, 300, x.data(), 520, 3, &pool);
+        check_matrix_rows(n + ", all, T 1, no pool", s.desc(), 0, 300, x.data(), 520, 1, nullptr);
+        check_matrix_rows(n + ", none", s.desc(), 300, 300, x.data(), 520, 1, &pool);
+    }
+    // Q6_K (the type of the real files' heads, with a path of its own on AVX2): blocks of random bits, every code and
+    // scale, block factors from small to large and of both signs; a width that path takes and one it does not
+    for (int32_t k : {2048, 512, 768}) {
+        store s(q4::T_Q6_K, k, 300);
+        for (size_t i = 0; i < s.b.size(); ++i) {
+            s.b[i] = (uint8_t) (r.normal() * 1000.0f + 32768.0f);
+        }
+        for (size_t i = 208; i < s.b.size(); i += 210) {
+            s.b[i + 1] = (uint8_t) ((i % 420 < 210 ? 0x00 : 0x80) | (i / 210 % 24 + 4));  // a finite f16
+        }
+        std::vector<float> x((size_t) 3 * k);
+        for (auto & v : x) {
+            v = r.normal();
+        }
+        const std::string n = "matrix rows q6_K of " + std::to_string(k);
+        check_matrix_rows(n + ", T 3, a pool", s.desc(), 128, 300, x.data(), k, 3, &pool);
+        check_matrix_rows(n + ", T 1", s.desc(), 0, 300, x.data(), k, 1, nullptr);
+    }
+    store              s(q4::T_Q8_0, 64, 8);
+    std::vector<float> x(64), y(8);
+    const auto         refused = [&](const q4_wdesc & w, int32_t r0, int32_t r1, const float * xp, int64_t xs, int32_t T,
+                             int64_t ys) {
+        try {
+            q4_lane_matrix_rows(w, r0, r1, xp, xs, T, y.data(), ys);
+        } catch (const q4::error &) {
+            return true;
+        }
+        return false;
+    };
+    const q4_wdesc w = s.desc();
+    Q4T_CHECK(!refused(w, 0, 8, x.data(), 64, 1, 8), "a good call was refused");
+    Q4T_CHECK(refused(w, 0, 9, x.data(), 64, 1, 8), "row 9 of 8 was accepted");
+    Q4T_CHECK(refused(w, 5, 4, x.data(), 64, 1, 8), "a range that ends before it starts was accepted");
+    Q4T_CHECK(refused(w, 0, 8, nullptr, 64, 1, 8), "a null x was accepted");
+    Q4T_CHECK(refused(w, 0, 8, x.data(), 63, 1, 8), "xs below a row was accepted");
+    Q4T_CHECK(refused(w, 0, 8, x.data(), 64, 1, 7), "ys below a row was accepted");
+    Q4T_CHECK(refused(w, 0, 8, x.data(), 64, -1, 8), "T -1 was accepted");
+    q4_wdesc scaled = w;
+    scaled.scale    = 0.5f;
+    Q4T_CHECK(refused(scaled, 0, 8, x.data(), 64, 1, 8), "a scale was accepted");
 }
 
 // the shapes, scales and types the lane refuses, the expert id its bound rejects, and the null and negative arguments

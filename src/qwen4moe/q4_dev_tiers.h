@@ -40,6 +40,8 @@ struct q4_mem_knobs {
     int                   experts_ram_pct  = -1;  // -1: as the pin budget allows
     int                   kv_ram           = -1;  // -1: auto; 0 never; 1 always
     int                   kv_vram_ctx      = -1;  // -1: unset; >= 0: positions whose KV pages stay in VRAM (rest in RAM)
+    int                   head_host        = -1;  // -1: auto (when the start would be refused); 0 never; 1..100: at
+                                                  // least this percent of the output head's rows on the CPU
     int                   mtp_vram         = -1;  // -1: auto (Pascal only); 0 off; 1 pin MTP layer experts in VRAM
     int                   drop_mmap        = -1;  // -1: auto (Pascal only); 0 off; 1 drop clean mmap cache after copy
     bool                  expert_tables    = false;  // q4w_options::expert_tables
@@ -59,6 +61,7 @@ q4_mem_knobs q4_mem_knobs_env();
 // What the backend needs on the device besides the weights.
 struct q4_mem_need {
     uint64_t fixed         = 0;  // state slots, record, scratch, logits, tables (alignment included)
+    uint64_t head_row      = 0;  // of it, the logits of one row of the output head (saved for a row the CPU computes)
     uint64_t kv            = 0;  // the KV pages of every sequence at the full context
     uint64_t kv_page_bytes = 0;  // bytes of one KV page (0 if no attention layers)
     int32_t  kv_page_cells = 256;
@@ -139,6 +142,14 @@ struct q4_stream_pins {
     }
 };
 
+// Thrown by q4_mem_plan when what has to be on the device does not fit.
+struct q4_no_room : q4::error {
+    using q4::error::error;
+};
+
+// Why this start cannot compute rows of the output head on the CPU (q4w_options::head_host_rows); empty when it can.
+std::string q4_head_host_why(const q4::model & m, const q4w_options & wo, const q4_dev_info & di);
+
 // The memory plan of one device: where the KV pages live and the weight plan over VRAM, RAM and the drive.
 struct q4_mem_split {
     q4_stream_pins streaming;
@@ -157,7 +168,8 @@ struct q4_mem_split {
 };
 
 // Plans the weights of a one-device backend into `plan` (wo: the caller's options; budget, ram_experts and hot are
-// set here). Throws q4::error when even the weights besides the routed experts do not fit.
+// set here). When the weights besides the routed experts do not fit, as many rows of the output head as that takes
+// stay on the CPU (MAYA_Q4_GPU_HEAD_HOST; q4_head_host_why). Throws q4_no_room when that is not enough either.
 q4_mem_split q4_mem_plan(const q4::model & m, q4w_options wo, const q4_dev_info & di, uint64_t vram_reserve,
                          uint64_t ram_experts_opt, const q4_mem_need & need, const q4_mem_knobs & k, q4w_plan & plan);
 

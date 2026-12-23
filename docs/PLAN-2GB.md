@@ -1,7 +1,8 @@
 # 2gbVramMaya: the plan for a 2 GB card
 
-**Approved on 22 December 2026.** No engine code has been changed yet. **M0 is complete**, run on the ML350 on
-22 and 23 December 2026 ([M0's results](#m0s-results)).
+**Approved on 22 December 2026.** **M0 is complete**, run on the ML350 on 22 and 23 December 2026
+([M0's results](#m0s-results)). **M1's code works** since 23 December 2026: UD-IQ2_XS runs on the 2 GB card with no flags.
+One of its three criteria, llama.cpp's exact tokens, is not met ([M1's results](#m1s-results)).
 
 **Decided on 22 December 2026:**
 - **Model files:** GGUF only. FITQ is out of scope for the time being.
@@ -135,7 +136,7 @@ What Maya needs for that, and what it already has:
 
 | Piece | Maya today | Work |
 |---|---|---|
-| Experts on the CPU | the CPU lane, same bits | settings only: no routed expert in VRAM on a 2 GB card, if M0 confirms it pays as on Strata |
+| Experts on the CPU | FITQ only. A CPU lane for GGUF experts exists, but no step calls it ([M1's results](#m1s-results)) | **new:** connect a CPU path for GGUF experts to the decode step |
 | KV pages in RAM | `MAYA_Q4_GPU_KV_RAM=1`, pages read in place by the GPU | measure on Pascal over PCIe 3.0; a window on the card if reading in place is too slow (2gbVramStrata keeps 4,096 positions on the card) |
 | Embedding and n-gram table on the host | yes | none |
 | **Head rows on the CPU** | the head can be split across GPUs (`run_sharded_head`), not onto the host | **new:** a host shard of the head, computed by a CPU path in the lane's canonical arithmetic, so `--repeatable` keeps its promise |
@@ -192,7 +193,7 @@ The pull requests, in order (each also lands on `planner-2gb`):
 
 ## Milestones
 
-**Status:** M0 complete (23 December 2026); M1 to M6 and A not started.
+**Status:** M0 complete; M1 implemented and tested, one criterion open (23 December 2026); M2 to M6 and A not started.
 
 The same shape as 2gbVramStrata's. "Done when" uses its measured numbers as **reference points**, not as predictions
 for Maya. Every measurement is on the ML350, under the same rules as `BENCH-2GB.md`: clocks set, 3 runs, warm page
@@ -313,6 +314,64 @@ the card are identical. This is Maya's design, not a Pascal fault: `--repeatable
 kernels and the GPU backend's CPU *lane*, while the CPU *backend* is only a tolerance baseline
 ([GPU_DESIGN.md](../docs/qwen4moe/GPU_DESIGN.md), section 9, item 3). So M1's host rows are to be checked bit for bit
 against the card's kernels, and against the CPU backend by tokens, where a near tie could in principle differ.
+
+## M1's results
+
+23 December 2026, on the ML350, UD-IQ2_XS.
+
+**What was built**
+- **The planner** keeps the last rows of the output head on the CPU when a start would otherwise be refused, and only as
+  many as needed. If that is not enough it plans once more for a small card: prompt steps of 32 inputs, 64 MiB left free,
+  KV pages in RAM. Settings given by the user stand.
+- **The step** computes the CPU's rows while the card computes its own, both in canonical arithmetic. The logits do not depend
+  on the split.
+- **AVX2 rows for Q6_K**, the type of this head, with the same bits as the generic ones: 14 ms a token instead of 206 (10
+  threads, 214,912 rows, a separate timing).
+- **The server's `--drafting auto`** leaves the MTP block out when it has no room. An explicit `--drafting mtp` is refused as
+  before.
+- One new setting, `MAYA_Q4_GPU_HEAD_HOST`. CUDA with one card and GGUF only; other backends are unchanged.
+
+**What starts now**
+
+| Model file | Context | Head rows on the card | On the CPU |
+|---|---:|---:|---:|
+| UD-IQ2_XS | 32K (what it picks with no flags) | 33,408 | 214,912 |
+| UD-IQ2_XS | 4,096 | 74,752 | 173,568 |
+| UD-Q2_K_XL | 4,096 | 8,064 | 240,256 |
+
+UD-IQ2_XS at 131,072 positions, UD-Q3_K_XL and UD-Q4_K_M are still refused. The card's peak use in the 32K run was 1,900 MiB.
+
+**The three criteria**
+
+| Criterion | Result |
+|---|---|
+| Loads with no hand-picked flags | **met**, one-shot and server |
+| `--repeatable` gives the tokens of Maya's CPU backend | **met**: all 128 tokens of p2, against the CPU backend's exact path (`MAYA_Q4_CPU_LANE=off`). The CPU backend's default path rounds activations to 8 bits and leaves at the first token |
+| p2's 128 greedy tokens equal llama.cpp's reference | **not met**: `--repeatable` equals it for 37 tokens, the default for 1 |
+
+- At token 37 Maya's exact arithmetic, on the card and on the CPU alike, prefers another token by 0.21 in the logits. So the
+  difference is between Maya and llama.cpp, not in the split head. Its cause is not known.
+- The default leaves at the second token, a near tie (0.016). Upstream's fast kernel for the routed experts, which is
+  documented as not bit-exact, moves the logits by about 2% there; the other fast classes tested move them by less than
+  0.003%.
+
+**Speed is far from the goal** (p2, idle server):
+
+| | Prompt, 22 tokens | Decode |
+|---|---:|---:|
+| The card, default | 13.3 s | 2.5 tok/s |
+| Maya's CPU backend, default | 0.9 s | 9.9 tok/s |
+| 2gbVramStrata, without the draft (M2's bar) | | 19.0 tok/s |
+
+**The plan was wrong about the experts.** It said that computing them on the CPU needs settings only. In Maya, only FITQ
+experts are computed by the CPU beside a card; GGUF experts held in RAM are read by the card over PCIe, about 307 MB a token.
+The CPU lane for GGUF experts exists and is tested, but no step calls it. The head takes 14 ms of a token's 400, so the experts
+are the likely cost; this is not profiled yet. M2's bar needs that work first: profile a token, then connect a CPU path for
+the GGUF experts.
+
+**Tests:** all 140 Qwen4 tests of the CPU build pass (the emulated kernels at the three widths included), and the 5 CUDA tests
+on the GTX 1050. New ones cover the planner's decisions, the same bits at 1%, 50% and 100% of the rows on the CPU, the small
+card's start, and the CPU rows against the canonical dot. The rest of the M2 to M7 suite was not run again.
 
 ## Decisions
 

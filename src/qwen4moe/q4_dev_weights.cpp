@@ -648,6 +648,26 @@ q4w_plan q4w_make_plan(const q4::model & m, const q4w_options & opt) {
     p.layer_dev.assign(p.n_planned, 0);
     // per layer: the bytes of everything but the routed experts; the bytes of all its routed experts; per-(layer,
     // expert) exact bytes and device slot bytes (supports both uniform GGUF experts and variable-span FITQ experts)
+    if (opt.head_host_rows > 0) {  // the last rows of the output matrix stay on the host
+        const int64_t dev_rows = w.output != nullptr ? w.output->ne[1] - opt.head_host_rows : 0;
+        q4w_tensor *  oe       = nullptr;
+        for (q4w_tensor & e : p.tensors) {
+            if (e.t == w.output && e.layer < 0 && e.kind == q4w_kind::raw) {
+                oe = &e;
+            }
+        }
+        if (oe == nullptr || oe->is_fitq() || oe->dense8 || oe->mtp_q4 || w.output_tied || opt.mtp || n_dev != 1) {
+            throw error("q4w_make_plan: rows of the output matrix can stay on the host only for one device, a GGUF "
+                        "matrix of its own and no MTP block");
+        }
+        if (dev_rows < 128 || dev_rows % 128 != 0) {
+            throw error("q4w_make_plan: " + std::to_string(dev_rows) + " rows of the output matrix for the device; a "
+                        "multiple of 128 is expected");
+        }
+        oe->bytes       = (uint64_t) dev_rows * p.host.output.row_bytes;
+        p.head_dev_rows = (int32_t) dev_rows;
+        p.host_bytes += (uint64_t) opt.head_host_rows * p.host.output.row_bytes;
+    }
     const uint64_t        n_all_ex = (uint64_t) p.n_planned * hp.n_expert;
     std::vector<uint64_t> fixed(p.n_planned, 0), routed(p.n_planned, 0);
     std::vector<uint64_t> ex_exact((size_t) n_all_ex, 0), ex_slot((size_t) n_all_ex, 0);
@@ -1612,8 +1632,8 @@ void q4w_upload(q4_dev_ops & ops, q4w_plan & p, uint64_t chunk_bytes) {
                 if (e.dev < 0 || e.t == nullptr) {
                     continue;
                 }
-                if (!e.experts) {
-                    drop_vram_src(e.t->data, e.t->nbytes);
+                if (!e.experts) {  // (not the rows of the output matrix the host computes)
+                    drop_vram_src(e.t->data, p.head_dev_rows > 0 && e.t == p.m->w().output ? e.bytes : e.t->nbytes);
                 } else if (!e.slots) {
                     drop_vram_src(e.t->data, e.bytes);
                 } else if (e.layer >= 0 && (size_t) e.layer < p.host.layers.size()) {
@@ -1700,6 +1720,9 @@ void q4w_upload(q4_dev_ops & ops, q4w_plan & p, uint64_t chunk_bytes) {
     }
     p.dev.tok_embd   = mat(p.host.tok_embd);
     p.dev.output     = mat(p.host.output);
+    if (p.head_dev_rows > 0) {
+        p.dev.output.n_out = p.head_dev_rows;
+    }
     p.dev.mtp_output = mat(p.host.mtp_output);
     p.dev.head_down  = mat(p.host.head_down);
     p.dev.head_up    = mat(p.host.head_up);

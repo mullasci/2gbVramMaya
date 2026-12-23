@@ -867,7 +867,14 @@ Routed experts, decode (T ≤ 8):
     experts' cost follows the forward's own path (`q4_dev_forward_tables_batched`): read once a chunk through their
     tables (FITQ today: `displaced / chunk`), or once a pick on the per-slot path (GGUF today:
     `displaced · k / n_expert`), so in practice a FITQ model keeps its pages in VRAM and a GGUF model moves them where
-    it did before.
+    it did before;
+  - `MAYA_Q4_GPU_HEAD_HOST` (unset: automatic; `0`: never; `1`..`100`: at least this percent of the rows; one CUDA
+    device, GGUF, no MTP block): the last rows of `output.weight` stay in the mapped file and the CPU computes them
+    (`q4_lane_matrix_rows`) while the card computes its own (`run_host_head`). Both sides use the canonical arithmetic
+    of 5.3, with and without `--repeatable`, so the logits do not depend on the split. Automatic: only where
+    `q4_mem_plan` would refuse the start, and as few rows as that takes; when that is not enough (`q4_no_room`) the
+    start is planned once more for a small card (`small_card_start`: steps of 32 inputs, 64 MiB left free, KV pages in
+    RAM; what was asked for stands). A start that had room before is planned as before.
     The full list of switches: `docs/qwen4moe/SWITCHES.md`.
 
 Routed experts, prefill (T > 8): `q4k_moe_count` (integer atomics into `counts`), `q4k_moe_scan<NT = 256>` (one

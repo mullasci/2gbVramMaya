@@ -9,6 +9,7 @@
 
 #include "q4_dev_lane.h"
 
+#include "cpu/q4_cpu.h"
 #include "q4_canon.h"
 #include "q4_exact.h"
 #include "q4_gguf.h"
@@ -17,8 +18,13 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <string>
 #include <vector>
+
+#if defined(__x86_64__) || defined(_M_X64)
+#    include <immintrin.h>
+#endif
 
 namespace {
 
@@ -101,6 +107,117 @@ matrix to_matrix(const q4_wdesc & w) {
     m.n_out     = w.n_out;
     return m;
 }
+
+// Q6_K rows on AVX2, the bits of row_dots: the same products and fused multiply-adds in the same order, the 16 lanes of
+// q4c_dot16 side by side. In a row of whole 512-value groups lane l runs over the 32-value segments l, l + 16, ..., and
+// a Q6_K block is eight such segments; so a block's codes are transposed to one 8-lane vector per place in the segment,
+// and the activations once per call. (Not for other types or widths: row_dots.)
+#if defined(__x86_64__) || defined(_M_X64)
+#    define Q4_LANE_AVX2 1
+#    if defined(__GNUC__) || defined(__clang__)
+#        define Q4_LANE_TARGET __attribute__((target("avx2,fma,f16c")))
+#    else
+#        define Q4_LANE_TARGET
+#    endif
+
+bool q6k_avx2_takes(const q4_wdesc & w) {
+    static const bool cpu = q4::cpu::runs_avx2(q4::cpu::features());
+    return cpu && w.type == q4::T_Q6_K && w.n_in % 512 == 0;
+}
+
+// xt[g * 512 + e * 16 + l] = x[g * 512 + l * 32 + e]
+void q6k_transpose_x(const float * x, int64_t k, float * xt) {
+    for (int64_t g = 0; g < k; g += 512) {
+        for (int e = 0; e < 32; ++e) {
+            for (int l = 0; l < 16; ++l) {
+                xt[g + e * 16 + l] = x[g + l * 32 + e];
+            }
+        }
+    }
+}
+
+// One block: q[e * 8 + s] = the code of value e of segment s, less 32; sc[h * 8 + s] = d * the scale of its half h.
+Q4_LANE_TARGET void q6k_block_avx2(const uint8_t * b, int8_t * q, float * sc) {
+    const __m256i m4 = _mm256_set1_epi8(15), m2 = _mm256_set1_epi8(3), off = _mm256_set1_epi8(32);
+    __m256i       r[8], a[8], c[8];
+    for (int h = 0; h < 2; ++h) {
+        const __m256i l0 = _mm256_loadu_si256((const __m256i *) (b + 64 * h));
+        const __m256i l1 = _mm256_loadu_si256((const __m256i *) (b + 64 * h + 32));
+        const __m256i qh = _mm256_loadu_si256((const __m256i *) (b + 128 + 32 * h));
+        const __m256i hi[4] = {_mm256_and_si256(qh, m2), _mm256_and_si256(_mm256_srli_epi16(qh, 2), m2),
+                               _mm256_and_si256(_mm256_srli_epi16(qh, 4), m2),
+                               _mm256_and_si256(_mm256_srli_epi16(qh, 6), m2)};
+        const __m256i lo[4] = {_mm256_and_si256(l0, m4), _mm256_and_si256(l1, m4),
+                               _mm256_and_si256(_mm256_srli_epi16(l0, 4), m4),
+                               _mm256_and_si256(_mm256_srli_epi16(l1, 4), m4)};
+        for (int c4 = 0; c4 < 4; ++c4) {
+            r[4 * h + c4] = _mm256_sub_epi8(_mm256_or_si256(lo[c4], _mm256_slli_epi16(hi[c4], 4)), off);
+        }
+    }
+    for (int i = 0; i < 4; ++i) {
+        a[i]     = _mm256_unpacklo_epi8(r[2 * i], r[2 * i + 1]);
+        a[i + 4] = _mm256_unpackhi_epi8(r[2 * i], r[2 * i + 1]);
+    }
+    for (int i = 0; i < 2; ++i) {  // c[0..3]: values 0-7 (and 16-23) of the segments, c[4..7]: 8-15 (and 24-31)
+        c[4 * i]     = _mm256_unpacklo_epi16(a[4 * i], a[4 * i + 1]);
+        c[4 * i + 1] = _mm256_unpackhi_epi16(a[4 * i], a[4 * i + 1]);
+        c[4 * i + 2] = _mm256_unpacklo_epi16(a[4 * i + 2], a[4 * i + 3]);
+        c[4 * i + 3] = _mm256_unpackhi_epi16(a[4 * i + 2], a[4 * i + 3]);
+    }
+    for (int i = 0; i < 2; ++i) {
+        for (int j = 0; j < 2; ++j) {
+            const __m256i v[2] = {_mm256_unpacklo_epi32(c[4 * i + j], c[4 * i + j + 2]),
+                                  _mm256_unpackhi_epi32(c[4 * i + j], c[4 * i + j + 2])};
+            for (int n = 0; n < 2; ++n) {
+                const int e = 8 * i + 4 * j + 2 * n;
+                _mm_storeu_si128((__m128i *) (q + 8 * e), _mm256_castsi256_si128(v[n]));
+                _mm_storeu_si128((__m128i *) (q + 8 * (e + 16)), _mm256_extracti128_si256(v[n], 1));
+            }
+        }
+    }
+    uint16_t d16;
+    std::memcpy(&d16, b + 208, 2);
+    const float d = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(d16)));
+    for (int s = 0; s < 8; ++s) {
+        sc[s]     = d * (float) (int8_t) b[192 + 2 * s];
+        sc[8 + s] = d * (float) (int8_t) b[192 + 2 * s + 1];
+    }
+}
+
+// y[t] = row . x_t for t < T, xt = the transposed activations, k values each
+Q4_LANE_TARGET void q6k_row_avx2(const uint8_t * row, int64_t k, const float * xt, int32_t T, float * y,
+                                 std::vector<int8_t> & q, std::vector<float> & sc) {
+    const int64_t nb = k / 256;
+    q.resize((size_t) k);
+    sc.resize((size_t) nb * 16);
+    for (int64_t b = 0; b < nb; ++b) {
+        q6k_block_avx2(row + b * 210, q.data() + b * 256, sc.data() + b * 16);
+    }
+    for (int32_t t = 0; t < T; ++t) {
+        const float * x  = xt + (int64_t) t * k;
+        __m256        s0 = _mm256_setzero_ps(), s1 = _mm256_setzero_ps();
+        for (int64_t b = 0; b < nb; b += 2, x += 512) {
+            const int8_t * q0 = q.data() + b * 256;
+            const float *  sb = sc.data() + b * 16;
+            for (int h = 0; h < 2; ++h) {
+                const __m256 d0 = _mm256_loadu_ps(sb + 8 * h), d1 = _mm256_loadu_ps(sb + 16 + 8 * h);
+                for (int e = 16 * h; e < 16 * h + 16; ++e) {
+                    const __m256 w0 = _mm256_cvtepi32_ps(
+                        _mm256_cvtepi8_epi32(_mm_loadl_epi64((const __m128i *) (q0 + 8 * e))));
+                    const __m256 w1 = _mm256_cvtepi32_ps(
+                        _mm256_cvtepi8_epi32(_mm_loadl_epi64((const __m128i *) (q0 + 256 + 8 * e))));
+                    s0 = _mm256_fmadd_ps(_mm256_mul_ps(d0, w0), _mm256_loadu_ps(x + 16 * e), s0);
+                    s1 = _mm256_fmadd_ps(_mm256_mul_ps(d1, w1), _mm256_loadu_ps(x + 16 * e + 8), s1);
+                }
+            }
+        }
+        float acc[16];
+        _mm256_storeu_ps(acc, s0);
+        _mm256_storeu_ps(acc + 8, s1);
+        y[t] = q4c_sum16(acc);
+    }
+}
+#endif
 
 }  // namespace
 
@@ -231,5 +348,63 @@ void q4_lane_expert_rows(const q4_lane_layer & l, int32_t expert, const float * 
         pool->parallel_for(n_embd, down_rows, 1);
     } else {
         down_rows(0, n_embd);
+    }
+}
+
+void q4_lane_matrix_rows(const q4_wdesc & w, int32_t r0, int32_t r1, const float * x, int64_t xs, int32_t T, float * y,
+                         int64_t ys, q4::thread_pool * pool) {
+    if (w.data == nullptr || x == nullptr || y == nullptr) {
+        throw q4::error("q4_dev_lane: a null matrix, input or output");
+    }
+    if (w.n_in <= 0 || w.n_out <= 0 || w.n_in > k_max_width || w.n_out > k_max_width) {
+        throw q4::error("q4_dev_lane: a matrix of " + num(w.n_out) + " rows of " + num(w.n_in) + " values");
+    }
+    try {
+        check_desc(w, w.n_in, w.n_out, "matrix", 0);
+    } catch (const q4::error & ex) {
+        throw q4::error(std::string("q4_dev_lane: ") + ex.what());
+    }
+    if (r0 < 0 || r1 < r0 || r1 > w.n_out || T < 0) {
+        throw q4::error("q4_dev_lane: rows " + num(r0) + " to " + num(r1) + " of " + num(w.n_out) + ", T " + num(T));
+    }
+    if (xs < w.n_in || ys < w.n_out) {
+        throw q4::error("q4_dev_lane: the rows are " + num(xs) + " and " + num(ys) + " values apart, " + num(w.n_in) +
+                        " and " + num(w.n_out) + " wide");
+    }
+    if (T == 0 || r0 == r1) {
+        return;
+    }
+    const matrix       m = to_matrix(w);
+    std::vector<float> xt;  // the activations as q6k_row_avx2 reads them; empty: row_dots
+#if defined(Q4_LANE_AVX2)
+    if (q6k_avx2_takes(w)) {
+        xt.resize((size_t) T * (size_t) m.n_in);
+        for (int32_t t = 0; t < T; ++t) {
+            q6k_transpose_x(x + (int64_t) t * xs, m.n_in, xt.data() + (int64_t) t * m.n_in);
+        }
+    }
+#endif
+    auto rows = [&](int64_t b, int64_t e) {
+        row_dots            rd;
+        std::vector<float>  v((size_t) T), sc;
+        std::vector<int8_t> q;
+        for (int64_t r = r0 + b; r < r0 + e; ++r) {
+#if defined(Q4_LANE_AVX2)
+            if (!xt.empty()) {
+                q6k_row_avx2(m.row((int32_t) r), m.n_in, xt.data(), T, v.data(), q, sc);
+            } else
+#endif
+            {
+                rd.run(m.type, m.row((int32_t) r), m.n_in, x, xs, T, v.data());
+            }
+            for (int32_t t = 0; t < T; ++t) {
+                y[(int64_t) t * ys + r] = v[(size_t) t];
+            }
+        }
+    };
+    if (pool != nullptr && pool->size() > 1) {
+        pool->parallel_for(r1 - r0, rows, 64);
+    } else {
+        rows(0, r1 - r0);
     }
 }

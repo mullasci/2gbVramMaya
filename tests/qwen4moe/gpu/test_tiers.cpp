@@ -89,7 +89,7 @@ int g_fail = 0;
 
 const char * const k_env[] = {"MAYA_Q4_GPU_VRAM_MIB", "MAYA_Q4_GPU_EXPERTS_VRAM", "MAYA_Q4_GPU_EXPERTS_RAM",
                               "MAYA_Q4_GPU_KV_RAM", "MAYA_Q4_EXPERT_PROFILE", "MAYA_Q4_EXPERT_PROFILE_OUT",
-                              "MAYA_Q4_GPU_EXPERT_TABLES"};
+                              "MAYA_Q4_GPU_EXPERT_TABLES", "MAYA_Q4_GPU_HEAD_HOST"};
 
 void env_clear() {
     for (const char * e : k_env) {
@@ -314,6 +314,155 @@ void test_kv_place() {
               (unsigned long long) p2.file_bytes);
     }
     std::printf("ring kept: ok\n");
+}
+
+// ---- rows of the output head on the CPU (MAYA_Q4_GPU_HEAD_HOST, q4w_options::head_host_rows).
+// The plan: nothing changes while the weights besides the experts fit; short of that, as many rows as it takes go to
+// the CPU, in whole blocks of 128 for the card; past the head, and with 0, the start is refused as before.
+void test_head_host_plan() {
+    std::unique_ptr<q4::model> m = q4::model::load("bench/qwen4moe/q4tiny-full.gguf");
+    q4w_options                wo;
+    wo.embd = 0;
+    q4_dev_info di;
+    di.backend = "emu";
+    q4_mem_need need;
+    need.fixed    = 1 << 20;
+    need.head_row = 128;
+    q4_mem_knobs k;
+    const q4w_plan full = q4w_make_plan(*m, wo);
+    const int32_t  V    = full.host.output.n_out;
+    const uint64_t rb   = full.host.output.row_bytes;
+    // what the start needs with every expert in RAM: the smallest device it is planned for without the CPU's help
+    k.head_host = 0;
+    uint64_t lo = 0, hi = 1ull << 30;
+    while (hi - lo > 1) {
+        const uint64_t mid = (lo + hi) / 2;
+        di.mem_free        = mid;
+        q4w_plan p;
+        try {
+            q4_mem_plan(*m, wo, di, 0, 0, need, k, p);
+            hi = mid;
+        } catch (const q4_no_room &) {
+            lo = mid;
+        }
+    }
+    k.head_host = -1;
+    {
+        di.mem_free = hi;
+        q4w_plan p;
+        q4_mem_plan(*m, wo, di, 0, 0, need, k, p);
+        CHECK(p.head_dev_rows == 0, "the start fits: %d rows on the card", p.head_dev_rows);
+    }
+    int32_t last = V;
+    for (uint64_t miss : {uint64_t{1}, 130 * (rb + 128), 260 * (rb + 128)}) {
+        di.mem_free = hi - miss;
+        q4w_plan p;
+        try {
+            const q4_mem_split s = q4_mem_plan(*m, wo, di, 0, 0, need, k, p);
+            CHECK(p.head_dev_rows > 0 && p.head_dev_rows % 128 == 0 && p.head_dev_rows <= last,
+                  "%llu bytes short: %d rows on the card", (unsigned long long) miss, p.head_dev_rows);
+            CHECK((uint64_t) (V - p.head_dev_rows) * (rb + 128) >= miss, "%llu bytes short: too few rows moved",
+                  (unsigned long long) miss);
+            CHECK((uint64_t) (V - p.head_dev_rows) * (rb + 128) <= miss + 256 + 129 * (rb + 128),
+                  "%llu bytes short: more rows moved than needed", (unsigned long long) miss);
+            bool said = false;
+            for (const std::string & n : s.notes) {
+                said = said || n.find("on the CPU") != std::string::npos;
+            }
+            CHECK(said, "the plan does not say that rows are on the CPU");
+            last = p.head_dev_rows;
+        } catch (const std::exception & e) {
+            CHECK(false, "%llu bytes short: %s", (unsigned long long) miss, e.what());
+        }
+    }
+    const auto refused = [&](const q4w_options & o, const q4_dev_info & d) {
+        q4w_plan p;
+        try {
+            q4_mem_plan(*m, o, d, 0, 0, need, k, p);
+        } catch (const q4_no_room &) {
+            return true;
+        }
+        return false;
+    };
+    di.mem_free = hi - (uint64_t) V * (rb + 128);
+    CHECK(refused(wo, di), "short by the whole head: not refused");
+    di.mem_free = hi - 1;
+    q4_dev_info hip = di;
+    hip.backend     = "hip";
+    CHECK(refused(wo, hip), "a backend without the step: not refused");
+    k.head_host = 0;
+    CHECK(refused(wo, di), "MAYA_Q4_GPU_HEAD_HOST=0: not refused");
+    std::printf("head rows on the CPU, the plan: ok\n");
+}
+
+// The step: the same bits whatever the share of the CPU, with --repeatable the bits of the whole head on the card; and
+// the start on a card that gets smaller: the usual one, then the small card's (short steps, KV pages in RAM), then a
+// refusal, with the same rows as long as there is one.
+void test_head_host_run(const std::string & name) {
+    std::unique_ptr<q4::model> m = q4::model::load("bench/qwen4moe/" + name + ".gguf");
+    const int64_t              V = m->hp().n_vocab;
+    const std::vector<int32_t> p = tokens(12, (uint32_t) V, 5);
+    q4::gpu_backend_options    go;
+    go.n_ctx     = 512;
+    go.n_seq_max = 2;
+    go.n_ubatch  = 64;
+    go.kv_type   = "f32";
+    for (const bool repeatable : {true, false}) {
+        go.repeatable = repeatable;
+        run_out ref;
+        for (const char * pct : {"", "1", "50", "100"}) {
+            env_clear();
+            if (*pct) {
+                setenv("MAYA_Q4_GPU_HEAD_HOST", pct, 1);
+            } else if (!repeatable) {
+                continue;  // (the fast head of the card rounds in another order)
+            }
+            auto          b = q4::make_gpu_backend(*m, go);
+            const run_out o = run(*b, p, 3, V);
+            CHECK(!*pct || b->info().description.find("on the CPU") != std::string::npos, "%s: no head rows on the CPU",
+                  name.c_str());
+            if (ref.rows.empty()) {
+                ref = o;
+            }
+            CHECK(o.rows == ref.rows && o.toks == ref.toks, "%s, repeatable %d, head host '%s': rows differ (rel %.3e)",
+                  name.c_str(), (int) repeatable, pct, rel(o.rows, ref.rows));
+        }
+    }
+    env_clear();
+    setenv("Q4_EMU_DISCRETE", "1", 1);
+    go.repeatable         = true;
+    go.n_ubatch           = 512;
+    const run_out ref     = run(*q4::make_gpu_backend(*m, go), p, 3, V);
+    int           n_small = 0, n_usual = 0;
+    bool          refused = false;
+    uint64_t      free0   = q4::make_gpu_dev_ops(go)->info(0).mem_free;
+    go.vram_reserve_given = true;
+    for (uint64_t cap = 256; cap > 0 && !refused; cap -= 8) {
+        go.vram_reserve = free0 > (cap << 20) ? free0 - (cap << 20) : 0;
+        try {
+            auto       b     = q4::make_gpu_backend(*m, go);
+            const bool small = b->info().description.find("small card") != std::string::npos;
+            CHECK(small || n_small == 0, "%llu MiB: the usual start on a smaller card than a small one",
+                  (unsigned long long) cap);
+            if (small && n_small == 0) {
+                const run_out o = run(*b, p, 3, V);
+                CHECK(o.rows == ref.rows && o.toks == ref.toks, "%s, small card: rows differ (rel %.3e)", name.c_str(),
+                      rel(o.rows, ref.rows));
+                CHECK(b->info().description.find("KV pages in RAM") != std::string::npos, "small card: KV pages not in RAM");
+                std::printf("  %s at %llu MiB: %s\n", name.c_str(), (unsigned long long) cap,
+                            b->info().description.c_str());
+            }
+            (small ? n_small : n_usual) += 1;
+        } catch (const std::exception & e) {
+            CHECK(std::string(e.what()).find("the device has") != std::string::npos, "%llu MiB: %s",
+                  (unsigned long long) cap, e.what());
+            refused = true;
+        }
+    }
+    unsetenv("Q4_EMU_DISCRETE");
+    CHECK(n_usual > 0 && n_small > 0 && refused, "%s: %d usual starts, %d small ones, refused %d", name.c_str(), n_usual,
+          n_small, (int) refused);
+    std::printf("head rows on the CPU, %s: ok\n", name.c_str());
 }
 
 // ---- pinned memory short of the drive ring (q4_expert_tiers' pin cap; as the WSL2 driver's limit, or a refused pin):
@@ -725,6 +874,15 @@ int main(int argc, char ** argv) {
     test_budget();
     test_auto_select_devices();
     test_kv_place();
+    try {
+        test_head_host_plan();
+        test_head_host_run("q4tiny-full");
+    } catch (const std::exception & e) {
+        CHECK(false, "head rows on the CPU: %s", e.what());
+    }
+    if (std::getenv("Q4T_HEAD_HOST_ONLY") != nullptr) {
+        return g_fail ? 1 : 0;
+    }
     test_ring_short();
     test_fitq_drive_prefill();
     if (argc > 1) {  // the models named; Q4T_QUICK=1: Q8_0 KV and its combined setting only (the sanitizer runs)

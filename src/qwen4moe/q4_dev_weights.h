@@ -170,6 +170,10 @@ struct q4w_options {
     bool                  pin_mtp_vram  = false;  // keep MTP layer routed experts resident in VRAM (Pascal / opt-in)
     bool                  drop_mmap     = false;  // release clean mmap page-cache copies after upload (Pascal / opt-in)
     bool                  mtp_q4        = false;  // convert external Q8_0 MTP dense/head tensors to T_Q4_0 at load
+    // rows of output.weight, the last ones, that stay on the host and are computed there (q4_lane_matrix_rows); the
+    // device holds the rows before them, a multiple of 128. 0: the whole matrix on the device. A GGUF matrix of its
+    // own only (not tied to the embedding), and not with the MTP block, whose drafts read the whole matrix
+    int32_t               head_host_rows = 0;
     std::string           backend = "GPU";  // named when a type has no decoder (3.4): "tensor <name>: type <type> is
                                             // not supported by the <backend> backend"
 };
@@ -184,6 +188,7 @@ struct q4w_plan {
     std::vector<int>        layer_dev;      // [n_planned]
     int                     embd_dev = -1;  // -1: the token embedding stays on the host
     int                     head_dev = 0;   // output, head (and the MTP block)
+    int32_t                 head_dev_rows = 0;  // rows of output on head_dev when the host computes the rest; 0: all
     std::vector<q4w_tensor> tensors;
     q4w_views               host;  // over the mapped file and the host copies of the vectors
     q4w_views               dev;   // after q4w_upload: device pointers (empty views before; host-only ones stay empty)

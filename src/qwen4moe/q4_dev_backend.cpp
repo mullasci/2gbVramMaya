@@ -29,6 +29,7 @@
 #include "q4_dev_forward.h"
 #include "q4_dev_hcfast.h"
 #include "q4_fitq.h"
+#include "q4_dev_lane.h"
 #include "q4_dev_lane_fitq.h"
 #include "q4_dev_pipeline.h"
 #include "q4_dev_tiers.h"
@@ -73,6 +74,12 @@ bool is_out_of_memory(const std::exception & e) {
 }
 
 constexpr uint64_t k_retry_step = 256ull << 20;
+
+// The start of a card that has no room for the usual one (small_card_start): the inputs of a prompt step, the bytes
+// left free, and what a retry after an out-of-memory leaves free on top.
+constexpr int32_t  k_small_chunk      = 32;
+constexpr uint64_t k_small_reserve    = 64ull << 20;
+constexpr uint64_t k_small_retry_step = 32ull << 20;
 
 uint64_t align_up(uint64_t v, uint64_t a) {
     return (v + a - 1) / a * a;
@@ -550,8 +557,8 @@ class dev_backend final : public q4::backend {
         so.pool         = step_pool_.get();
         so.n_slots      = n_s_;
         builder_.reset(new q4_step_builder(m, Tc_, false, so, nullptr));
-        const q4_step_layout & lay = builder_->layout();
-        out_cap_                   = std::min<int32_t>(64, Tc_);
+        const q4_step_layout lay = builder_->layout();
+        out_cap_                 = std::min<int32_t>(64, Tc_);
 
         // Host step record buffers (one per pipeline slot; pinned when supported).
         rec_pin_.assign((size_t) pipe_slots_, nullptr);
@@ -586,12 +593,19 @@ class dev_backend final : public q4::backend {
         int                      retries     = 0;
         uint64_t                 retry_extra = 0;
         std::string              retry_first;
-        for (const uint64_t extra : {uint64_t{0}, k_retry_step, 3 * k_retry_step, 7 * k_retry_step}) {
+        for (int attempt = 0; attempt < 4; ++attempt) {
+            const uint64_t extra = ((1ull << attempt) - 1) * (small_card_ ? k_small_retry_step : k_retry_step);
             try {
-                notes       = place(lay, dis, extra);
+                notes       = place(builder_->layout(), dis, extra);
                 retry_extra = extra;
                 refused.clear();
                 break;
+            } catch (const q4_no_room &) {
+                if (small_card_ || !small_card_start(so, di0)) {
+                    throw;
+                }
+                unplace();
+                attempt = -1;  // from the start, as a small card
             } catch (const std::exception & e) {
                 if (!is_out_of_memory(e)) {
                     throw;
@@ -2573,6 +2587,7 @@ class dev_backend final : public q4::backend {
         n.n_seq = std::max<int32_t>(1, n_s_);
         n.chunk_reads = prefill_ != 0 && !opt_.repeatable && q4_dev_forward_tables_batched(m_);
         const uint64_t win_bytes = windows_.bytes(pt.sl.slot_bytes);
+        n.head_row = pt.has_head ? 4 * std::min<uint64_t>(64, T) : 0;
         n.fixed = rec_bytes * (uint64_t) pipe_slots_ + (pt.sl.slot_bytes + pt.kl.clock_slot_bytes + pt.kl.ring_slot_bytes) * n_s_ + win_bytes +
                   (pt.has_attn ? 4 * (uint64_t) n_s_ * (uint64_t) max_pg_ : 0) +
                   4 * (uint64_t) q4_dev_forward_ints(m_, Tc_, opt_.n_ctx) +
@@ -3159,6 +3174,25 @@ class dev_backend final : public q4::backend {
 
     // ---- placement -----------------------------------------------------------------------------------------------
 
+    // The card has no room for what must be on it, even with rows of the output head on the CPU: plan again for a small
+    // card, with short prompt steps (their scratch and logits), a small reserve and the KV pages in RAM. A chunk, a
+    // reserve or a place of the pages that was asked for stands. false: this start cannot (the refusal stands).
+    bool small_card_start(const q4_step_options & so, const q4_dev_info & di) {
+        q4w_options wo;
+        wo.mtp = mtp_;
+        if (n_dev_ != 1 || opt_.kv_override || opt_.kv_resident || q4_mem_knobs_env().head_host == 0 ||
+            !q4_head_host_why(m_, wo, di).empty()) {
+            return false;
+        }
+        small_card_ = true;
+        if (opt_.n_ubatch == 512 && std::getenv("MAYA_Q4_GPU_UBATCH") == nullptr && Tc_ > k_small_chunk) {
+            Tc_ = k_small_chunk;  // (win_cap_ is at most 16; the host's record buffers are only larger than needed)
+            builder_.reset(new q4_step_builder(m_, Tc_, false, so, nullptr));
+            out_cap_ = std::min<int32_t>(64, Tc_);
+        }
+        return true;
+    }
+
     std::vector<std::string> place(const q4_step_layout & lay, const std::vector<q4_dev_info> & dis, uint64_t extra) {
         const q4::hparams & hp    = m_.hp();
         const int64_t       k0    = hp.n_expert_used.empty() ? 1 : hp.n_expert_used[0];
@@ -3168,6 +3202,12 @@ class dev_backend final : public q4::backend {
             knobs.kv_ram = 1;
             knobs.kv_vram_ctx = -1;
         }
+        if (small_card_ && knobs.kv_ram < 0 && knobs.kv_vram_ctx < 0) {
+            knobs.kv_ram = 1;
+        }
+        const uint64_t reserve = extra + (small_card_ && !opt_.vram_reserve_given
+                                              ? std::min(opt_.vram_reserve, k_small_reserve)
+                                              : opt_.vram_reserve);
         const q4::os::memory_info mi = q4::os::query_memory();
         // Placement by use (q4_dev_tiers.h): without a profile named in the environment, the one this PC learned
         // for this model is read for the first placement and written back when the backend closes. It lives beside
@@ -3599,7 +3639,7 @@ class dev_backend final : public q4::backend {
         if (n_dev_ == 1) {
             wo.layer_counts.clear();
             const q4_mem_split ms =
-                q4_mem_plan(m_, wo, dis[0], opt_.vram_reserve + extra, opt_.ram_experts, needs[0], knobs, plan_);
+                q4_mem_plan(m_, wo, dis[0], reserve, opt_.ram_experts, needs[0], knobs, plan_);
             streaming        = ms.streaming;
             kv_ram[0]        = ms.kv_ram;
             kv_vram_pages[0] = ms.kv_vram_pages;
@@ -3607,6 +3647,10 @@ class dev_backend final : public q4::backend {
             kraw_ram[0]      = ms.kraw_ram;
             hot              = ms.hot;
             notes            = ms.notes;
+            if (small_card_) {
+                notes.push_back("small card: prompt steps of " + std::to_string(Tc_) + " inputs, " + fmt_mib(reserve) +
+                                " of the card left free");
+            }
         } else {
             const q4_mem_split_multi ms = q4_mem_plan_multi(m_, wo, dis, opt_.vram_reserve + extra, opt_.ram_experts,
                                                             needs, knobs, plan_);
@@ -3873,17 +3917,20 @@ class dev_backend final : public q4::backend {
             pt.f.dev_i32 = static_cast<int32_t *>(take(pt, b_i32, "the step's expert columns"));
             pt.f.dev_f32 = static_cast<float *>(take(pt, b_f32, "the step's routing weights"));
             if (pt.has_head) {
-                pt.f.logits = static_cast<float *>(take(pt, b_logit, "the logits rows"));
+                const bool host_rows = plan_.head_dev_rows > 0;  // (the rest of the head's rows: run_host_head)
+                pt.f.logits          = static_cast<float *>(
+                    take(pt, host_rows ? b_logit / hp.n_vocab * (uint64_t) plan_.head_dev_rows : b_logit,
+                         "the logits rows"));
                 const bool is_cuda_cc60 = (pt.di.backend == "cuda" && pt.di.cc >= 60);
                 if ((pt.di.backend == "sycl" ||
                      ((n_dev_ > 1 || pt.di.caps.sched_units() >= 32) && pt.di.backend == "hip") || is_cuda_cc60) &&
-                    !opt_.repeatable) {
+                    !opt_.repeatable && !host_rows) {
                     argmax_scratch_ =
                         take(pt, (uint64_t) out_cap_ * 64ull * 16ull, "the greedy argmax scratch");
                     argmax_out_dev_ = static_cast<int32_t *>(
                         take(pt, (uint64_t) out_cap_ * sizeof(int32_t), "the greedy argmax output"));
                 }
-                if (top_on_) {
+                if (top_on_ && !host_rows) {
                     top_cap_     = std::min<int32_t>(out_cap_, 16);
                     top_scratch_ = take(pt, (uint64_t) top_cap_ * Q4A_ROW_NB * (Q4A_ROW_K + 1) * sizeof(q4a_top),
                                         "the verify step's top-k scratch");
@@ -4299,6 +4346,26 @@ class dev_backend final : public q4::backend {
                 }
             }
         }
+        if (plan_.head_dev_rows > 0) {  // the card's rows of the output head; run_host_head computes the others
+            dev_part & pt    = parts_[(size_t) head_dev_];
+            pt.head_r0       = 0;
+            pt.head_nr       = plan_.head_dev_rows;
+            pt.head_w        = plan_.dev.output;
+            pt.head_logits   = pt.f.logits;
+            pt.head_cur      = static_cast<float *>(
+                take(pt, (uint64_t) out_cap_ * (uint64_t) hp.n_embd * sizeof(float), "the output head's input"));
+            pt.f.head_cur     = pt.head_cur;
+            pt.f.skip_head_mm = true;
+            head_pin_rows_    = std::min<int32_t>(out_cap_, 8);
+            head_pin_         = static_cast<float *>(
+                ops_->alloc(head_dev_, (size_t) head_pin_rows_ * ((size_t) hp.n_embd + (size_t) pt.head_nr) * sizeof(float),
+                            q4_mem::host_pinned));
+            if (!head_pool_) {
+                head_pool_.reset(new q4::thread_pool(std::max(1, q4::physical_core_count()), q4::numa::mode::off));
+            }
+            host_head_    = true;
+            sharded_head_ = true;
+        }
         sync_all();
         return notes;
     }
@@ -4370,6 +4437,7 @@ class dev_backend final : public q4::backend {
         }
         sharded_head_ = false;
         split_head_   = false;
+        host_head_    = false;
         if (tiers_) {
             try {
                 tiers_.reset();
@@ -5757,7 +5825,47 @@ class dev_backend final : public q4::backend {
         }
     }
 
+    // The head with its first rows on the card and the others on the CPU: the head's input comes to the host, and the
+    // CPU computes its rows while the card computes and sends its own. Both sides use the canonical arithmetic, with
+    // and without --repeatable, so the logits do not depend on how many rows the card had room for.
+    void run_host_head(int32_t n_out, float * host_dst) {
+        const dev_part & pt    = parts_[(size_t) head_dev_];
+        const int64_t    E     = (int64_t) info_.n_embd;
+        const int64_t    V     = (int64_t) info_.n_vocab;
+        const int64_t    nr    = pt.head_nr;
+        float * const    x_pin = head_pin_;
+        float * const    y_pin = head_pin_ + (int64_t) head_pin_rows_ * E;
+        fb_->set_kernels2(false);
+        fb_->set_fast(false);
+        for (int32_t at = 0; at < n_out; at += head_pin_rows_) {
+            const int32_t n   = std::min<int32_t>(head_pin_rows_, n_out - at);
+            float * const dst = host_dst + (int64_t) at * V;
+            ops_->copy(pt.L, x_pin, pt.head_cur + (int64_t) at * E, (size_t) (n * E) * sizeof(float));
+            const int ev = ops_->event_record(pt.L);
+            q4a_mm    a{};
+            a.w   = pt.head_w;
+            a.x   = pt.head_cur + (int64_t) at * E;
+            a.ldx = (int32_t) E;
+            a.y   = pt.head_logits;
+            a.ldy = (int32_t) nr;
+            a.T   = n;
+            ops_->mm(pt.L, a);
+            ops_->copy(pt.L, y_pin, pt.head_logits, (size_t) (n * nr) * sizeof(float));
+            q4_dev_wait(*ops_, ev);
+            ops_->event_free(ev);
+            q4_lane_matrix_rows(plan_.host.output, (int32_t) nr, (int32_t) V, x_pin, E, n, dst, V, head_pool_.get());
+            ops_->sync(pt.L);
+            for (int32_t r = 0; r < n; ++r) {
+                std::memcpy(dst + (int64_t) r * V, y_pin + (int64_t) r * nr, (size_t) nr * sizeof(float));
+            }
+        }
+    }
+
     void run_sharded_head(int32_t n_out, float * host_dst) {
+        if (host_head_) {
+            run_host_head(n_out, host_dst);
+            return;
+        }
         const int64_t    E       = (int64_t) info_.n_embd;
         const int64_t    V       = (int64_t) info_.n_vocab;
         const size_t     cur_b   = (size_t) ((int64_t) n_out * E) * sizeof(float);
@@ -6757,6 +6865,9 @@ class dev_backend final : public q4::backend {
     std::unique_ptr<q4_expert_tiers> tiers_;
     std::unique_ptr<q4_kv_pages>     pages_;
     std::unique_ptr<q4::thread_pool> step_pool_;
+    std::unique_ptr<q4::thread_pool> head_pool_;           // the CPU's rows of the output head (run_host_head)
+    bool                             host_head_  = false;  // the CPU computes the head's last rows (sharded_head_ too)
+    bool                             small_card_ = false;  // planned for a card without room (small_card_start)
     std::unique_ptr<q4_step_builder> builder_;
     std::vector<std::vector<uint8_t>> rec_h_;
     std::vector<uint8_t *>           rec_pin_;

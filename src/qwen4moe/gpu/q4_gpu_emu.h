@@ -876,7 +876,7 @@ inline hipError_t hipGetDeviceProperties(hipDeviceProp_t * p, int d) {
     p->multiProcessorCount = 1;
     p->sharedMemPerBlock   = 65536;
     p->totalGlobalMem      = q4emu::device_mem();
-    p->integrated          = 1;
+    p->integrated          = std::getenv("Q4_EMU_DISCRETE") != nullptr ? 0 : 1;  // (tests: a card's memory plan)
     p->maxThreadsPerBlock  = 1024;
     p->canMapHostMemory    = 1;
     p->pciBusID            = d;

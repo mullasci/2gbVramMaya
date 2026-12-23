@@ -1380,6 +1380,7 @@ int run(int argc, char ** argv) {
             g.verify_window = with_win ? 8 : 0;
             if (a.vram_gb > 0.0) {   // (--reserve-gb: the memory the plan must leave free on the card)
                 g.vram_reserve = (uint64_t) (a.vram_gb * (double) (1u << 30));
+                g.vram_reserve_given = true;
             }
             if (!a.gpus_wanted.empty()) {
                 g.devices = a.gpus_wanted;
@@ -1663,7 +1664,18 @@ int run(int argc, char ** argv) {
     // the backend
     std::unique_ptr<q4::backend> be;
     try {
-        be = make_backend(*m, threads, ctx, dc.mtp, dc.mtp || dc.lookup || a.dflash2);
+        try {
+            be = make_backend(*m, threads, ctx, dc.mtp, dc.mtp || dc.lookup || a.dflash2);
+        } catch (const q4_no_room & e) {
+            if (a.drafting != "auto" || !dc.mtp) {
+                throw;
+            }
+            // the MTP block was auto's choice, not the user's: a card without the room for it starts without it
+            say(std::string("maya-qwen4moe: no MTP drafts, the card has no room for the MTP block: ") + e.what());
+            dc.mtp = false;
+            dc.why = "--drafting auto: the card has no room for the MTP block";
+            be     = make_backend(*m, threads, ctx, false, dc.lookup || a.dflash2);
+        }
     } catch (const std::exception & e) {
         return fail(e.what(), 1);
     }

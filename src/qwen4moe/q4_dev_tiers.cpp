@@ -5,6 +5,7 @@
 
 #include "q4_dev_tiers.h"
 #include "q4_dev_step.h"
+#include "q4_quant.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -215,6 +216,7 @@ q4_mem_knobs q4_mem_knobs_env() {
     k.experts_ram_pct  = env_int("MAYA_Q4_GPU_EXPERTS_RAM", 0, 100, -1);
     k.kv_ram           = env_int("MAYA_Q4_GPU_KV_RAM", 0, 1, -1);
     k.kv_vram_ctx      = env_int("MAYA_Q4_GPU_KV_VRAM_CTX", 0, 1048576, -1);
+    k.head_host        = env_int("MAYA_Q4_GPU_HEAD_HOST", 0, 100, -1);
     k.mtp_vram         = env_int("MAYA_Q4_GPU_MTP_VRAM", 0, 1, -1);
     k.drop_mmap        = env_int("MAYA_Q4_GPU_DROP_MMAP", 0, 1, -1);
     k.expert_tables    = env_int("MAYA_Q4_GPU_EXPERT_TABLES", 0, 1, 0) == 1;
@@ -444,8 +446,46 @@ void q4_expert_profile_write(const std::string & path, uint32_t n_planned, uint3
     }
 }
 
+std::string q4_head_host_why(const q4::model & m, const q4w_options & wo, const q4_dev_info & di) {
+    const q4::gguf_tensor * o = m.w().output;
+    if (di.backend != "cuda" && di.backend != "emu") {
+        return "the " + di.backend + " backend has no such step";
+    }
+    if (wo.mtp) {
+        return "drafting with the MTP block needs the whole head on the card";
+    }
+    if (o == nullptr || m.w().output_tied) {
+        return "the head shares its matrix with the token embedding";
+    }
+    if (o->type == q4::T_FITQ || !q4::quant_can_dequantize(o->type) || (wo.dense8 && o->type == q4::T_BF16)) {
+        return std::string("the head's type (") + q4::type_name(o->type) + ") is not one the CPU rows take";
+    }
+    if (o->ne[1] < 256) {
+        return "the head has " + std::to_string(o->ne[1]) + " rows";
+    }
+    return std::string();
+}
+
 q4_mem_split q4_mem_plan(const q4::model & m, q4w_options wo, const q4_dev_info & di, uint64_t vram_reserve,
                          uint64_t ram_experts_opt, const q4_mem_need & need, const q4_mem_knobs & k, q4w_plan & plan) {
+    // The plan again with `rows` more rows of the output head on the CPU, or as many as leave the card whole blocks of
+    // 128 rows and at least one.
+    const auto with_host_rows = [&](uint64_t rows) {
+        const uint64_t V    = (uint64_t) m.w().output->ne[1];
+        const uint64_t keep = std::max<uint64_t>(sub0(V, (uint64_t) wo.head_host_rows + rows) / 128 * 128, 128);
+        q4w_options    w2   = wo;
+        q4_mem_need    n2   = need;
+        w2.head_host_rows   = (int32_t) (V - keep);
+        n2.fixed            = sub0(n2.fixed, (uint64_t) (w2.head_host_rows - wo.head_host_rows) * need.head_row);
+        return q4_mem_plan(m, w2, di, vram_reserve, ram_experts_opt, n2, k, plan);
+    };
+    if (k.head_host > 0 && wo.head_host_rows == 0) {
+        const std::string why = q4_head_host_why(m, wo, di);
+        if (!why.empty()) {
+            throw error("MAYA_Q4_GPU_HEAD_HOST=" + std::to_string(k.head_host) + ": " + why);
+        }
+        return with_host_rows(((uint64_t) m.w().output->ne[1] * (uint64_t) k.head_host + 99) / 100);
+    }
     q4_mem_split              s;
     const q4::os::memory_info mi = q4::os::query_memory();
     s.usable                     = q4_dev_usable(di, vram_reserve, mi, k.vram_cap);
@@ -525,10 +565,19 @@ q4_mem_split q4_mem_plan(const q4::model & m, q4w_options wo, const q4_dev_info 
     const uint64_t dev_other    = sub0(need.fixed, s.kraw_ram ? need.kraw : 0) + kv_vram_bytes;
     if (s.usable < dev_other + w_fixed) {
         if (!di.integrated) {
-            throw error("GPU backend: the device has " + mib(s.usable) + " for this backend; the state, scratch" +
-                        std::string(kv_vram_bytes == 0 ? "" : " and KV pages") + " need " + mib(dev_other) +
-                        " and the weights besides the routed experts " + mib(w_fixed) +
-                        " (a shorter context, fewer parallel sequences or the q8 KV cache need less)");
+            if (k.head_host != 0 && q4_head_host_why(m, wo, di).empty()) {
+                const uint64_t miss = dev_other + w_fixed - s.usable;
+                const uint64_t row  = q4::row_bytes(m.w().output->type, m.w().output->ne[0]) + need.head_row;
+                const uint64_t rows = (miss + k_al) / row + 1;  // (k_al: the matrix's own rounding)
+                if (rows + 128 <= (uint64_t) m.w().output->ne[1] - (uint64_t) wo.head_host_rows) {
+                    return with_host_rows(rows);
+                }
+            }
+            throw q4_no_room("GPU backend: the device has " + mib(s.usable) +
+                             " for this backend; the state, scratch" +
+                             std::string(kv_vram_bytes == 0 ? "" : " and KV pages") + " need " + mib(dev_other) +
+                             " and the weights besides the routed experts " + mib(w_fixed) +
+                             " (a shorter context, fewer parallel sequences or the q8 KV cache need less)");
         }
         // an APU's memory is the host's: below the system's share the run still takes what it needs
         s.notes.push_back("integrated GPU: the memory budget (" + mib(s.usable) +
@@ -549,6 +598,11 @@ q4_mem_split q4_mem_plan(const q4::model & m, q4w_options wo, const q4_dev_info 
                                                 "the OS counts " + mib(mi.ram_total) + " of the same memory as RAM)"
                                               : " (integrated: min(GPU free - reserve, MemAvailable - max(8 GiB, 8 % of RAM)))") +
                       (k.vram_cap > 0 ? ", capped by MAYA_Q4_GPU_VRAM_MIB" : ""));
+    if (wo.head_host_rows > 0) {
+        s.notes.push_back("output head: " + std::to_string(p1.head_dev_rows) + " rows on the card, " +
+                          std::to_string(wo.head_host_rows) + " on the CPU (" +
+                          mib((uint64_t) wo.head_host_rows * p1.host.output.row_bytes) + ")");
+    }
     if (s.kv_vram_pages > 0 && s.kv_ram_pages > 0) {
         s.notes.push_back("KV pages hybrid: " + std::to_string(s.kv_vram_pages) + " in VRAM (" + mib(kv_vram_bytes) +
                           ", " + std::to_string((int64_t) s.kv_vram_pages * need.kv_page_cells) + " positions) + " +
