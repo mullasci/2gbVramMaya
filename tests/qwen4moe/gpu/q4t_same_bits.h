@@ -38,6 +38,12 @@
 //   kv_only       after trunk steps the drafter block's K/V pages, pools and indexer keys (the whole state record)
 //                 are byte-equal whether the block ran in full or wrote K and V only, on the fast and on the exact
 //                 path, and the drafts that follow are the same
+//   ram_blocks    MAYA_Q4_GPU_RAM_BLOCKS: a model whose routed experts are in RAM gives the same rows, tokens and
+//                 state record whether the kernels read each weight over the bus where it lies or copy an expert's
+//                 rows to group-local memory first, on the fast and on the exact path; the emulation also checks that
+//                 the switch changed the kernels, and changes none when every expert is in VRAM. On a device also the
+//                 tiny models of the usual quant types, and one layer of every weight type at the sizes of a real
+//                 file (rows of 2048 values), with the time of both ways
 //   prefix        with the draft head reading a short prefix of the vocabulary the drafts stay inside it, and the
 //                 text written with drafting on is the text written with drafting off
 //   cpu_side      a FITQ model whose RAM-held experts are computed by the host gives the rows of the same model
@@ -73,6 +79,7 @@
 #include "q4_dev_weights.h"
 #include "q4_draft.h"
 #include "q4_model.h"
+#include "q4_quant.h"
 #include "q4_sampler.h"
 #include "q4t_tiny_fitq.h"
 
@@ -89,6 +96,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <set>
 #include <string>
 #include <vector>
 #if defined(_WIN32)
@@ -115,6 +123,8 @@ struct not_possible {
 };
 // what the device layer has to add to an error (the emulation keeps the reason of a refused launch); set by the driver
 inline std::function<std::string()> g_more;
+// runs a function and returns the kernels it launched, where the driver can watch them (the emulation); else not set
+inline std::function<std::set<const void *>(const std::function<void()> &)> g_launched;
 
 // a path from UTF-8 text and back (the engine takes its paths as UTF-8)
 inline fs::path from_u8(const std::string & s) {
@@ -157,6 +167,7 @@ inline const char * const k_env[] = {
     "MAYA_Q4_EXPERT_PROFILE",     "MAYA_Q4_EXPERT_PROFILE_OUT", "MAYA_Q4_GPU_EXPERT_TABLES",     "MAYA_Q4_GPU_EXPERT_SWAP",
     "MAYA_Q4_GPU_RAM_EXPERTS",    "MAYA_Q4_GPU_DRAFT_VOCAB",    "MAYA_Q4_GPU_RAM_EXPERTS_STATS", "MAYA_Q4_GPU_KERNELS2",
     "MAYA_Q4_GPU_FITQ_FAST",      "MAYA_Q4_GPU_EXPERT_LEND",    "MAYA_Q4_GPU_EXPERT_LEND_CHECK", "MAYA_Q4_GPU_UBATCH",
+    "MAYA_Q4_GPU_RAM_BLOCKS",
 };
 
 inline void env_clear() {
@@ -2026,6 +2037,220 @@ inline void case_cpu_side_gguf(const setup &, const tiny & t) {
     std::printf("  cpu_side, %s: done (%d layers, %d slots computed by the host)\n", n, layers, slots_host);
 }
 
+// ---- experts in RAM, read in place or copied first ------------------------------------------------------------
+inline void case_ram_blocks(const setup &, const tiny & t) {
+    const char *               n = t.name.c_str();
+    const int64_t              V = t.m->hp().n_vocab;
+    const std::vector<int32_t> p = tokens(12, (uint32_t) V, 71);
+    struct outcome {
+        run_out                r;
+        std::set<const void *> kernels;
+    };
+    auto go = [&](const char * vram, const char * blocks, bool exact) {
+        env_scope e({{"MAYA_Q4_GPU_EXPERTS_VRAM", vram}, {"MAYA_Q4_GPU_EXPERT_SWAP", "off"},
+                     {"MAYA_Q4_GPU_EXPERT_LEND", "off"}, {"MAYA_Q4_GPU_RAM_BLOCKS", blocks}});
+        start st;
+        st.repeatable = exact;
+        st.mtp        = t.m->has_mtp();
+        auto       b  = make(*t.m, st);
+        const bool in_ram = std::string(vram) == "0";
+        SB_CHECK(in_ram == (b->info().experts_ram > 0), "%s ram_blocks: %u experts in RAM with %s %% of them in VRAM",
+                 n, (unsigned) b->info().experts_ram, vram);
+        outcome    o;
+        const auto fn = [&] { o.r = run(*b, p, 2, V, true); };
+        if (g_launched) {
+            o.kernels = g_launched(fn);
+        } else {
+            fn();
+        }
+        return o;
+    };
+    for (const bool exact : {false, true}) {
+        const char *  path = exact ? "the exact path" : "the fast path";
+        const outcome in_place = go("0", "0", exact), copied = go("0", "1", exact);
+        SB_CHECK(same_bits(copied.r.rows, in_place.r.rows) && copied.r.toks == in_place.r.toks, "%s ram_blocks: on %s "
+                 "the rows of experts copied first differ from those read in place, first at row %lld", n, path,
+                 first_diff(copied.r.rows, in_place.r.rows, V));
+        SB_CHECK(copied.r.state == in_place.r.state && copied.r.drafts == in_place.r.drafts &&
+                     same_bits(copied.r.draft_p, in_place.r.draft_p),
+                 "%s ram_blocks: on %s the state record or the drafts differ", n, path);
+        SB_CHECK(!g_launched || copied.kernels != in_place.kernels, "%s ram_blocks: on %s the switch changed no "
+                 "kernel, so the comparison proves nothing", n, path);
+    }
+    if (g_launched) {
+        const outcome off = go("100", "0", true), on = go("100", "1", true);
+        SB_CHECK(!off.kernels.empty() && on.kernels == off.kernels, "%s ram_blocks: with every expert in VRAM the "
+                 "switch must change no kernel", n);
+    }
+    std::printf("  ram_blocks, %s: done\n", n);
+}
+
+// One layer of every weight type at the sizes of a real file, the experts in pinned RAM behind tables: gate and up rows
+// of 2048 values, which no tiny model has (the longer ones go through group-local memory in pieces). Prints the time of
+// the two passes in microseconds both ways: what the switch is worth on this device.
+inline void case_ram_shapes(const setup &) {
+    const int32_t E = 2048, F = 512, ne = 4, k0 = 2, T_max = 12, lda = 2 * F;
+    struct side {
+        std::unique_ptr<q4_dev_ops> ops;
+        q4_dev_fb *                 fb = nullptr;
+    } sides[2];
+    for (int on : {0, 1}) {
+        env_scope               e({{"MAYA_Q4_GPU_RAM_BLOCKS", on ? "1" : "0"}});
+        q4::gpu_backend_options go;
+        go.devices    = {0};
+        sides[on].ops = q4::make_gpu_dev_ops(go);
+        sides[on].fb  = dynamic_cast<q4_dev_fb *>(sides[on].ops.get());
+        if (sides[on].fb == nullptr) {
+            SB_CHECK(false, "ram_blocks: the device library has no fallback interface");
+            return;
+        }
+        sides[on].fb->reserve_fast(0, 16 * 2 * (uint64_t) E);  // the activation codes of eight inputs
+    }
+    q4_dev_ops &    ops = *sides[0].ops;  // the buffers are one side's; both work on the same device
+    const q4_launch L{0, q4_queue_compute};
+    uint64_t        x   = 4711;
+    auto            rnd = [&x]() {
+        x = x * 6364136223846793005ull + 1442695040888963407ull;
+        return (uint32_t) (x >> 33);
+    };
+    // random weights whose scales are finite: the encoder's where the type has one, else bytes whose 16-bit fields
+    // are FP16 numbers below 1 wherever the format keeps its scales
+    auto weight = [&](uint32_t type, int64_t n_in, int64_t rows, uint8_t * dst) {
+        const uint64_t rb = q4::row_bytes(type, n_in);
+        if (q4::quant_can_quantize(type)) {
+            std::vector<float> row((size_t) n_in);
+            for (int64_t r = 0; r < rows; ++r) {
+                for (float & v : row) {
+                    v = (float) ((int32_t) (rnd() % 2001) - 1000) / 8000.0f;
+                }
+                q4::quantize_row(type, row.data(), dst + (uint64_t) r * rb, n_in);
+            }
+            return;
+        }
+        for (uint64_t i = 0; i + 1 < rb * (uint64_t) rows; i += 2) {
+            const uint16_t u = (uint16_t) (rnd() & 0x3bffu);
+            std::memcpy(dst + i, &u, 2);
+        }
+    };
+    std::vector<std::pair<void *, q4_mem>> held;
+    auto take = [&](size_t bytes, q4_mem kind) {
+        void * q = ops.alloc(0, bytes, kind);
+        held.emplace_back(q, kind);
+        return q;
+    };
+    auto put = [&](const auto & v) {
+        void * q = take(v.size() * sizeof(v[0]), q4_mem::device);
+        ops.copy(L, q, v.data(), v.size() * sizeof(v[0]));
+        ops.sync(L);
+        return static_cast<typename std::decay<decltype(v[0])>::type *>(q);
+    };
+    std::vector<float>   cur((size_t) T_max * E), sh((size_t) T_max * E), wts((size_t) T_max * k0);
+    std::vector<int32_t> sel((size_t) T_max * k0);
+    for (float & v : cur) {
+        v = (float) ((int32_t) (rnd() % 2001) - 1000) / 500.0f;
+    }
+    for (float & v : sh) {
+        v = (float) ((int32_t) (rnd() % 2001) - 1000) / 1000.0f;
+    }
+    for (size_t i = 0; i < sel.size(); ++i) {
+        sel[i] = (int32_t) ((i / k0 + i % k0) % ne);  // distinct experts of one input
+        wts[i] = (float) (1 + rnd() % 100) / 100.0f;
+    }
+    q4a_moe a{};
+    a.cur    = put(cur);
+    a.ldx    = E;
+    a.sel    = put(sel);
+    a.lsel   = k0;
+    a.k0     = k0;
+    a.k_il   = k0;
+    a.wts    = put(wts);
+    a.lwt    = k0;
+    a.act    = static_cast<float *>(take((size_t) T_max * k0 * lda * 4, q4_mem::device));
+    a.lda    = lda;
+    a.lane   = static_cast<float *>(take((size_t) T_max * k0 * E * 4, q4_mem::device));
+    a.ldlane = E;
+    a.sh     = put(sh);
+    a.ldh    = E;
+    a.out    = static_cast<float *>(take((size_t) T_max * E * 4, q4_mem::device));
+    a.ldo    = E;
+    a.n_ff   = F;
+    a.n_embd = E;
+    a.n_expert = ne;
+
+    const size_t kept = held.size();
+#define Q4_CASE(T) q4::T_##T,
+    const uint32_t every_type[] = {Q4_WTYPES(Q4_CASE)};
+#undef Q4_CASE
+    std::printf("  one layer, 2 experts an input, in RAM: us in place / us copied first\n");
+    for (uint32_t ty : every_type) {
+        auto experts = [&](int32_t n_in, int32_t n_out) {
+            const uint64_t eb   = q4::row_bytes(ty, n_in) * (uint64_t) n_out;
+            const uint64_t step = (eb + 63) / 64 * 64;
+            uint8_t *      ram  = static_cast<uint8_t *>(take((size_t) (step * ne), q4_mem::host_mapped));
+            std::vector<const uint8_t *> tab;
+            for (int32_t e = 0; e < ne; ++e) {
+                tab.push_back(ram + (uint64_t) e * step);
+                weight(ty, n_in, n_out, ram + (uint64_t) e * step);
+            }
+            q4_wdesc w;
+            w.type      = ty;
+            w.n_in      = n_in;
+            w.n_out     = n_out;
+            w.row_bytes = q4::row_bytes(ty, n_in);
+            w.experts   = put(tab);
+            return w;
+        };
+        a.gate = experts(E, F);
+        a.up   = experts(E, F);
+        a.down = experts(F, E);
+        std::string line;
+        for (const auto & c : {std::pair<bool, int32_t>{false, 1}, {true, 1}, {true, T_max}}) {
+            const bool exact = c.first;
+            a.T              = c.second;
+            std::vector<float> out[2], act[2];
+            double             us[2] = {0.0, 0.0};
+            for (int on : {0, 1}) {
+                q4_dev_ops & o = *sides[on].ops;
+                sides[on].fb->set_fast_class(exact ? 0u : (uint32_t) q4fast_experts);
+                sides[on].fb->set_fast(!exact);
+                out[on].resize((size_t) a.T * E);
+                act[on].resize((size_t) a.T * k0 * lda);
+                for (int rep = 0; rep < 3; ++rep) {
+                    o.fill(L, a.out, 0xff, out[on].size() * 4);
+                    o.fill(L, a.act, 0xff, act[on].size() * 4);
+                    o.sync(L);
+                    const auto t0 = std::chrono::steady_clock::now();
+                    o.moe_up(L, a);
+                    o.moe_down(L, a);
+                    o.sync(L);
+                    const double t = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() * 1e6;
+                    us[on]         = rep == 0 ? t : std::min(us[on], t);
+                }
+                o.copy(L, out[on].data(), a.out, out[on].size() * 4);
+                o.copy(L, act[on].data(), a.act, act[on].size() * 4);
+                o.sync(L);
+                for (size_t i = 0; i < act[on].size(); ++i) {  // the second half of a row is scratch
+                    act[on][i] = i % (size_t) lda < (size_t) F ? act[on][i] : 0.0f;
+                }
+            }
+            SB_CHECK(same_bits(out[1], out[0]) && same_bits(act[1], act[0]), "ram_blocks: %s, %s, %d inputs: the rows "
+                     "of experts copied first differ from those read in place, first at output row %lld",
+                     q4::type_name(ty), exact ? "exact" : "fast", (int) a.T, first_diff(out[1], out[0], E));
+            char b[96];
+            std::snprintf(b, sizeof b, "  %s T%d %.0f / %.0f", exact ? "exact" : "fast", (int) a.T, us[0], us[1]);
+            line += b;
+        }
+        std::printf("  %-9s%s\n", q4::type_name(ty), line.c_str());
+        while (held.size() > kept) {
+            ops.release(0, held.back().first, held.back().second);
+            held.pop_back();
+        }
+    }
+    for (const auto & h : held) {
+        ops.release(0, h.first, h.second);
+    }
+}
+
 // ---- the run --------------------------------------------------------------------------------------------------
 // args: [--only CASE] [--gguf-dir DIR] [--gguf NAME] [--lean | --full]; returns the exit code: 0 ok, 1 failures,
 // 77 when a model file was missing (what could run passed, but the run is not complete) or nothing was tested
@@ -2167,6 +2392,26 @@ inline int run_all(int argc, char ** argv, int n_dev, int level = 1) {
         pair("prefix", 1, fitq_run, s.level >= 2 ? g_run : none, [&](const tiny & t) { case_prefix(s, t); });
         if (s.only == "prefix_gguf" && g_run.m) {
             guard("prefix, GGUF", [&] { case_prefix(s, g_run); });
+        }
+        if (want("ram_blocks", 0)) {
+#if defined(SYCL_LANGUAGE_VERSION)
+            guard("ram_blocks", [] { throw not_possible{"the SYCL backend has one way to read an expert"}; });
+#else
+            if (g_run.m && (s.level < 2 || repeats(g_run, "ram_blocks, GGUF"))) {
+                guard("ram_blocks, GGUF", [&] { case_ram_blocks(s, g_run); });
+            }
+            if (s.level >= 2) {
+                for (const char * name : {"q4tiny-wide-IQ4_XS", "q4tiny-wide-IQ4_NL", "q4tiny-wide-Q4_K_M",
+                                          "q4tiny-wide-Q5_K_M", "q4tiny-wide-Q6_K", "q4tiny-wide-Q8_0"}) {
+                    const std::string full = std::string("ram_blocks, ") + name;
+                    const tiny        t    = load_gguf(s, name, "ram_blocks");
+                    if (t.m && repeats(t, full)) {
+                        guard(full, [&] { case_ram_blocks(s, t); });
+                    }
+                }
+                guard("ram_blocks, every type at 2048 x 512", [&] { case_ram_shapes(s); });
+            }
+#endif
         }
         if (want("cpu_side", 0)) {
             if (s.level < 2 || repeats(fitq_run, "cpu_side, FITQ")) {

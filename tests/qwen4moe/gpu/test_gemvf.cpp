@@ -18,6 +18,10 @@
 //              Launches at T = 1 and 8 run twice: the same bits (determinism). The float types read FP32 x: second term
 //              only. Rows of 8192 values (G = 16; F32 chunked) for Q4_K, IQ1_S, Q8_0 and F32.
 //   plans      Q4_K, IQ1_S, Q6_K and F32 at every G (1 .. 16) and chunk count (1, 2, 4) a shape allows: within the bar
+//   moe_staged the routed experts' gate/up pass with its SwiGLU in one launch, from rows copied to group-local memory
+//              (gpu/q4k_moefast.h, and in pieces gpu/q4k_moe_ram.h: how experts in RAM are read): bit for bit the two
+//              row passes and the SwiGLU where a tile fits their staging area, and at every length the fast GEMV with
+//              one 16-lane group a row, whose lanes take the same units in the same order (not under SYCL)
 //   epilogues  scale, col, scale_silu_lo with and without y2, the cols gather / scatter: bit for bit the CPU twin of the
 //              epilogue applied to the kernel's own plain output
 //   parity     an FNV-1a hash of every result of "types" at T = 1, 3, 8 against the recorded value: the same bits at
@@ -39,6 +43,8 @@
 #    include "../../../src/qwen4moe/gpu/q4g_gemv.cu"
 #    include "../../../src/qwen4moe/gpu/q4g_gemvf.cu"
 #    include "../../../src/qwen4moe/gpu/q4g_elem.cu"
+#    include "../../../src/qwen4moe/gpu/q4g_moefast.cu"
+#    define Q4T_MOEFAST 1
 #endif
 
 #include "q4_canon.h"
@@ -53,6 +59,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -592,6 +599,181 @@ Q4T_CASE(moe) {
         }
     }
 }
+
+// ----------------------------------------------------------------------------------------------------------------
+// the gate/up pass with its SwiGLU in one launch, from rows copied to group-local memory
+
+#if defined(Q4T_MOEFAST)
+
+// n_expert experts of n_ff rows, each at an address of its own (4-byte aligned, every such offset modulo 16) behind a
+// table, as a layer with experts in RAM holds them; expert `lost` (-1: none) has no entry
+struct expert_table {
+    q4t::dev_buf<uint8_t>                                  bytes;
+    std::vector<const uint8_t *>                           at;
+    std::unique_ptr<q4t::dev_buf<const uint8_t *>>         table;
+    q4_wdesc                                               w;
+
+    expert_table(q4t::rng & r, uint32_t t, int64_t n_in, int64_t n_ff, int n_expert, int lost)
+        : bytes((size_t) n_expert * room(t, n_in, n_ff)) {
+        const size_t         eb = (size_t) q4::row_bytes(t, n_in) * (size_t) n_ff;
+        std::vector<uint8_t> all(bytes.n, (uint8_t) 0xff);
+        for (int e = 0; e < n_expert; ++e) {
+            const std::vector<uint8_t> one = sane_weight(r, t, n_in, n_ff);
+            const size_t               o   = (size_t) e * room(t, n_in, n_ff) + 4 * (size_t) (e % 4);
+            std::memcpy(all.data() + o, one.data(), eb);
+            at.push_back(bytes.p + o);
+        }
+        bytes.upload(all);
+        std::vector<const uint8_t *> tab = at;
+        if (lost >= 0) {
+            tab[(size_t) lost] = nullptr;
+        }
+        table.reset(new q4t::dev_buf<const uint8_t *>(tab));
+        w.type      = t;
+        w.n_in      = (int32_t) n_in;
+        w.n_out     = (int32_t) n_ff;
+        w.row_bytes = q4::row_bytes(t, n_in);
+        w.experts   = (const uint8_t * const *) table->p;
+    }
+
+    static size_t room(uint32_t t, int64_t n_in, int64_t n_ff) {
+        return ((size_t) q4::row_bytes(t, n_in) * (size_t) n_ff + 47) / 16 * 16;
+    }
+};
+
+void staged_case(uint32_t t, int64_t n_embd, int T, int P, int lost) {
+    const int64_t      n_ff = 40, ldq = q4_xq_row_floats(n_embd, P), lda = 2 * n_ff;  // (a last tile of eight rows)
+    const int          k0 = 3, k_il = 2, n_expert = 5;
+    q4t::rng           r(0x6e3d1007 ^ (uint32_t) (n_embd + 64 * t));
+    const expert_table gate(r, t, n_embd, n_ff, n_expert, lost), up(r, t, n_embd, n_ff, n_expert, lost);
+    std::vector<int32_t> sel;
+    for (int tt = 0; tt < T; ++tt) {
+        for (int j = 0; j < k0; ++j) {
+            sel.push_back((3 * tt + 2 * j) % n_expert);
+        }
+    }
+    q4t::dev_buf<float>   x(q4t::normal_vec(r, (size_t) (T * n_embd))), xq((size_t) (T * ldq));
+    q4t::dev_buf<int32_t> selb(sel);
+    q4a_mm                q{};
+    q.w.n_in = (int32_t) n_embd;
+    q.x      = x.p;
+    q.ldx    = (int32_t) n_embd;
+    q.y      = xq.p;
+    q.ldy    = (int32_t) ldq;
+    q.T      = T;
+    quant_fast(q, P);
+
+    q4t::dev_buf<float> act(std::vector<float>((size_t) (T * k0 * lda), k_sentinel));
+    q4a_moevf           g{};
+    g.mm.w = gate.w;
+    g.mm.T = T;
+    g.sel  = selb.p;
+    g.lsel = k0;
+    g.k0   = k0;
+    g.k_il = k_il;
+    g.x    = xq.p;
+    g.ldx  = (int32_t) ldq;
+    g.y    = act.p;
+    g.ldy  = (int32_t) lda;
+    const std::string what = std::string("staged ") + q4::type_name(t) + " rows of " + std::to_string(n_embd) + " T=" +
+                             std::to_string(T) + " P=" + std::to_string(P) + (lost >= 0 ? ", one expert absent" : "");
+    Q4T_CHECK(q4g_moef_gu_staged_supported(gate.w), "%s: no staged kernel", what.c_str());
+    q4g_moef_gu_swiglu((q4g_stream_t) 0, g, up.w, P, true);
+    sync_dev();
+    const std::vector<float> got = act.download();
+
+    // silu(gate) * up over the rows [0, n_ff) and [n_ff, 2 n_ff) of every slot, in place
+    auto swiglu = [&](float * p) {
+        q4a_elem e{};
+        e.op   = q4_elem_swiglu;
+        e.a    = p;
+        e.lda  = (int32_t) lda;
+        e.b    = p + n_ff;
+        e.ldb  = (int32_t) lda;
+        e.y    = p;
+        e.ldy  = (int32_t) lda;
+        e.rows = T * k0;
+        e.n    = (int32_t) n_ff;
+        elem_swiglu(e);
+    };
+    // slot by slot by the GEMV; what no slot owns, or an absent expert's slot, keeps the sentinel
+    q4t::dev_buf<float> one(std::vector<float>((size_t) (T * k0 * lda), 0.0f));
+    for (int s = 0; s < T * k0; ++s) {
+        const int e = sel[(size_t) s];
+        for (int half = 0; half < 2; ++half) {
+            q4a_mm m{};
+            m.w         = half ? up.w : gate.w;
+            m.w.experts = nullptr;
+            m.w.data    = (half ? up : gate).at[(size_t) e];
+            m.x         = xq.p + (int64_t) (s / k0) * ldq;
+            m.ldx       = (int32_t) ldq;
+            m.y         = one.p + (int64_t) s * lda + half * n_ff;
+            m.ldy       = (int32_t) n_ff;
+            m.T         = 1;
+            gemv_fast(m, P, 1);
+        }
+    }
+    swiglu(one.p);
+    std::vector<float> want = one.download();
+    for (int s = 0; s < T * k0; ++s) {
+        const bool mine = s % k0 < k_il && sel[(size_t) s] != lost;
+        for (int64_t i = mine ? n_ff : 0; i < lda; ++i) {
+            want[(size_t) (s * lda + i)] = k_sentinel;
+        }
+    }
+    q4t::check_bits(what + " = the GEMV of one group a row", got, want);
+
+    if (q4g_moevf_supported(t, gate.w.row_bytes)) {  // the passes the one launch stands for, where they take the rows
+        q4t::dev_buf<float> two(std::vector<float>((size_t) (T * k0 * lda), 0.0f));
+        g.y = two.p;
+        moevf_rows(g, P);
+        g.mm.w = up.w;
+        g.y    = two.p + n_ff;
+        moevf_rows(g, P);
+        swiglu(two.p);
+        std::vector<float> rows = two.download(), mine = got;
+        for (size_t i = 0; i < rows.size(); ++i) {
+            if (same_bits(want[i], k_sentinel)) {
+                rows[i] = mine[i] = 0.0f;
+            }
+        }
+        q4t::check_bits(what + " = two row passes and the SwiGLU", mine, rows);
+    }
+}
+
+Q4T_CASE(moe_staged) {
+#define Q4_CASE(T) q4::T_##T,
+    const uint32_t staged[] = { Q4_MOEF_TYPES(Q4_CASE) }, pieces[] = { Q4_MOER_TYPES(Q4_CASE) };
+#undef Q4_CASE
+    for (int P : {1, 2}) {
+        for (uint32_t t : staged) {
+            staged_case(t, 512, 2, P, -1);
+        }
+        for (uint32_t t : pieces) {
+            staged_case(t, 512, 3, P, 2);
+            staged_case(t, 2048, 1, P, -1);
+            if (!light()) {
+                staged_case(t, 4096, 1, P, -1);
+            }
+        }
+    }
+    q4_wdesc w;  // a type without a staged kernel, and rows no kernel stages
+    w.type      = q4::T_F16;
+    w.n_in      = 512;
+    w.row_bytes = 1024;
+    Q4T_CHECK(!q4g_moef_gu_staged_supported(w), "F16 has no staged gate/up kernel");
+    bool check_ok = true;
+    try {
+        q4g_moef_check();
+        q4g_moef_ram_check();
+    } catch (const std::exception & ex) {
+        check_ok = false;
+        q4t::note("  %s\n", ex.what());
+    }
+    Q4T_CHECK(check_ok, "the context check of every instance failed");
+}
+
+#endif  // Q4T_MOEFAST
 
 Q4T_CASE(types) {
     q4t::rng r(0x6e3d1002);

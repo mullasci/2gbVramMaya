@@ -1189,6 +1189,12 @@ namespace q4emu {
 constexpr size_t   max_dynamic_smem  = 48 * 1024;  // the CUDA default without an opt-in; the strictest target
 constexpr unsigned max_block_threads = 512;        // Q4_NT_MAX of q4_gpu.h (rule R4)
 
+// A test's view of the launches: when set, called with the entry point of every launch that runs (one at a time).
+inline std::function<void(const void *)> & launch_listener() {
+    static std::function<void(const void *)> f;
+    return f;
+}
+
 template <class... KArgs, class... Args>
 void launch(void (*kernel)(KArgs...), dim3 grid, dim3 block, size_t smem, hipStream_t stream, Args &&... args) {
     if (auto * c = capture_of(stream)) {  // captured: run when the graph is launched, with these argument values
@@ -1213,6 +1219,9 @@ void launch(void (*kernel)(KArgs...), dim3 grid, dim3 block, size_t smem, hipStr
     }
     if (smem > max_dynamic_smem) {
         return bad("dynamic shared memory " + std::to_string(smem) + " bytes > 48 KiB");
+    }
+    if (launch_listener()) {
+        launch_listener()(reinterpret_cast<const void *>(kernel));
     }
     std::tuple<std::decay_t<KArgs>...> targs(std::forward<Args>(args)...);
     const std::function<void()>        body = [&] { std::apply(kernel, targs); };

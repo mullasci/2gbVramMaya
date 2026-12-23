@@ -630,7 +630,8 @@
     "setting:MAYA_DS4_PIN_*",
     "setting:HY4_RAM_HEADROOM_GB",
     "setting:IK2_PIN_CAP_GB",
-    "setting:IK2_HEADROOM_MB"
+    "setting:IK2_HEADROOM_MB",
+    "setting:MAYA_Q4_GPU_RAM_BLOCKS"
    ],
    "status": "planned: GPU backend (G12), 3A (RAM-tier caps --pin-ram-gib, --ram-cap-gib, --expert-vram-gib); the CPU path holds every expert in RAM (INFO ram_slots=experts)",
    "cuda": "shared code; the CUDA backend is not built yet (4.1-4.6)",
@@ -924,7 +925,8 @@
     "setting:IK2_LANE_WAIT",
     "setting:IK2_CPU",
     "setting:MAYA_EXL3_AVX2_SHUF",
-    "setting:MAYA_EXL3_NO_VBMI2"
+    "setting:MAYA_EXL3_NO_VBMI2",
+    "setting:MAYA_Q4_GPU_HEAD_HOST"
    ],
    "status": "partial: the engine's own CPU compute lane is built (AVX2 / AVX-512 / portable under src/qwen4moe/cpu/, docs/qwen4moe/CPU_LANE.md) and every lane gives the generic lane's bits and q4_ref's, per weight type, for vec_dot, matvec, matmul and the MoE FFN (tests/qwen4moe/test_cpu_lane.cpp, ctest's q4_test_cpu_lane_<type> and its --override runs); experts the GPUs do not hold, computed by the CPU while the GPU runs the rest, and its timings are GPU backend (G12), 3A",
    "cuda": "shared code; the CUDA backend is not built yet (4.1-4.6)",

@@ -43,6 +43,7 @@
 #include "gpu/q4g_head.cu"
 #include "gpu/q4g_hcfast.cu"
 #include "gpu/q4g_moe.cu"
+#include "gpu/q4g_moe_ram.cu"
 #include "gpu/q4g_moefast.cu"
 #include "gpu/q4g_norm.cu"
 #include "gpu/q4g_ple.cu"
@@ -89,7 +90,7 @@ int g_fail = 0;
 
 const char * const k_env[] = {"MAYA_Q4_GPU_VRAM_MIB", "MAYA_Q4_GPU_EXPERTS_VRAM", "MAYA_Q4_GPU_EXPERTS_RAM",
                               "MAYA_Q4_GPU_KV_RAM", "MAYA_Q4_EXPERT_PROFILE", "MAYA_Q4_EXPERT_PROFILE_OUT",
-                              "MAYA_Q4_GPU_EXPERT_TABLES", "MAYA_Q4_GPU_HEAD_HOST"};
+                              "MAYA_Q4_GPU_EXPERT_TABLES", "MAYA_Q4_GPU_HEAD_HOST", "MAYA_Q4_GPU_RAM_BLOCKS"};
 
 void env_clear() {
     for (const char * e : k_env) {

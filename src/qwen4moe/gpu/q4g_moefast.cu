@@ -4,11 +4,20 @@
 //
 #include "q4k_moefast.h"
 #include "q4k_moe.h"
+#include "q4k_moe_ram.h"
+
+#include <string>
 
 template <int NT, uint32_t TYPE, int P>
 __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_moevf_gu_swiglu_entry(const q4a_moevf g, const q4_wdesc up) {
     Q4_DYNAMIC_SMEM(unsigned char, lds);
     q4k_moevf_gu_swiglu<NT, TYPE, P>(q4_item(), lds, g, up);
+}
+
+template <int NT, uint32_t TYPE, int P>
+__global__ void Q4_LAUNCH_BOUNDS(NT) q4k_moevf_gu_swiglu_ram_entry(const q4a_moevf g, const q4_wdesc up, const int np) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_moevf_gu_swiglu_ram<NT, TYPE, P>(q4_item(), lds, g, up, np);
 }
 
 #if defined(Q4_GPU_CUDA) || defined(Q4_GPU_HIP)
@@ -31,9 +40,50 @@ __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_moevf_down_k8_entry(const q4a_moevf g) 
 }
 #endif
 
-void q4g_moef_gu_swiglu(q4g_stream_t s, const q4a_moevf & g, const q4_wdesc & up, int prec) {
+bool q4g_moef_gu_staged_supported(const q4_wdesc & w) {
+    if (q4g_moef_gu_supported(w.type, w.row_bytes, true)) {
+        return true;
+    }
+    switch (w.type) {
+#define Q4_CASE(T) case q4::T_##T: return q4r_pieces(w) > 0;
+        Q4_MOER_TYPES(Q4_CASE)
+#undef Q4_CASE
+        default: return false;
+    }
+}
+
+// q4k_moevf_gu_swiglu_ram: the staged pass for the types and row lengths q4k_moevf_gu_swiglu does not take
+static void q4g_moef_gu_swiglu_pieces(q4g_stream_t s, const q4a_moevf & g, const q4_wdesc & up, int prec) {
+    q4f_moe_check(g, prec, "moevf_rows", false);
+    const q4_wdesc & w = g.mm.w;
+    if (!q4g_moef_gu_staged_supported(w) || up.type != w.type || up.row_bytes != w.row_bytes) {
+        throw q4::error("q4g_moef_gu_swiglu: no staged kernel for rows of " + std::to_string(w.row_bytes) +
+                        " bytes of type " + std::to_string(w.type));
+    }
+    const int np = q4r_pieces(w);
+    void (*k)(const q4a_moevf, const q4_wdesc, const int) = nullptr;
+    switch (w.type) {
+#define Q4_CASE(T)                                                            \
+    case q4::T_##T:                                                           \
+        k = prec == 2 ? &q4k_moevf_gu_swiglu_ram_entry<q4r_nt, q4::T_##T, 2>  \
+                      : &q4k_moevf_gu_swiglu_ram_entry<q4r_nt, q4::T_##T, 1>; \
+        break;
+        Q4_MOER_TYPES(Q4_CASE)
+#undef Q4_CASE
+        default: throw q4::error("q4g_moef_gu_swiglu: unsupported type");
+    }
+    Q4_LAUNCH(k, dim3((unsigned) ((w.n_out + 15) / 16), (unsigned) (g.mm.T * g.k_il), 1u), dim3((unsigned) q4r_nt),
+              q4r_lds(w, np), s, g, up, np);
+    Q4G_CHECK(Q4G(GetLastError)());
+}
+
+void q4g_moef_gu_swiglu(q4g_stream_t s, const q4a_moevf & g, const q4_wdesc & up, int prec, bool staged) {
+    if (staged && !q4g_moef_gu_supported(g.mm.w.type, g.mm.w.row_bytes, true)) {
+        q4g_moef_gu_swiglu_pieces(s, g, up, prec);
+        return;
+    }
 #if defined(Q4_GPU_CUDA) || defined(Q4_GPU_HIP)
-    if (q4g_moef_cu_align_ok(g.mm.w.type, g.mm.w.row_bytes)) {
+    if (!staged && q4g_moef_cu_align_ok(g.mm.w.type, g.mm.w.row_bytes)) {
         q4f_moe_check(g, prec, "moevf_rows", false);
         const unsigned gx = (unsigned) ((g.mm.w.n_out + 7) / 8);
         const unsigned gy = (unsigned) (g.mm.T * g.k_il);
@@ -250,6 +300,16 @@ void q4g_moef_iq4xs_up(q4g_stream_t s, const q4a_moe & a) {
     Q4G_CHECK(Q4G(GetLastError)());
 }
 #endif
+
+void q4g_moef_ram_check() {
+#define Q4_CASE(T)                                                                 \
+    q4g_check_kernel(&q4k_moevf_gu_swiglu_ram_entry<q4r_nt, q4::T_##T, 1>, q4r_nt, \
+                     "q4k_moevf_gu_swiglu_ram<256, " #T ", 1>");                   \
+    q4g_check_kernel(&q4k_moevf_gu_swiglu_ram_entry<q4r_nt, q4::T_##T, 2>, q4r_nt, \
+                     "q4k_moevf_gu_swiglu_ram<256, " #T ", 2>");
+    Q4_MOER_TYPES(Q4_CASE)
+#undef Q4_CASE
+}
 
 void q4g_moef_check() {
 #if defined(Q4_GPU_CUDA)

@@ -633,7 +633,11 @@ inline bool q4g_moef_q4k_down_supported(const q4a_moe & a) {
 void q4g_moef_q4k_up(q4g_stream_t s, const q4a_moe & a);
 void q4g_moef_q4k_down(q4g_stream_t s, const q4a_moe & a);
 
-void q4g_moef_gu_swiglu(q4g_stream_t s, const q4a_moevf & g, const q4_wdesc & up, int prec);
+// staged: copy the rows to group-local memory first (q4k_moevf_gu_swiglu, or in pieces q4k_moevf_gu_swiglu_ram of
+// gpu/q4k_moe_ram.h), also where q4k_moevf_gu_swiglu_cu would read them in place. The same bits; faster for experts in
+// RAM, where every load is a trip over the bus. For a weight q4g_moef_gu_staged_supported takes.
+void q4g_moef_gu_swiglu(q4g_stream_t s, const q4a_moevf & g, const q4_wdesc & up, int prec, bool staged = false);
+bool q4g_moef_gu_staged_supported(const q4_wdesc & w);
 bool q4g_moef_down_cu_supported(uint32_t type, uint64_t row_bytes, bool wide = false);
 void q4g_moef_down_cu(q4g_stream_t s, const q4a_moevf & g, int prec);
 #if defined(Q4_GPU_CUDA)
@@ -649,3 +653,4 @@ inline bool q4g_moef_iq4xs_up_supported(const q4a_moe & a) {
 void q4g_moef_iq4xs_up(q4g_stream_t s, const q4a_moe & a);
 #endif
 void q4g_moef_check();
+void q4g_moef_ram_check();  // q4k_moevf_gu_swiglu_ram's instances (staged launches of long rows only)

@@ -136,7 +136,7 @@ What Maya needs for that, and what it already has:
 
 | Piece | Maya today | Work |
 |---|---|---|
-| Experts on the CPU | FITQ only. A CPU lane for GGUF experts exists, but no step calls it ([M1's results](#m1s-results)) | **new:** connect a CPU path for GGUF experts to the decode step |
+| Experts on the CPU | FITQ only. A CPU lane for GGUF experts exists, but no step calls it ([M1's results](#m1s-results)) | **done:** the card reads RAM-held experts in blocks ([M2's first results](#m2s-first-results)). A CPU path for GGUF experts only if it still pays |
 | KV pages in RAM | `MAYA_Q4_GPU_KV_RAM=1`, pages read in place by the GPU | measure on Pascal over PCIe 3.0; a window on the card if reading in place is too slow (2gbVramStrata keeps 4,096 positions on the card) |
 | Embedding and n-gram table on the host | yes | none |
 | **Head rows on the CPU** | the head can be split across GPUs (`run_sharded_head`), not onto the host | **new:** a host shard of the head, computed by a CPU path in the lane's canonical arithmetic, so `--repeatable` keeps its promise |
@@ -185,15 +185,16 @@ The pull requests, in order (each also lands on `planner-2gb`):
 | # | Topic | Milestone | Answers on cards that work today |
 |---|---|---|---|
 | 1 | The output head's rows on the host: a host shard in the weight plan and the head step, computed in the CPU lane's canonical arithmetic | M1 | unchanged (the shard is used only when the head does not fit) |
-| 2 | A small-card profile: the settings chosen on a card where the model does not fit today | M2 | unchanged |
-| 3 | Dense matrices requantized at load, opt-in (`MAYA_*`, off by default) | M3 | unchanged unless set |
-| 4 | Pascal decode products and CPU-lane AVX2 kernels | M4 | unchanged bits under `--repeatable`; speed only |
-| 5 | Prompt chunks and the KV window sized for a small card; the indexer within 48 KB of shared memory | M5 | unchanged |
-| 6 | MTP drafting with the head's rows split | M6 | unchanged |
+| 2 | GGUF experts in RAM read in blocks, automatic on Pascal | M2 | unchanged; speed only |
+| 3 | A small-card profile: the settings chosen on a card where the model does not fit today | M2 | unchanged |
+| 4 | Dense matrices requantized at load, opt-in (`MAYA_*`, off by default) | M3 | unchanged unless set |
+| 5 | Pascal decode products and CPU-lane AVX2 kernels | M4 | unchanged bits under `--repeatable`; speed only |
+| 6 | Prompt chunks and the KV window sized for a small card; the indexer within 48 KB of shared memory | M5 | unchanged |
+| 7 | MTP drafting with the head's rows split | M6 | unchanged |
 
 ## Milestones
 
-**Status:** M0 complete; M1 implemented and tested, one criterion open (23 December 2026); M2 to M6 and A not started.
+**Status:** M0 complete; M1 implemented and tested, one criterion open (23 December 2026); M2 profiled and its first two fixes in, its speed bar still open; M3 to M6 and A not started.
 
 The same shape as 2gbVramStrata's. "Done when" uses its measured numbers as **reference points**, not as predictions
 for Maya. Every measurement is on the ML350, under the same rules as `BENCH-2GB.md`: clocks set, 3 runs, warm page
@@ -365,13 +366,103 @@ UD-IQ2_XS at 131,072 positions, UD-Q3_K_XL and UD-Q4_K_M are still refused. The 
 
 **The plan was wrong about the experts.** It said that computing them on the CPU needs settings only. In Maya, only FITQ
 experts are computed by the CPU beside a card; GGUF experts held in RAM are read by the card over PCIe, about 307 MB a token.
-The CPU lane for GGUF experts exists and is tested, but no step calls it. The head takes 14 ms of a token's 400, so the experts
-are the likely cost; this is not profiled yet. M2's bar needs that work first: profile a token, then connect a CPU path for
-the GGUF experts.
+The CPU lane for GGUF experts exists and is tested, but no step calls it. The head takes 14 ms of a token's 400; the experts
+take most of the rest, for a reason that [M2's profile](#m2s-profile) found: how the kernels read them, not the bus.
 
 **Tests:** all 140 Qwen4 tests of the CPU build pass (the emulated kernels at the three widths included), and the 5 CUDA tests
 on the GTX 1050. New ones cover the planner's decisions, the same bits at 1%, 50% and 100% of the rows on the CPU, the small
 card's start, and the CPU rows against the canonical dot. The rest of the M2 to M7 suite was not run again.
+
+## M2's profile
+
+23 December 2026, UD-IQ2_XS on the GTX 1050, `nvprof` traces; the raw traces are on the ML350 in
+`~/maya-bench/results/M2-profile`. No code was changed.
+
+**The routed experts take most of the time, because of how the kernels read them from RAM.** Some kernels decode straight
+from the expert's address, with small reads. Others first copy a block of rows into the card's shared memory. In VRAM the two
+are about as fast. Over PCIe the small reads are far slower. Tiny models, time of the expert kernels in one layer's step:
+
+| Expert type | VRAM, direct | VRAM, block copy | RAM, direct | RAM, block copy |
+|---|---:|---:|---:|---:|
+| IQ4_XS | 21 us | 23 us | 211 us | 39 us |
+| IQ4_NL | 19 us | 25 us | 302 us | 40 us |
+| Q6_K | 26 us | 26 us | 854 us | 53 us |
+
+**Decoding.** `MAYA_Q4_GPU_DECMM=0` turns the direct-read decode kernels off (and some fused kernels with them):
+
+| p2 | Decode | Experts, a token | Everything else, a token |
+|---|---:|---:|---:|
+| Default | 2.5 tok/s | 319 ms | 87 ms |
+| `MAYA_Q4_GPU_DECMM=0` | **8.4 tok/s** | 31 ms | 94 ms |
+
+The 32 tokens compared are the same. The speeds are from runs without the profiler, the split from traces.
+
+**The prompt** has the same fault in other kernels (the canonical `q4k_moe_up` and `q4k_moe_down`), and no switch avoids it:
+they take 11.8 s of the 13.4 s for 22 tokens. `--repeatable` decodes with the same two kernels.
+
+**What this changes in M2**
+1. **Decode:** use the block-copy kernels when an expert of the call is in RAM. Cards whose experts are in VRAM keep today's
+   kernels. IQ4_NL and wider types at this model's row length exceed the block-copy kernels' 16 KiB budget and need care.
+2. **Prompt:** give the canonical expert kernels a block copy for experts in RAM, with the same bits. `--repeatable` gains too.
+3. **Then the rest of the token.** With the experts at 31 ms, 94 ms remain, and 19.0 tok/s allows 53 ms in all. So experts on
+   the CPU, even if free, would not reach the bar. The largest remaining kernels are the recurrent layers' products
+   (`q4k_gemvx`, 31 ms) and the hyper-connection mix (14 ms).
+
+Maya's CPU backend takes about 104 ms for the same token, 39 ms of it for the experts.
+
+## M2's first results
+
+23 December 2026, on the ML350. Items 1 and 2 of the profile's list are in.
+
+**What was built**
+- **Decode:** an expert in RAM is read by kernels that first copy its rows into the card's shared memory. Most of them were
+  there already. New is one for rows too long for that memory (Q4_K and wider at 2,048 values), which go through in pieces.
+- **Prompt and `--repeatable`:** two new kernels do the same for the canonical arithmetic.
+- **The same bits everywhere.** Each value is decoded and added in the same order as before; only the reads differ.
+- One new setting, `MAYA_Q4_GPU_RAM_BLOCKS`. Unset, it is on for Pascal cards, the only ones measured. Experts in VRAM keep
+  today's kernels on every card. SYCL and Metal are unchanged.
+
+**Speed** (UD-IQ2_XS, p2, no flags, one run each)
+
+| | Before | After |
+|---|---:|---:|
+| Prompt, 22 tokens | 13.4 s | **2.6 s** |
+| Decode | 2.6 tok/s | **8.6 tok/s** |
+| Prompt, `--repeatable` | 13.0 s | **2.5 s** |
+| Decode, `--repeatable` | 1.3 tok/s | **3.4 tok/s** |
+
+All 128 tokens are the ones from before, in both modes. With `--repeatable` they are also those of the CPU backend's exact
+path. UD-Q2_K_XL at 4,096 positions gains as much: the prompt takes 3.6 s instead of 20.4, and it decodes at 7.8 tok/s instead
+of 3.3, with the same 16 tokens.
+
+The two passes of one layer, two experts in RAM per token, at the model's sizes:
+
+| Expert type | Decode, before | After | 12 prompt tokens, before | After |
+|---|---:|---:|---:|---:|
+| IQ2_XS | 2.01 ms | 0.19 ms | 30.0 ms | 2.7 ms |
+| IQ2_S | 0.90 ms | 0.21 ms | 32.7 ms | 2.8 ms |
+| IQ3_XXS | 0.73 ms | 0.25 ms | 46.2 ms | 3.1 ms |
+| IQ4_XS | 2.68 ms | 0.37 ms | 82.8 ms | 5.3 ms |
+| Q4_K | 3.05 ms | 0.38 ms | 143.8 ms | 5.0 ms |
+| Q5_K | 3.24 ms | 0.45 ms | 236.5 ms | 5.8 ms |
+
+F16, BF16 and F32 experts gain nothing: their rows are too long even in pieces, so they keep the old kernels.
+
+**What is left of M2's bar.** 8.6 tok/s is 117 ms a token; 19.0 tok/s allows 53. The rest of the token (94 ms in the profile)
+is now the larger part, starting with the recurrent layers' products and the hyper-connection mix.
+
+**VRAM for code.** The engine loads its kernels for every weight type at the start. That takes 54 MiB of this card, and the new
+kernels add 2. Loading only what the model needs would leave room for up to about 30,000 more head rows, which the CPU computes
+today.
+
+**Tests.** New cases hold the new kernels to the old ones' bits: every weight type, the sizes of the real files, rows in pieces,
+experts that are not on the card, and whole models with the setting on and off. They run in the emulation at the three widths and
+on the GTX 1050. Eleven bugs planted on purpose were all caught. All 140 Qwen4 tests of the CPU build pass, 137 of them under WSL
+on the development PC and 3 on the ML350, and so do the 6 CUDA tests on the card. The kernels also compile for compute capability
+7.0, 8.0 and 9.0. Not compiled or tested: AMD HIP, where the setting is off unless asked for.
+
+**Found on the way:** under WSL the 3 `test_tiers` programs fail, with and without this change: the rows differ when experts are
+read from the drive. They pass on the ML350. The cause is not known.
 
 ## Decisions
 

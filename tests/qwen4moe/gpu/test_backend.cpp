@@ -86,6 +86,7 @@
 #    include "gpu/q4g_head.cu"
 #    include "gpu/q4g_hcfast.cu"
 #    include "gpu/q4g_moe.cu"
+#    include "gpu/q4g_moe_ram.cu"
 #    include "gpu/q4g_moefast.cu"
 #    include "gpu/q4g_norm.cu"
 #    include "gpu/q4g_ple.cu"

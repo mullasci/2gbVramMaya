@@ -897,6 +897,10 @@ if(MAYA_QWEN4MOE)
                COMMAND q4_real_tiers --same-bits --only twice_small --skip-if-no-device
                WORKING_DIRECTORY "${_q4_root}")
       set_tests_properties(q4_gpu_test_twice_small PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
+      add_test(NAME q4_gpu_test_ram_blocks
+               COMMAND q4_real_tiers --same-bits --only ram_blocks --skip-if-no-device
+               WORKING_DIRECTORY "${_q4_root}")
+      set_tests_properties(q4_gpu_test_ram_blocks PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
     endif()
     # the verify step's top-k lists (row_top) on the card: tests/qwen4moe/q4t_row_top.h's full set, no model file
     if((MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP) AND UNIX AND EXISTS "${_q4_root}/tests/qwen4moe/gpu_real/q4_real_row_top.cpp")

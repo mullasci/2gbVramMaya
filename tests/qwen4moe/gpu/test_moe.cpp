@@ -14,6 +14,11 @@
 //                       expert types of the real UD-IQ1_S file; the other decoders of 3.4 are the decode package's
 //                       cases), odd sizes, k_il < k0, T = 1 .. 8, one slot and many, a down type other than the
 //                       gate/up type (the real file's pairs: IQ1_S with IQ2_XXS or Q4_K, IQ1_M with IQ2_XS);
+//   moe_ram             the kernels for experts outside VRAM, which copy their rows to group-local memory first
+//                       (gpu/q4k_moe_ram.h), against q4k_moe_up and q4k_moe_down bit for bit: every weight type,
+//                       experts at addresses of their own through a table, rows cut into pieces (up to 4096 values),
+//                       the pairs of types of real files at their sizes, T = 1 .. 12, absent experts; the weights the
+//                       kernels do not take are refused (not under SYCL and Metal, which have no such kernels);
 //   moe_prefill         the prefill dispatch (count, scan, fill) checks its own invariants (every slot once, in the
 //                       expert's bucket, the tile list covers them), and the tiled prefill path of 65 inputs gives
 //                       the bits of the decode path run one input per launch and eight per launch;
@@ -64,6 +69,8 @@
 #    define Q4T_FFN_DEVICE 1
 #else
 #    include "../../../src/qwen4moe/gpu/q4g_moe.cu"
+#    include "../../../src/qwen4moe/gpu/q4g_moe_ram.cu"
+#    define Q4T_MOE_RAM 1
 #    include "../../../src/qwen4moe/gpu/q4g_gemv.cu"
 #    include "../../../src/qwen4moe/gpu/q4g_elem.cu"
 #    define Q4T_FFN_DEVICE 1
@@ -1036,6 +1043,185 @@ Q4T_CASE(moe_experts) {
     experts_case("experts iq1_s gate/up, q4_k down, separate T1", q4::T_IQ1_S, false, 1, 256, 256, 8, 2, 2, 0x300b,
                  q4::T_Q4_K);
 }
+
+// ----------------------------------------------------------------------------------------------------------------
+// experts outside VRAM: the kernels that copy their rows first give the bits of the ones that read them in place
+
+#if defined(Q4T_MOE_RAM)
+
+// A layer's experts as the tiers hold them when some are in RAM: each at an address of its own, read through a table.
+// Their starts take every 2-byte alignment modulo 16 in turn, and the bytes between them would decode to garbage.
+struct scattered {
+    dbuf<uint8_t>         bytes;
+    dbuf<const uint8_t *> table;
+
+    q4_wdesc set(const std::vector<uint8_t> & host, q4_wdesc w, int32_t ne, const std::vector<int32_t> & absent) {
+        const size_t               eb   = (size_t) w.row_bytes * (size_t) w.n_out;
+        const size_t               room = (eb + 47) / 16 * 16;
+        std::vector<uint8_t>       all(room * (size_t) ne, (uint8_t) 0xff);
+        std::vector<size_t>        at((size_t) ne);
+        for (size_t e = 0; e < at.size(); ++e) {
+            at[e] = e * room + 2 * (e % 8);
+            std::memcpy(all.data() + at[e], host.data() + e * eb, eb);
+        }
+        bytes.set(all);
+        std::vector<const uint8_t *> tab;
+        for (size_t o : at) {
+            tab.push_back(bytes.p + o);
+        }
+        for (int32_t e : absent) {
+            tab[(size_t) e] = nullptr;
+        }
+        table.set(tab);
+        w.data          = nullptr;
+        w.experts       = (const uint8_t * const *) table.p;
+        w.expert_stride = 0;
+        return w;
+    }
+};
+
+// One layer through both: act and out bit for bit. An absent expert's act rows stay as they were and its d rows come
+// from the lane buffer, so both start from random values.
+void ram_case(const std::string & what, const wmix & mx, int32_t T, int32_t n_embd, int32_t n_ff, int32_t ne,
+              int32_t k0, int32_t k_il, uint64_t seed, const std::vector<int32_t> & absent = {}) {
+    q4t::rng      r(seed);
+    const int32_t bs = wmix_block(mx);
+    layer         l;
+    l.T = T; l.n_embd = round_to_block(n_embd, bs); l.n_ff = round_to_block(n_ff, bs); l.ne = ne; l.k0 = k0;
+    l.k_il = k_il; l.type = mx.ty; l.dtype = mx.dty; l.merged = mx.merged;
+    make_logits(r, l, 0);
+    make_layer_experts(r, l);
+    allocate(l);
+    fill_random(r, l.cur, -1.0f, 1.0f);
+    fill_random(r, l.sh, -0.5f, 0.5f);
+    fill_random(r, l.act, -1.0f, 1.0f);
+    fill_random(r, l.lane, -1.0f, 1.0f);
+    q4c_router_in in;
+    in.logits = l.logits.data(); in.ld = ne; in.sg_logit = l.sg_logit.data(); in.T = T; in.ne = ne; in.k0 = k0;
+    in.k_il = k_il; in.n_groups = 0; in.n_group_used = 0;
+    std::vector<float> sg;
+    q4c_moe_router(in, 256, l.sel, l.wts, sg, nullptr);
+
+    device_layer p;
+    p.build(l, absent);
+    p.routing(l);
+    const q4a_moe a = p.moe(l);
+    up_launch(a);
+    down_launch(a);
+
+    device_layer q;
+    q.build(l, {});
+    q.routing(l);
+    q4a_moe   b = q.moe(l);
+    scattered gu, gate, up, down;
+    if (l.merged) {
+        b.gate_up = gu.set(l.gu_b, b.gate_up, ne, absent);
+    } else {
+        b.gate = gate.set(l.gate_b, b.gate, ne, absent);
+        b.up   = up.set(l.up_b, b.up, ne, absent);
+    }
+    b.down = down.set(l.down_b, b.down, ne, absent);
+    Q4T_CHECK(q4g_moe_up_ram_supported(b) && q4g_moe_down_ram_supported(b), "%s: the kernels must take these weights",
+              what.c_str());
+    q4g_moe_up_ram((q4g_stream_t) 0, b);
+    q4g_moe_down_ram((q4g_stream_t) 0, b);
+    Q4G_CHECK(Q4G(DeviceSynchronize)());
+    q4t::check_bits(what + ": act = read in place", q.act.download(), p.act.download());
+    q4t::check_bits(what + ": out = read in place", q.out.download(), p.out.download());
+}
+
+Q4T_CASE(moe_ram) {
+#define Q4_CASE(T) q4::T_##T,
+    const uint32_t every_type[] = { Q4_WTYPES(Q4_CASE) };
+#undef Q4_CASE
+    for (uint32_t ty : every_type) {
+        const std::string nm = std::string("ram ") + q4::type_name(ty);
+        ram_case(nm + " merged T4", { ty, UINT32_MAX, true }, 4, 128, 64, 8, 2, 2, 0xa000 + ty);
+        ram_case(nm + " separate T1", { ty, UINT32_MAX, false }, 1, 64, 40, 9, 2, 2, 0xb000 + ty);
+    }
+    // odd sizes: a last tile of one row and of eight, k_il < k0, x rows that are not 16-byte aligned, a tail shorter
+    // than a segment, segments of every length (5.3)
+    const wmix f32 = { q4::T_F32, UINT32_MAX, true };
+    ram_case("ram f32 ne 32 k8 k_il 5 T8", f32, 8, 128, 96, 32, 8, 5, 0xc001);
+    ram_case("ram f16 n_ff 1", { q4::T_F16, UINT32_MAX, true }, 2, 32, 1, 2, 2, 2, 0xc002);
+    ram_case("ram f32 17 x 33", f32, 2, 17, 33, 2, 2, 2, 0xc003);
+    ram_case("ram f32 66 x 130", f32, 3, 66, 130, 4, 2, 2, 0xc004);
+    for (int32_t n : { 16, 32, 64, 128 }) {
+        ram_case("ram f32 rows of " + std::to_string(n), f32, 2, n, n, 4, 2, 2, 0xc100 + (uint64_t) n);
+    }
+    ram_case("ram bf16 rows of 256", { q4::T_BF16, UINT32_MAX, true }, 2, 256, 256, 4, 2, 2, 0xc200);
+    // the gate/up and down types of UD-IQ2_XS, UD-Q2_K_XL, UD-Q3_K_XL and UD-Q4_K_M at their sizes (n_embd 2048,
+    // n_ff 512): Q4_K, Q5_K and IQ4_XS gate/up rows go in two pieces
+    const wmix pairs[] = { { q4::T_IQ2_S, q4::T_IQ3_XXS, false },  { q4::T_IQ2_XS, q4::T_IQ2_S, false },
+                           { q4::T_IQ3_XXS, q4::T_IQ3_S, false },  { q4::T_IQ3_S, q4::T_Q4_K, false },
+                           { q4::T_IQ4_XS, q4::T_Q4_K, false },    { q4::T_Q4_K, q4::T_Q5_K, false },
+                           { q4::T_Q5_K, q4::T_Q6_K, false } };
+    for (const wmix & m : pairs) {
+        ram_case("ram " + wmix_name(m) + " 2048 x 512", m, 1, 2048, 512, 4, 2, 2, 0xd000 + m.ty);
+    }
+    // other rows in pieces, in the down pass too, and steps of more than eight inputs
+    ram_case("ram q8_0 2048 x 64 (4 pieces)", { q4::T_Q8_0, UINT32_MAX, true }, 2, 2048, 64, 4, 2, 2, 0xe001);
+    ram_case("ram q6_k 256 x 2048 (down in 2)", { q4::T_Q6_K, UINT32_MAX, false }, 2, 256, 2048, 4, 2, 2, 0xe002);
+    ram_case("ram q4_k 4096 x 256 (4 pieces)", { q4::T_Q4_K, UINT32_MAX, true }, 1, 4096, 256, 4, 2, 2, 0xe003);
+    ram_case("ram iq3_s 4096 x 256 (2 pieces)", { q4::T_IQ3_S, UINT32_MAX, false }, 1, 4096, 256, 4, 2, 2, 0xe004);
+    ram_case("ram mxfp4 2048 x 64 (2 pieces)", { q4::T_MXFP4, UINT32_MAX, true }, 1, 2048, 64, 4, 2, 2, 0xe005);
+    ram_case("ram q4_k T12", { q4::T_Q4_K, UINT32_MAX, false }, 12, 256, 256, 8, 4, 4, 0xe006);
+    ram_case("ram iq2_s with iq3_xxs T12", { q4::T_IQ2_S, q4::T_IQ3_XXS, false }, 12, 512, 256, 8, 4, 3, 0xe007);
+    // absent experts (the CPU lane's): their act rows are not written, their d rows come from the lane buffer
+    for (const wmix & m : { f32, wmix{ q4::T_Q4_K, UINT32_MAX, true }, wmix{ q4::T_IQ2_S, q4::T_IQ3_XXS, false } }) {
+        ram_case("ram " + wmix_name(m) + " with absent experts", m, 3, 96, 64, 8, 4, 4, 0xf000 + m.ty, { 0, 2, 5 });
+    }
+
+    // the cut of a row, and the weights left to the kernels that read in place
+    auto pieces = [](uint32_t ty, int32_t n) {
+        q4_wdesc w;
+        w.type      = ty;
+        w.n_in      = n;
+        w.row_bytes = q4::row_bytes(ty, n);
+        return q4r_pieces(w);
+    };
+    const struct { uint32_t ty; int32_t n, want; } cuts[] = {
+        { q4::T_IQ2_XS, 2048, 1 }, { q4::T_IQ3_S, 2048, 1 },  { q4::T_Q4_K, 512, 1 },  { q4::T_Q4_K, 2048, 2 },
+        { q4::T_IQ4_XS, 2048, 2 }, { q4::T_Q5_K, 2048, 2 },   { q4::T_Q6_K, 2048, 2 }, { q4::T_Q8_0, 2048, 4 },
+        { q4::T_Q4_K, 4096, 4 },   { q4::T_F16, 256, 1 },     { q4::T_F16, 2048, 0 },  { q4::T_F32, 2048, 0 },
+        { q4::T_MXFP4, 32, 0 },    { q4::T_F8_E4M3, 17, 0 },  // rows of an odd number of bytes
+        { q4::T_F32, 256, 0 } };  // 16 rows of 1024 bytes fill the area, with no room for a start that is not aligned
+    for (const auto & c : cuts) {
+        Q4T_CHECK(pieces(c.ty, c.n) == c.want, "%s rows of %d values: %d pieces, want %d", q4::type_name(c.ty), c.n,
+                  pieces(c.ty, c.n), c.want);
+    }
+    {  // F32 rows of 2048 values do not fit: refused, not read wrongly
+        q4t::rng r(0xf101);
+        layer    l;
+        l.T = 1; l.n_embd = 2048; l.n_ff = 2048; l.ne = 2; l.k0 = 1; l.k_il = 1; l.type = q4::T_F32; l.merged = true;
+        make_logits(r, l, 0);
+        l.gu_b.assign((size_t) 2 * 2 * 2048 * 2048 * 4, 0);
+        l.down_b.assign((size_t) 2 * 2048 * 2048 * 4, 0);
+        allocate(l);
+        device_layer d;
+        d.build(l, {});
+        const q4a_moe a    = d.moe(l);
+        int           n_ok = 0;
+        for (int k = 0; k < 2; ++k) {
+            try {
+                k == 0 ? q4g_moe_up_ram((q4g_stream_t) 0, a) : q4g_moe_down_ram((q4g_stream_t) 0, a);
+            } catch (const q4::error &) {
+                ++n_ok;
+            }
+        }
+        Q4T_CHECK(n_ok == 2, "rows that do not fit the staging area must be refused (%d of 2 were)", n_ok);
+    }
+    bool check_ok = true;
+    try {
+        q4g_moe_ram_check();
+    } catch (const std::exception & ex) {
+        check_ok = false;
+        q4t::note("  %s\n", ex.what());
+    }
+    Q4T_CHECK(check_ok, "the context check of every instance failed");
+}
+
+#endif  // Q4T_MOE_RAM
 
 // ----------------------------------------------------------------------------------------------------------------
 // prefill: the dispatch's invariants, and the tiled path against the decode path for every token

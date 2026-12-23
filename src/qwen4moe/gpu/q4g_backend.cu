@@ -45,6 +45,7 @@
 #include "q4k_head.h"
 #include "q4k_hcfast.h"
 #include "q4k_moe.h"
+#include "q4k_moe_ram.h"
 #include "q4k_moefast.h"
 #include "q4k_norm.h"
 #include "q4k_pfil.h"
@@ -549,6 +550,11 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
             dc.is_gfx1100 = di.arch.compare(0, 7, "gfx1100") == 0;
 #endif
             caps_.push_back(dc);
+            if (ram_blocks(d)) {  // (elsewhere these kernels are never launched, so they are not loaded either)
+                (void) stream(q4_launch{d, q4_queue_compute});
+                q4g_moe_ram_check();
+                q4g_moef_ram_check();
+            }
         }
         tc_.resize((size_t) n_devices());
         q8_.assign((size_t) n_devices(), nullptr);
@@ -2696,6 +2702,7 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
             return;
         }
         const q4_wdesc     w  = mr ? a.gate_up : a.gate;
+        const bool         ram = ram_blocks(l.dev) && (w.experts != nullptr || (!mr && a.up.experts != nullptr));
         bool               use_fast   = false;
         bool               use_gu_cu  = false;
         if (moe_wide_) {
@@ -2729,6 +2736,10 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
                 return;
             }
 #endif
+            if (ram && q4g_moe_up_ram_supported(a)) {
+                q4g_moe_up_ram(s, a);
+                return;
+            }
             q4g_moe_up(s, a);
             return;
         }
@@ -2754,7 +2765,7 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
         g.ldy = a.lda;
         if (use_gu_cu || (!mr && decmm_ && a.up.type == a.gate.type && a.up.row_bytes == a.gate.row_bytes &&
                           q4g_moef_gu_supported(ty, w.row_bytes, extra_moef_iq(l.dev)))) {
-            q4g_moef_gu_swiglu(s, g, a.up, P);
+            q4g_moef_gu_swiglu(s, g, a.up, P, ram && q4g_moef_gu_staged_supported(w));
             return;
         }
         q4g_moevf_rows(s, g, P);
@@ -2803,9 +2814,17 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
             use_down_cu = use_fast && decmm_ && q4g_moef_down_cu_supported(a.down.type, a.down.row_bytes, false);
 #endif
         }
+        const bool ram = ram_blocks(l.dev) && a.down.experts != nullptr;
+        if (ram && q4g_moevf_supported(a.down.type, a.down.row_bytes)) {
+            use_down_cu = false;  // q4g_moevf_down copies the rows first (the same bits)
+        }
         if (!use_fast) {
             if (decmm_ && tls().fast && (tls().fast_cls & q4fast_experts) != 0 && q4g_moef_q4k_down_supported(a)) {
                 q4g_moef_q4k_down(s, a);
+                return;
+            }
+            if (ram && q4g_moe_down_ram_supported(a)) {
+                q4g_moe_down_ram(s, a);
                 return;
             }
             q4g_moe_down(s, a);
@@ -3206,6 +3225,17 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
         return false;
 #endif
     }
+    // Experts in RAM: take the kernels that copy an expert's rows to group-local memory and decode the copy
+    // (gpu/q4k_moe_ram.h, and the staged ones of the fast family) over those that load every weight where it lies, each
+    // load a trip over the bus. The same bits, so this decides the speed only. By default on Pascal, where it was
+    // measured; MAYA_Q4_GPU_RAM_BLOCKS=1 or 0 decides on any card.
+    bool ram_blocks(int dev) const {
+        if (ram_blocks_ >= 0) {
+            return ram_blocks_ != 0;
+        }
+        const int cc = gpu_caps(dev).cc;  // (0 off CUDA)
+        return cc >= 60 && cc < 70;
+    }
     // The routed experts' fast passes require the class, act buffer and a tile that fits.
     bool moe_fast_base(const q4a_moe & a) const {
         return tls().fast && (tls().fast_cls & q4fast_experts) != 0 && a.T <= 8 && a.act != nullptr && a.k_il > 0;
@@ -3463,6 +3493,14 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
     bool                  moe_wide_ = [] {
         const char * e = std::getenv("MAYA_Q4_GPU_MOE_WIDE");
         return e == nullptr || std::atoi(e) != 0;
+    }();
+    // MAYA_Q4_GPU_RAM_BLOCKS: -1 = by the device (unset or auto; ram_blocks above), 1 = on (on, 1), 0 = off (any other)
+    int                   ram_blocks_ = [] {
+        const char * e = std::getenv("MAYA_Q4_GPU_RAM_BLOCKS");
+        if (e == nullptr || *e == '\0' || std::strcmp(e, "auto") == 0) {
+            return -1;
+        }
+        return std::strcmp(e, "on") == 0 || std::strcmp(e, "1") == 0 ? 1 : 0;
     }();
     // Fast A8 dp4a / FP16 TC path for FITQ 1.0 (on by default when not --repeatable; 0 forces canonical FP32).
     bool                  fitq_fast_ = [] {

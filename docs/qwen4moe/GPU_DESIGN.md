@@ -828,6 +828,19 @@ Routed experts, decode (T ≤ 8):
   gate/up and down dispatch from the shared-memory tile budget so wider quant types (`IQ4_XS`, `IQ4_NL`, `Q5_K`,
   `Q6_K`, `Q8_0`) run through zero-LDS fast MoE kernels during decode (`T <= 8`). Ignored under `--repeatable`, which
   always stays on the canonical path.
+- Experts in RAM (`gpu/q4k_moe_ram.h`; `MAYA_Q4_GPU_RAM_BLOCKS`, `auto` = on for compute capability 6.x). `q4k_moe_up`,
+  `q4k_moe_down` and the zero-LDS fast kernels load every weight where it lies. Behind the tier table that is pinned RAM,
+  and each load of 1 to 4 bytes is a bus request of its own. With the switch on, a layer whose weight has a table takes
+  kernels that copy the 16 rows of a tile into LDS with 16-byte loads and decode the copy: `q4k_moe_up_ram` and
+  `q4k_moe_down_ram` at any T, and in the fast family the staged `q4k_moevf_gu_swiglu`, `q4k_moevf_gu_swiglu_ram` and
+  `q4k_moevf_down`. A tile longer than 16 KB goes through in the fewest equal pieces that are whole blocks and whole
+  rounds of the 16 lanes' segments, each lane's accumulator carried from piece to piece, so the order of 5.3 (and that of
+  the fast family) is unchanged and the bits are the same (B: `gpu/test_moe.cpp` `moe_ram`, `gpu/test_gemvf.cpp`
+  `moe_staged`, and on a device `q4t_same_bits.h` `ram_blocks`, which also prints the time both ways). Left to the kernels
+  that read in place: rows of an odd number of bytes, element-type rows too long for a piece (F32 from 256 values, F16 and
+  BF16 from 512), fast down rows whose tile exceeds 16 KB, and `q4k_moef_q4k_up` / `_down` (merged Q4_K rows too long for
+  the staged fast kernels), whose order of summation has no staged twin. FITQ has its own kernels, SYCL and Metal keep
+  theirs.
 - FITQ and shared-kernel switches (`src/qwen4moe/q4_gpu_caps.h`, `q4_dev_backend.cpp`; user-facing table in
   `docs/qwen4moe/FITQ.md`, "Switches"). None of them is active under `--repeatable`:
   - `MAYA_Q4_GPU_FITQ_FAST` (default `1`; `0`: FITQ weights through the canonical FP32 products instead of the A8
@@ -1586,7 +1599,7 @@ on random A35-shaped layers before freezing them (4.0). Order: G0 → G1, G2
 | G4 GEMM | `gpu/q4k_gemm.h`, `gpu/q4k_mma_nv.h`, `gpu/q4k_mma_amd.h`, `sycl/q4s_xmx.h`, `gpu/q4g_gemm.cu`, `sycl/q4s_gemm.cpp` | `gpu/test_gemm.cpp` (+ SYCL) | B equal to the GEMV column by column for T up to 600 and odd shapes; fast paths compile on every target; F on hardware (Step 9) |
 | G5 Norms, RoPE, elementwise | `gpu/q4a_norm.h`, `gpu/q4k_norm.h`, `gpu/q4k_elem.h`, `gpu/q4g_norm.cu`, `gpu/q4g_elem.cu`, SYCL twins | `gpu/test_norm.cpp`, `gpu/test_elem.cpp` | B against `q4_canon.h`; U(4) against `hc_norm`, `Qcur_normed`, `Kcur_normed`, the GDN output `norm`, and `q_conv_predelta`/`k_conv_predelta` (from `q_conv`/`k_conv`) |
 | G6 HC | `gpu/q4a_hc.h`, `gpu/q4k_hc.h`, `gpu/q4g_hc.cu`, `sycl/q4s_hc.cpp` | `gpu/test_hc.cpp` | `hc_mixed`, `hc_inject`, `hc_combine`, `l_last` N(1e-6) on all tiny models (merged and separate, 1-D and 2-D norms); B against `q4_canon.h` |
-| G7 MoE | `gpu/q4a_moe.h`, `gpu/q4k_moe.h`, `gpu/q4g_moe.cu`, `sycl/q4s_moe.cpp` | `gpu/test_moe.cpp` | selections S (with planted ties), weights U(8), `ffn_out` N(1e-6); prefill = decode per token (B); lane parity (B) |
+| G7 MoE | `gpu/q4a_moe.h`, `gpu/q4k_moe.h`, `gpu/q4g_moe.cu`, `gpu/q4k_moe_ram.h`, `gpu/q4g_moe_ram.cu`, `sycl/q4s_moe.cpp` | `gpu/test_moe.cpp` | selections S (with planted ties), weights U(8), `ffn_out` N(1e-6); prefill = decode per token (B); lane parity (B) |
 | G8 QSA | `gpu/q4a_attn.h`, `gpu/q4k_qsa.h`, `gpu/q4k_attn.h`, `gpu/q4g_qsa.cu`, `gpu/q4g_attn.cu`, SYCL twins | `gpu/test_qsa.cpp`, `gpu/test_attn.cpp` | F32 KV against the reference: every step of q4tiny-sparse: selection S; indexer dumps U(4) / P(1e-6); attention N(2e-6) for 1 to 600 inputs, across step boundaries, after a restore inside a pool. F16 and Q8_0 KV: stored K, V and raw and pooled indexer keys B against the rounding CPU twins; selection S and attention against the oracle runs of 4.0 (same cache type, flash attention off, no rotation), bars and the S tie band measured from those runs. Every KV type: attention fold and merge B for 1 to 2048 chunks; a step cut into 32-token sub-batches = the same tokens in one sub-batch (B) |
 | G9 GDN | `gpu/q4a_gdn.h`, `gpu/q4k_gdn.h`, `gpu/q4g_gdn.cu`, `sycl/q4s_gdn.cpp` | `gpu/test_gdn.cpp` | one step = token by token (B); dumps N(1e-5) after 600 inputs; WY against the scan with realistic decays (g ~ U(−5, 0)) over 4096 tokens: the FP32 bar set from that run (start N(2e-6)), the MMA path F(2e-3) after 4096 tokens |
 | G10 PLE | `gpu/q4a_ple.h`, `gpu/q4k_ple.h`, `gpu/q4g_ple.cu`, `sycl/q4s_ple.cpp` | `gpu/test_ple.cpp` | `ple_gate` U(8), `ple_conv_out` N(1e-6) on q4tiny-full and q4tiny-wide; history across steps; EOS cut; embedding rows |

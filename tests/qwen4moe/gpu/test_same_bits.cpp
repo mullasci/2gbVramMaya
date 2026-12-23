@@ -55,6 +55,7 @@
 #    include "gpu/q4g_head.cu"
 #    include "gpu/q4g_hcfast.cu"
 #    include "gpu/q4g_moe.cu"
+#    include "gpu/q4g_moe_ram.cu"
 #    include "gpu/q4g_moefast.cu"
 #    include "gpu/q4g_norm.cu"
 #    include "gpu/q4g_ple.cu"
@@ -81,6 +82,17 @@ int main(int argc, char ** argv) {
         n_dev = 1;
     }
     q4sb::g_more = [] { return q4emu::last_message(); };  // why the emulation refused a launch
+    q4sb::g_launched = [](const std::function<void()> & fn) {
+        struct watch {
+            std::set<const void *> seen;
+            watch() {
+                q4emu::launch_listener() = [this](const void * k) { seen.insert(k); };
+            }
+            ~watch() { q4emu::launch_listener() = nullptr; }
+        } w;
+        fn();
+        return w.seen;
+    };
 #endif
     int level = 1;
 #if defined(Q4_GPU_EMU) && defined(Q4_EMU_WARP)
