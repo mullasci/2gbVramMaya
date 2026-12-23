@@ -6,6 +6,9 @@
 //     random block where it cannot: both sides decode the same bytes), every canonical segment length (ranks 1, 7, 33,
 //     32, 96, 512 and 256: Lr 1, 2, 4, 16 and 32), both stream counts, a stream width whose last 16-group of the grid is
 //     half past the end, and a weight that does not start at an aligned address; the combine at T 1, 2, 3, 8 and 9;
+//   - the mixer by tiles (gpu/q4k_hc_tile.h; not under SYCL and Metal, which have no launcher for it) against the same
+//     twin: every type it takes, 1 to 22 tokens, a last tile that is half full, a weight at every even offset modulo
+//     16, inputs and outputs with room after each row; and what it refuses;
 //   - the mixer and the combine of every tiny model the reference loads (q4tiny-full, -split, -sparse, -wide at T 1,
 //     2, 3, 5 and 8, the mixer's grid over tokens; at T 5 the 15 quantised copies of q4tiny-wide, q4tiny-conv and its 5
 //     copies, and q4tiny-fp8: the copies need make_tiny_gguf.py --quantize, and a missing model fails unless
@@ -35,6 +38,7 @@
 #    include "metal/q4t_metal.h"
 #else
 #    include "../../../src/qwen4moe/gpu/q4g_hc.cu"
+#    define Q4T_HC_TILE 1
 #endif
 
 #include "q4c_hc.h"
@@ -250,6 +254,85 @@ Q4T_CASE(mix_types) {
         }
     }
 }
+
+#if defined(Q4T_HC_TILE)
+Q4T_CASE(mix_tile) {
+    // nine and a half tiles of 8 rows; the floats after each row must not be read (NaN) or written (0x5a5a5a5a)
+    const int hc = 4, R = 256, E = 76, ldx = hc * E + 3, ldl = R + 4, ldm = E + 5;
+#define Q4_CASE(T) q4::T_##T,
+    const uint32_t types[] = { Q4_HCT_TYPES(Q4_CASE) };
+#undef Q4_CASE
+    size_t lead = 0;
+    for (uint32_t type : types) {
+        q4t::rng    r(0x71e5ull + (uint64_t) type * 977ull);
+        host_weight hw = make_weight(type, hc * E, R, r, type == q4::T_F8_E4M3 ? 0.75f : 1.0f);
+        for (int T : { 1, 3, 8, 22 }) {
+            std::vector<float> xn((size_t) T * ldx, NAN), lo((size_t) T * ldl, NAN), want((size_t) T * ldm);
+            for (int t = 0; t < T; ++t) {
+                for (int i = 0; i < hc * E; ++i) {
+                    xn[(size_t) t * ldx + i] = r.normal();
+                }
+                for (int i = 0; i < R; ++i) {
+                    lo[(size_t) t * ldl + i] = r.normal();
+                }
+            }
+            std::memset(want.data(), 0x5a, want.size() * sizeof(float));
+            q4c_hc_up_mix(hw.w, xn.data(), ldx, lo.data(), ldl, want.data(), ldm, T, hc, E);
+
+            lead = (lead + 2) % 16;
+            dev_weight          dw(hw.w, lead);
+            q4t::dev_buf<float> dxn(xn), dlo(lo), dout(want.size());
+            dout.fill_bytes(0x5a);
+            q4a_hc_mix a;
+            a.w_up = dw.w;
+            a.xn = dxn.p; a.ldx = ldx; a.lo = dlo.p; a.ldl = ldl; a.mixed = dout.p; a.ldm = ldm;
+            a.T = T; a.hc = hc; a.n_embd = E;
+            q4g_hc_up_mix_tile((q4g_stream_t) 0, a);
+            Q4G_CHECK(Q4G(DeviceSynchronize)());
+            q4t::check_bits("mix by tiles " + std::string(q4::type_name(type)) + " T " + std::to_string(T) + " at +" +
+                                std::to_string(lead),
+                            dout.download(), want);
+        }
+    }
+
+    // what it leaves to the canonical mixer
+    q4t::rng            r(0x71e6ull);
+    host_weight         hw = make_weight(q4::T_Q8_0, hc * 8, R, r);
+    host_weight         f32 = make_weight(q4::T_F32, hc * 8, R, r), wide = make_weight(q4::T_Q8_0, hc * 8, 2 * R, r);
+    dev_weight          dw(hw.w), d32(f32.w), dwide(wide.w);
+    q4t::dev_buf<float> xn((size_t) hc * 8), lo((size_t) 2 * R + 8), out((size_t) 16);
+    q4a_hc_mix          ok;
+    ok.w_up = dw.w;
+    ok.xn = xn.p; ok.ldx = hc * 8; ok.lo = lo.p; ok.ldl = R; ok.mixed = out.p; ok.ldm = 16;
+    ok.T = 1; ok.hc = hc; ok.n_embd = 8;
+    Q4T_CHECK(q4g_hc_up_mix_tile_supported(ok), "the plain shape must be taken");
+    auto refused = [&](const char * what, const std::function<void(q4a_hc_mix &)> & edit) {
+        q4a_hc_mix a = ok;
+        edit(a);
+        bool threw = false;
+        try {
+            q4g_hc_up_mix_tile((q4g_stream_t) 0, a);
+        } catch (const q4::error &) {
+            threw = true;
+        }
+        Q4T_CHECK(threw && !q4g_hc_up_mix_tile_supported(a), "mix by tiles, %s: not refused", what);
+    };
+    refused("two streams", [](q4a_hc_mix & a) { a.hc = 2; a.n_embd = 16; });
+    refused("rank 512", [&](q4a_hc_mix & a) { a.w_up = dwide.w; a.ldl = 2 * R; });
+    refused("F32, whose rows do not fit", [&](q4a_hc_mix & a) { a.w_up = d32.w; });
+    refused("a weight at an odd address", [](q4a_hc_mix & a) { a.w_up.data += 1; });
+    refused("low-rank rows off a 16-byte boundary", [](q4a_hc_mix & a) { a.lo += 1; });
+    refused("low-rank rows with an odd stride", [](q4a_hc_mix & a) { a.ldl += 1; });
+    bool check_ok = true;
+    try {
+        q4g_hc_tile_check();
+    } catch (const std::exception & ex) {
+        check_ok = false;
+        q4t::note("  %s\n", ex.what());
+    }
+    Q4T_CHECK(check_ok, "the context check of every instance failed");
+}
+#endif
 
 Q4T_CASE(combine_bits) {
     const int Ts[] = { 1, 2, 3, 8, 9 };

@@ -764,6 +764,11 @@ hc_mix (`q4_ref.cpp:748`), per sub-block (attention, FFN, head):
 3. `q4k_hc_up_mix<NT = 256>`: 16-group per output element i of one token; it computes the hc dots of rows
    `s·E + i` of `w_up` against `lo` (n_in = R, canonical), then `sum = Σ_s xn[s][i]·sigmoid(g_s)` in stream order,
    mul then add, and `mixed[i] = (1/hc)·sum` (`:802-813`). Grid `(⌈E/16⌉, T)`.
+   On Pascal, for hc 4 and R 256, the same bits by tiles: `q4k_hc_up_mix_tile<NT = 128>` (`gpu/q4k_hc_tile.h`), 8
+   elements of 8 tokens a work-group, grid `(⌈E/8⌉, ⌈T/8⌉)`. The canonical body reads every weight for every token where
+   it lies, a byte or two at a time; the tiled one stages the rows and the low-rank inputs in LDS, decodes a row once for
+   its 8 tokens and computes one sigmoid a thread. B against `q4c_hc_up_mix` (`gpu/test_hc.cpp` `mix_tile`) and, on a
+   device, against the canonical body (`gpu_real/q4_real_hc_tile.cu`, which prints the time of both).
 - `q4k_hc_combine`: `w = sigmoid(inject[t][s])·2`, `res = blk·w + res`, mul then add (`hc_combine`, `:827-837`).
   Grid over `T·D/256`. Elementwise: B against the reference except the sigmoid, U(2).
 - Bars: `hc_mixed`, `hc_inject`, `hc_combine` dumps N(1e-6) against the reference and against the oracle; B only

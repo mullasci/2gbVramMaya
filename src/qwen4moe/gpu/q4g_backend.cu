@@ -43,6 +43,7 @@
 #include "q4k_pf_tc.h"
 #include "q4k_hc.h"
 #include "q4k_head.h"
+#include "q4k_hc_tile.h"
 #include "q4k_hcfast.h"
 #include "q4k_moe.h"
 #include "q4k_moe_ram.h"
@@ -554,6 +555,10 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
                 (void) stream(q4_launch{d, q4_queue_compute});
                 q4g_moe_ram_check();
                 q4g_moef_ram_check();
+            }
+            if (is_pascal(d)) {
+                (void) stream(q4_launch{d, q4_queue_compute});
+                q4g_hc_tile_check();
             }
         }
         tc_.resize((size_t) n_devices());
@@ -2044,6 +2049,10 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
             return;
         }
 #endif
+        if (is_pascal(l.dev) && q4g_hc_up_mix_tile_supported(a.mix)) {  // the canonical bits, faster
+            q4g_hc_up_mix_tile(s, a.mix);
+            return;
+        }
         q4g_hc_up_mix(s, a.mix);
     }
     void hc_combine(const q4_launch & l, const q4a_hc & a) override {
@@ -3209,15 +3218,16 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
         return false;
 #endif
     }
+    // Pascal: by default the kernels that read the weights in blocks take the place of those whose bits they give
+    // (experts in RAM, the tiled exact GEMV, the tiled hyper-connection mixer), as measured on a GTX 1050.
+    bool is_pascal(int dev) const {
+        const int cc = gpu_caps(dev).cc;  // (0 off CUDA)
+        return cc >= 60 && cc < 70;
+    }
     // The tiled body of the exact GEMV (gpu/q4g_gemvx.cu), which gives the generic body's bits. Pascal's
     // multiprocessors have the shared memory for it as well (compute capability 6.1 and 6.2; 6.0 has 64 KB).
     bool tiled_gemvx(int dev) const {
-#if defined(Q4_GPU_CUDA)
-        const q4_gpu_caps & c = gpu_caps(dev);
-        return smem_tiled_decode(dev) || (c.cc >= 60 && c.cc < 70 && c.smem_per_sm >= (96u * 1024u));
-#else
-        return smem_tiled_decode(dev);
-#endif
+        return smem_tiled_decode(dev) || (is_pascal(dev) && gpu_caps(dev).smem_per_sm >= (96u * 1024u));
     }
     bool fast_hc_rank256(int dev) const {
 #if defined(Q4_GPU_CUDA)
@@ -3243,8 +3253,7 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
         if (ram_blocks_ >= 0) {
             return ram_blocks_ != 0;
         }
-        const int cc = gpu_caps(dev).cc;  // (0 off CUDA)
-        return cc >= 60 && cc < 70;
+        return is_pascal(dev);
     }
     // The routed experts' fast passes require the class, act buffer and a tile that fits.
     bool moe_fast_base(const q4a_moe & a) const {

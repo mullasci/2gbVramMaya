@@ -187,15 +187,16 @@ The pull requests, in order (each also lands on `planner-2gb`):
 | 1 | The output head's rows on the host: a host shard in the weight plan and the head step, computed in the CPU lane's canonical arithmetic | M1 | unchanged (the shard is used only when the head does not fit) |
 | 2 | GGUF experts in RAM read in blocks, automatic on Pascal | M2 | unchanged; speed only |
 | 3 | Pascal: the tiled exact GEMV, and L1 caching of global loads | M2 | unchanged; speed only |
-| 4 | A small-card profile: the settings chosen on a card where the model does not fit today | M2 | unchanged |
-| 5 | Dense matrices requantized at load, opt-in (`MAYA_*`, off by default) | M3 | unchanged unless set |
-| 6 | Pascal decode products and CPU-lane AVX2 kernels | M4 | unchanged bits under `--repeatable`; speed only |
-| 7 | Prompt chunks and the KV window sized for a small card; the indexer within 48 KB of shared memory | M5 | unchanged |
-| 8 | MTP drafting with the head's rows split | M6 | unchanged |
+| 4 | The hyper-connection mixer by tiles, automatic on Pascal | M2 | unchanged; speed only |
+| 5 | A small-card profile: the settings chosen on a card where the model does not fit today | M2 | unchanged |
+| 6 | Dense matrices requantized at load, opt-in (`MAYA_*`, off by default) | M3 | unchanged unless set |
+| 7 | Pascal decode products and CPU-lane AVX2 kernels | M4 | unchanged bits under `--repeatable`; speed only |
+| 8 | Prompt chunks and the KV window sized for a small card; the indexer within 48 KB of shared memory | M5 | unchanged |
+| 9 | MTP drafting with the head's rows split | M6 | unchanged |
 
 ## Milestones
 
-**Status:** M0 complete; M1 implemented and tested, one criterion open (23 December 2026); M2 at 10.3 tok/s after three fixes, its bar of 19.0 still open; M3 to M6 and A not started.
+**Status:** M0 complete; M1 implemented and tested, one criterion open (23 December 2026); M2 at 11.8 tok/s after four fixes, its bar of 19.0 still open; M3 to M6 and A not started.
 
 The same shape as 2gbVramStrata's. "Done when" uses its measured numbers as **reference points**, not as predictions
 for Maya. Every measurement is on the ML350, under the same rules as `BENCH-2GB.md`: clocks set, 3 runs, warm page
@@ -515,8 +516,8 @@ recurrent layers.
 a byte at a time from VRAM, as the expert kernels did from RAM, so copying rows in blocks first should help there as well.
 
 **Proposed order:** the tiled kernel and L1 caching together, both with today's bits ([done](#m2s-second-results)); a
-hyper-connection mix with today's bits at the faster kernel's speed; then the recurrent output, the CPU's head rows, and the
-exact matrix product for `--repeatable`.
+hyper-connection mix with today's bits at the faster kernel's speed ([done](#m2s-third-results)); then the recurrent output, the
+CPU's head rows, and the exact matrix product for `--repeatable`.
 
 ## M2's second results
 
@@ -551,6 +552,58 @@ the hyper-connection mix (14.6 ms) and the wait for the CPU's head rows (14 ms).
 **Tests.** A new one on the card, `q4_gpu_test_gemvx_tiled_device`, holds the tiled kernel to the generic one's bits for 1 to 8
 inputs, both types and both row lengths. All 7 CUDA tests pass on the card, the one for the changed load included. Of the 140
 Qwen4 tests of the CPU build, 137 pass under WSL and the 3 `test_tiers` on the ML350, as before.
+
+## M2's third results
+
+23 December 2026, on the ML350. The hyper-connection mix, the second item of that order.
+
+**What was built.** A new kernel, `q4k_hc_up_mix_tile`, that gives the bits of today's exact one. That one read every weight for
+every token where it lies, a byte at a time. The new one copies the rows and the inputs into the card's shared memory first,
+decodes a row once for up to 8 tokens, and spreads the sigmoids over all threads. It is automatic on Pascal, also with
+`--repeatable`. No new setting; other cards are unchanged.
+
+What made the difference, found by taking parts out one at a time: in the prompt most of the time went into loading the same
+inputs again for every row, and then into threads waiting for the same bank of shared memory. Storing the inputs so that
+neighbouring threads read neighbouring places removed that.
+
+| One call, four streams of 2,048 rows | 1 token, before | After | 22 tokens, before | After |
+|---|---:|---:|---:|---:|
+| Q6_K (UD-IQ2_XS) | 178 us | 54 us | 3,655 us | 403 us |
+| Q8_0 (the other files) | 168 us | 73 us | 3,386 us | 417 us |
+
+**Speed** (p2, 32 tokens, alternating runs, median)
+
+| | Before | After |
+|---|---:|---:|
+| UD-IQ2_XS: prompt, 22 tokens | 2.11 s | **1.84 s** |
+| UD-IQ2_XS: decode | 10.4 tok/s | **11.8 tok/s** |
+| UD-IQ2_XS: decode, `--repeatable` | 4.7 tok/s | **4.9 tok/s** |
+| UD-Q2_K_XL, 4,096 positions: prompt | 2.10 s | **1.89 s** |
+| UD-Q2_K_XL, 4,096 positions: decode | 9.8 tok/s | **10.7 tok/s** |
+
+The tokens are the same as before: 128 in both modes for UD-IQ2_XS, 32 for UD-Q2_K_XL. The runs of UD-Q2_K_XL vary by up to
+8%, those of UD-IQ2_XS by 3%. The new kernels take 2 MiB of VRAM, which moves about 1,150 more head rows to the CPU.
+
+**What is left of M2's bar.** A token takes 85 ms; 19.0 tok/s allows 53. From a trace (89 ms under the profiler):
+
+| Part | ms a token |
+|---|---:|
+| Experts, read over the bus | 29.5 |
+| Recurrent layers, both products | 17.4 |
+| Waiting for the CPU's head rows | 13 |
+| Hyper-connections: down and inject 5.6, mix 4.4 | 10.0 |
+| Attention products | 5.2 |
+| The head's rows on the card | 3.1 |
+| Everything else | 11 |
+
+The experts are at the bus's limit: 321 MB a token at about 11 GB/s are 29 ms. No kernel makes that part shorter; computing
+some of the experts on the CPU at the same time would. Everything else together takes 55 ms, so it has to shrink as well. The
+CPU reads its head rows at 22 GB/s where the RAM gives 57, which makes that wait the largest single item to gain from next.
+
+**Tests.** `mix_tile` holds the kernel to the CPU twin's bits for the 24 types it takes, 1 to 22 tokens, in the emulation at the
+three widths; `q4_gpu_test_hc_tile_device` holds it to today's kernel on the card at the model's size. Eleven bugs planted on
+purpose were all caught. All 8 CUDA tests pass on the card. Of the 140 Qwen4 tests of the CPU build, 137 pass under WSL and the 3
+`test_tiers` on the ML350, as before. The kernels compile for compute capability 6.1, 7.0, 8.0 and 9.0. Not compiled: AMD HIP.
 
 ## Decisions
 
