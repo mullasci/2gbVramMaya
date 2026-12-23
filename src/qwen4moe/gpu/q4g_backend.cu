@@ -1310,7 +1310,8 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
             if (gfast) {
                 q4g_gemv_fast(s, k, P_eff, 0, 0, gpu_caps(l.dev).scale_n_cu());
             } else if (xfast) {
-                q4g_gemv_exact(s, k, 0, 0, a.T <= 8 && tiled_gemvx(l.dev), gpu_caps(l.dev).scale_n_cu());
+                q4g_gemv_exact(s, k, 0, 0, a.T <= 8 && tiled_gemvx(l.dev), gpu_caps(l.dev).scale_n_cu(),
+                               is_pascal(l.dev));
             } else if (fast) {
                 q4g_gemv_q8(s, k);
             } else {

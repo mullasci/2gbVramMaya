@@ -896,7 +896,8 @@ if(MAYA_QWEN4MOE)
       add_test(NAME q4_gpu_test_dec_multi_device COMMAND q4_real_dec_multi)
       set_tests_properties(q4_gpu_test_dec_multi_device PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
     endif()
-    # the exact GEMV's tiled body against the generic one, on the card (CUDA only: the emulation has no tiled body)
+    # the exact GEMV's faster bodies (by tiles, with 8-byte loads) against those whose bits they give, on the card (CUDA
+    # only: the emulation has no tiled body)
     if(MAYA_ENABLE_CUDA AND TARGET q4_gpu AND EXISTS "${_q4_root}/tests/qwen4moe/gpu_real/q4_real_gemvx_tiled.cu")
       add_executable(q4_real_gemvx_tiled "${_q4_root}/tests/qwen4moe/gpu_real/q4_real_gemvx_tiled.cu")
       set_target_properties(q4_real_gemvx_tiled PROPERTIES

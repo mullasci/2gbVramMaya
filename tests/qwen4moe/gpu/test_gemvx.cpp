@@ -12,6 +12,9 @@
 //   plans      IQ1_S, Q4_K, Q6_K and Q8_0 at every G (1 .. 16) and chunk count (1, 2) a shape allows: within the bar
 //              (the plan changes the order, not the arithmetic)
 //   epilogues  scale and col: bit for bit the CPU twin of the epilogue applied to the kernel's own plain output
+//   q6k_wide   the Q6_K kernel with 8-byte loads (gpu/q4k_gemvx_wide.h) against q4k_gemvx_q6k_t1, bit for bit: every
+//              code and scale, block factors and inputs that are zero, subnormal or not finite, every epilogue,
+//              gathered columns; which launches it takes, and that the launcher leaves the others alone
 //   launcher   refusals (q4x_check) and the context check of every instance
 //
 // One source for every backend: the CPU emulation at widths 16, 32, 64 (-DQ4_GPU_EMU -DQ4_EMU_WARP=W) and a GPU
@@ -29,7 +32,9 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -333,6 +338,175 @@ Q4T_CASE(epilogues) {
         }
     }
     q4t::record("gemvx epi col", "F", bad ? 1.0 : 0.0, 1.0, bad == 0, "v * col_scale[t] per column");
+}
+
+// ----------------------------------------------------------------------------------------------------------------
+// q6k_wide: gpu/q4k_gemvx_wide.h against the kernel whose bits it gives
+
+// n_out rows of n_in values of Q6_K from every code and scale, `lead` bytes into the buffer. The block factors are
+// finite, of every size and either sign. `odd`: one in four is of the row's own odd kind, in rows 0 .. 3 a zero or the
+// smallest number of either sign, in rows 4 .. 6 an infinity or not a number (whose sums say little), in row 7 none,
+// and so on; and some scales are all zero or -128.
+std::vector<uint8_t> q6k_bytes(q4t::rng & r, int n_in, int n_out, size_t lead, bool odd) {
+    const size_t         blocks = (size_t) n_in / 256 * (size_t) n_out;
+    std::vector<uint8_t> b(lead + blocks * 210);
+    for (auto & v : b) {
+        v = (uint8_t) r.u32();
+    }
+    const uint16_t kinds[] = {0x0000, 0x8000, 0x0001, 0x8001, 0x7c00, 0xfc00, 0x7e00};
+    for (size_t k = 0; k < blocks; ++k) {
+        uint8_t * block = b.data() + lead + k * 210;
+        put16(block + 208, (uint16_t) ((r.u32() & 0x83ffu) | ((uint32_t) r.range(0, 30) << 10)));
+        const size_t row = k / ((size_t) n_in / 256) % 8;
+        if (odd && row < 7 && r.range(0, 3) == 0) {
+            put16(block + 208, kinds[row]);
+        }
+        if (odd && r.range(0, 3) == 0) {
+            std::memset(block + 192, r.range(0, 1) != 0 ? 0x00 : 0x80, 16);
+        }
+    }
+    return b;
+}
+
+Q4T_CASE(q6k_wide) {
+    q4t::rng r(0x6e5d1005);
+    // eight columns: plain numbers (the third with one that is not a number), numbers with zeros of both signs between
+    // them, zeros only, subnormal numbers, numbers with one infinity, and numbers whose sums can overflow
+    auto inputs = [&](int n_in, int ldx) {
+        std::vector<float> x((size_t) (8 * ldx), NAN);  // (the floats between the columns are not read)
+        for (int c = 0; c < 8; ++c) {
+            for (int i = 0; i < n_in; ++i) {
+                const float v = r.normal();
+                x[(size_t) (c * ldx + i)] = c == 3 && i % 5 < 2 ? (i % 5 != 0 ? 0.0f : -0.0f)
+                                            : c == 4            ? (v < 0.0f ? -0.0f : 0.0f)
+                                            : c == 5            ? v * 1e-41f
+                                            : c == 7            ? v * 1e37f
+                                                                : v;
+            }
+        }
+        x[(size_t) (2 * ldx + n_in / 2)] = NAN;
+        x[(size_t) (6 * ldx + n_in / 3)] = INFINITY;
+        return x;
+    };
+    struct buffers {
+        q4t::dev_buf<uint8_t> w;
+        q4t::dev_buf<float>   x, y, y2;
+    };
+    auto run = [&](buffers & d, const std::function<void()> & launch) {  // everything a launch wrote, and did not
+        d.y.fill_bytes(0x5a);
+        d.y2.fill_bytes(0x5a);
+        launch();
+        sync_dev();
+        std::vector<float> v = d.y.download(), v2 = d.y2.download();
+        v.insert(v.end(), v2.begin(), v2.end());
+        return v;
+    };
+    const q4t::dev_buf<int32_t>      cols(std::vector<int32_t>{6, 1, 7, 0, 3, 2, 5, 4});
+    const q4t::dev_buf<float>        gates(std::vector<float>{0.5f, -1.25f, 0.0f, 3.0f, 0.1f, 1.0f, -0.0f, 7.0f});
+    size_t                           lead   = 8;
+    std::vector<std::pair<int, int>> shapes = {{1024, 8}, {2048, 24}, {3072, 8}, {4096, 48}, {8192, 16}};
+    if (sanitized()) {
+        shapes = {{1024, 8}, {4096, 8}};
+    }
+    for (const auto & s : shapes) {
+        const int n_in = s.first, n_out = s.second, ldx = n_in + 4, ldy = n_out + 3;
+        for (const bool odd : {false, true}) {
+            if (!odd && sanitized()) {
+                continue;
+            }
+            lead ^= 8;  // the rows need an 8-byte boundary, not a 16-byte one
+            const std::vector<uint8_t> bytes = q6k_bytes(r, n_in, n_out, lead, odd);
+            buffers                    d{q4t::dev_buf<uint8_t>(bytes), q4t::dev_buf<float>(inputs(n_in, ldx)),
+                      q4t::dev_buf<float>((size_t) (8 * ldy)), q4t::dev_buf<float>((size_t) (8 * ldy))};
+            q4a_mm                     a{};
+            a.w.type      = q4::T_Q6_K;
+            a.w.n_in      = n_in;
+            a.w.n_out     = n_out;
+            a.w.row_bytes = q4::row_bytes(q4::T_Q6_K, n_in);
+            a.w.data      = d.w.p + lead;
+            a.x           = d.x.p;
+            a.ldx         = ldx;
+            a.y           = d.y.p;
+            a.ldy         = ldy;
+            auto both = [&](const std::string & what, const q4a_mm & m) {
+                const std::string name = "q6_K wide " + std::to_string(n_in) + " x " + std::to_string(n_out) +
+                                         (odd ? ", odd factors, " : ", ") + what;
+                Q4T_CHECK(q4x_wide_takes(m), "%s: not taken", name.c_str());
+                const auto want = run(d, [&] { q4g_gemv_exact((q4g_stream_t) 0, m); });
+                q4t::check_bits(name, run(d, [&] { q4g_gemvx_q6k_wide((q4g_stream_t) 0, m); }), want);
+                q4t::check_bits(name + ", through the launcher",
+                                run(d, [&] { q4g_gemv_exact((q4g_stream_t) 0, m, 0, 0, false, 0, true); }), want);
+            };
+            for (int T : {1, 3, 8}) {
+                a.T = T;
+                if (T != 3 || !sanitized()) {
+                    both("T " + std::to_string(T), a);
+                }
+            }
+            q4a_mm m = a;
+            m.cols   = cols.p;
+            m.epi    = q4_epi_scale;
+            m.alpha  = 0.3f;
+            both("gathered columns, scaled", m);
+            m           = a;
+            m.T         = 7;
+            m.epi       = q4_epi_col;
+            m.col_scale = gates.p;
+            both("a scale a column", m);
+            m       = a;
+            m.T     = 4;
+            m.epi   = q4_epi_scale_silu_lo;
+            m.alpha = 0.7f;
+            m.n_lo  = 5;
+            m.y2    = d.y2.p;
+            m.ldy2  = ldy;
+            both("silu below row 5, the rest apart", m);
+        }
+    }
+
+    // what it leaves to the other kernels: the launcher must give their bits
+    struct other {
+        const char * what;
+        int          n_in, n_out, at, x_at, odd_ldx;
+        bool         takes;
+    };
+    const other others[] = {{"rows of 512 values", 512, 8, 0, 0, 0, false},
+                            {"rows of 1280 values", 1280, 8, 0, 0, 0, false},
+                            {"20 rows", 1024, 20, 0, 0, 0, false},
+                            {"4096 rows, one group of 32 lanes a row", 1024, 4096, 0, 0, 0, true},
+                            {"a weight at a 2-byte boundary", 1024, 8, 2, 0, 0, false},
+                            {"inputs at a 4-byte boundary", 1024, 8, 0, 1, 0, false},
+                            {"columns of an odd stride", 1024, 8, 0, 0, 1, false}};
+    for (const other & o : others) {
+        if (sanitized() && o.n_out > 100) {
+            continue;
+        }
+        const int ldx = o.n_in + 4 + o.odd_ldx;
+        buffers   d{q4t::dev_buf<uint8_t>(q6k_bytes(r, o.n_in, o.n_out, (size_t) o.at, false)),
+                  q4t::dev_buf<float>(q4t::normal_vec(r, (size_t) (2 * ldx + 4))),
+                  q4t::dev_buf<float>((size_t) (2 * o.n_out)), q4t::dev_buf<float>(1)};
+        q4a_mm    a{};
+        a.w.type      = q4::T_Q6_K;
+        a.w.n_in      = o.n_in;
+        a.w.n_out     = o.n_out;
+        a.w.row_bytes = q4::row_bytes(q4::T_Q6_K, o.n_in);
+        a.w.data      = d.w.p + o.at;
+        a.x           = d.x.p + o.x_at;
+        a.ldx         = ldx;
+        a.y           = d.y.p;
+        a.ldy         = o.n_out;
+        a.T           = 2;
+        Q4T_CHECK(q4x_wide_takes(a) == o.takes, "%s: %s", o.what, o.takes ? "not taken" : "taken");
+        const auto want = run(d, [&] { q4g_gemv_exact((q4g_stream_t) 0, a); });
+        q4t::check_bits(std::string("q6_K left alone: ") + o.what,
+                        run(d, [&] { q4g_gemv_exact((q4g_stream_t) 0, a, 0, 0, false, 0, true); }), want);
+    }
+    q4_wdesc table;
+    const uint8_t * const none = nullptr;
+    table.type = q4::T_Q6_K, table.n_in = 1024, table.n_out = 8, table.experts = &none;
+    q4a_mm t{};
+    t.w = table, t.ldx = 1024;
+    Q4T_CHECK(!q4x_wide_takes(t), "a table of experts: taken");
 }
 
 // ----------------------------------------------------------------------------------------------------------------

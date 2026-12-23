@@ -3,9 +3,10 @@
 // gpu/q4g_gemvx.cu - the CUDA / HIP / emulation entry points and launcher of the exact fast GEMV (gpu/q4k_gemvx.h).
 //
 //   void q4g_gemv_exact(q4g_stream_t s, const q4a_mm & a, int force_g = 0, int force_nck = 0,
-//                       bool tiled_decode = false)
+//                       bool tiled_decode = false, int scale_cu = 0, bool wide_loads = false)
 //        T = 1 to 8, a type of Q4_XTYPES, FP32 x directly (no quantised activation rows); force_g / force_nck pin the
-//        plan (tests)
+//        plan (tests); wide_loads: the kernels that fetch the weights 8 bytes at a time where there is one for the
+//        launch (gpu/q4k_gemvx_wide.h, the same bits)
 //   bool q4g_gemv_exact_supported(uint32_t type)
 //   void q4g_gemv_exact_check()   at context creation (rule R4): every instance runs NT threads on this device
 //
@@ -13,6 +14,7 @@
 // (q4f_plan_of), one tile of 16 / G rows per work-group, NT = 256.
 
 #include "q4k_gemvx.h"
+#include "q4k_gemvx_wide.h"
 
 #include <string>
 
@@ -26,6 +28,14 @@ template <int NT, int G32>
 __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_gemvx_q6k_t1_entry(const q4a_mm a) {
     Q4_DYNAMIC_SMEM(unsigned char, lds);
     q4k_gemvx_q6k_t1<NT, G32>(q4_item(), lds, a);
+}
+
+// (Five work-groups a multiprocessor, as many as Pascal's group-local memory holds at 4096 values a row: the compiler
+// must not take so many registers that fewer fit, which made an earlier form of this kernel a fifth slower.)
+template <int NT>
+__global__ void Q4_LAUNCH_BOUNDS(NT, 5) q4k_gemvx_q6k_wide_entry(const q4a_mm a) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_gemvx_q6k_wide<NT>(q4_item(), lds, a);
 }
 
 template <int NT, int G32, int TC>
@@ -235,6 +245,14 @@ __global__ void Q4_LAUNCH_BOUNDS(256) q4k_gemvx_q8_4096_entry(const q4a_mm a) {
 
 #endif
 
+// A launch that q4x_wide_takes, for one that q4k_gemvx_q6k_t1<256, 4> would run.
+void q4g_gemvx_q6k_wide(q4g_stream_t s, const q4a_mm & a) {
+    void (*k)(const q4a_mm) = &q4k_gemvx_q6k_wide_entry<q4x_wide_nt>;
+    Q4_LAUNCH(k, dim3((unsigned) (a.w.n_out / q4x_wide_rows), (unsigned) a.T), dim3((unsigned) q4x_wide_nt),
+              q4x_wide_lds(a), s, a);
+    Q4G_CHECK(Q4G(GetLastError)());
+}
+
 // Unit-count-adaptive warp-group planners for exact decode GEMVs (v1.2.6 cutoffs when scale_cu <= 80).
 inline int q4g_gemvx_qk_g(int n_out, int nb, int scale_cu) {
     if (scale_cu > 80) {
@@ -281,7 +299,8 @@ bool q4g_gemv_exact_supported(uint32_t type) {
     return q4x_has(type);
 }
 
-void q4g_gemv_exact(q4g_stream_t s, const q4a_mm & a, int force_g, int force_nck, bool tiled_decode, int scale_cu) {
+void q4g_gemv_exact(q4g_stream_t s, const q4a_mm & a, int force_g, int force_nck, bool tiled_decode, int scale_cu,
+                    bool wide_loads) {
     const q4f_plan p = q4f_plan_of(a, q4_gemv_tc(a.T), force_g, force_nck, 0, scale_cu);
     q4x_check(a, "gemvx", &p);
     if (a.w.n_out == 0) {
@@ -317,6 +336,10 @@ void q4g_gemv_exact(q4g_stream_t s, const q4a_mm & a, int force_g, int force_nck
         a.w.n_in % 256 == 0) {
         const int    nb   = a.w.n_in / 256;
         const int    g32  = q4g_gemvx_qk_g(a.w.n_out, nb, scale_cu);
+        if (wide_loads && g32 == 4 && q4x_wide_takes(a)) {
+            q4g_gemvx_q6k_wide(s, a);
+            return;
+        }
         const int    rpb  = 8 / g32;
         const int    grid = (a.w.n_out + rpb - 1) / rpb;
         const size_t lds  = (size_t) (a.w.n_in + 16) * sizeof(float);
@@ -457,6 +480,7 @@ void q4g_gemv_exact_check() {
     q4g_check_kernel(&q4k_gemvx_q6k_t1_entry<Q4_GEMV_NT, 1>, Q4_GEMV_NT, "q4k_gemvx_q6k_t1<256, 1>");
     q4g_check_kernel(&q4k_gemvx_q6k_t1_entry<Q4_GEMV_NT, 2>, Q4_GEMV_NT, "q4k_gemvx_q6k_t1<256, 2>");
     q4g_check_kernel(&q4k_gemvx_q6k_t1_entry<Q4_GEMV_NT, 4>, Q4_GEMV_NT, "q4k_gemvx_q6k_t1<256, 4>");
+    q4g_check_kernel(&q4k_gemvx_q6k_wide_entry<q4x_wide_nt>, q4x_wide_nt, "q4k_gemvx_q6k_wide<128>");
 #define Q4_CHK_Q4K(G)                                                                                      q4g_check_kernel(&q4k_gemvx_q4k_entry<Q4_GEMV_NT, G, 1>, Q4_GEMV_NT, "q4k_gemvx_q4k<256, " #G ", 1>");     q4g_check_kernel(&q4k_gemvx_q4k_entry<Q4_GEMV_NT, G, 2>, Q4_GEMV_NT, "q4k_gemvx_q4k<256, " #G ", 2>");     q4g_check_kernel(&q4k_gemvx_q4k_entry<Q4_GEMV_NT, G, 4>, Q4_GEMV_NT, "q4k_gemvx_q4k<256, " #G ", 4>");     q4g_check_kernel(&q4k_gemvx_q4k_entry<Q4_GEMV_NT, G, 8>, Q4_GEMV_NT, "q4k_gemvx_q4k<256, " #G ", 8>");
     Q4_CHK_Q4K(1) Q4_CHK_Q4K(2) Q4_CHK_Q4K(4)
 #undef Q4_CHK_Q4K

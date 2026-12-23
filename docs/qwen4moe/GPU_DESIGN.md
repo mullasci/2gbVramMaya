@@ -1661,7 +1661,13 @@ on random A35-shaped layers before freezing them (4.0). Order: G0 → G1, G2
     (`cmake/qwen4moe.cmake`): the same bits. L1 is not coherent across multiprocessors, so what other work-groups of the
     same launch have written must be loaded past it (`q4d_ld_cg_f32`). The exact GEMV (`gpu/q4k_gemvx.h`) loses with L1
     caching; for Q5_K and IQ4_XS it takes its tiled body (`gpu/q4g_gemvx.cu`, x in LDS once per 8 rows, the same bits)
-    where a multiprocessor has 96 KB of LDS: sm_80 and newer, and sm_61.
+    where a multiprocessor has 96 KB of LDS: sm_80 and newer, and sm_61. A body with one lane a thread and a load for
+    every byte stays far below the memory's rate there: it takes about 18 instructions a weight, and a multiprocessor of
+    the GTX 1050 starts only some 11 threads' loads a cycle, of one byte as of four (half as many of 8 bytes, a quarter
+    of 16; measured from L2). For Q6_K rows of up to 8192 values with four groups a row (the recurrent layers' output)
+    sm_6x takes one with 8-byte loads and eight lanes a thread (`gpu/q4k_gemvx_wide.h`), a third of the instructions
+    and the bits of `q4k_gemvx_q6k_t1`: B against it in the emulation (`gpu/test_gemvx.cpp` `q6k_wide`) and on a device
+    (`gpu_real/q4_real_gemvx_tiled.cu`, which prints the time of both).
 13. **Batching across sequences** is not in `q4_backend.h` (one sequence per `append`); GEMV columns T > 1 come from
     verification and prefill only. A batched append would be a later interface change.
 14. **PLE row cache (4.10)**: its size option (`ple_cache_mb`, 3.10) and its counters (hits, lookups, bytes read) need
