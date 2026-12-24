@@ -31,6 +31,7 @@
 #include "q4_fitq.h"
 #include "q4_dev_lane.h"
 #include "q4_dev_lane_fitq.h"
+#include "q4_dev_moe_share.h"
 #include "q4_dev_pipeline.h"
 #include "q4_dev_tiers.h"
 #include "q4_dev_windows.h"
@@ -867,11 +868,25 @@ class dev_backend final : public q4::backend {
                 }
             }
 #endif
+            uint64_t can_hold = tiers_->n_vram();  // experts in VRAM, or room there that is lent to them
+            for (const dev_part & pt : parts_) {
+                can_hold += (uint64_t) pt.scratch_blocks.size() + (uint64_t) pt.kv_block.size();
+            }
+            if (swap_on_ && can_hold == 0 && tiers_->profile_out.empty()) {
+                // no expert is in VRAM, none can come there and no later start asks for the use: nothing to count
+                swap_on_ = false;
+                for (dev_part & pt : parts_) {
+                    pt.f.sel_log = false;
+                }
+                use_note_ = "no room for experts in VRAM";
+            }
             if (swap_on_) {  // every log row reads "no pick" until a step writes it
                 clear_sel_logs();
             }
             spare_kv_sync();
-            setup_ram_experts();
+            if (!setup_moe_share()) {
+                setup_ram_experts();
+            }
         } catch (...) {
             free_all();
             throw;
@@ -912,6 +927,13 @@ class dev_backend final : public q4::backend {
             }
         }
         if (const char * e = std::getenv("MAYA_Q4_GPU_RAM_EXPERTS_STATS"); e != nullptr && std::atoi(e) != 0 && tiers_) {
+            if (share_ && share_->served() > 0) {
+                std::fprintf(stderr,
+                             "maya-qwen4moe: experts shared with the CPU: %d of a token's %d in %llu layers, %.1f us a "
+                             "layer\n",
+                             (int) share_->slots(), (int) share_->k_il(), (unsigned long long) share_->served(),
+                             share_->seconds() * 1e6 / (double) share_->served());
+            }
             if (lane_online_) {
                 std::string sides;
                 for (int t = 1; t <= 8; ++t) {
@@ -926,8 +948,12 @@ class dev_backend final : public q4::backend {
     }
 
     void free_all() noexcept {
+        if (share_) {
+            share_->abort();  // (nothing on the device waits for the host any more)
+        }
         sync_all_noexcept();
         drop_graphs();
+        share_.reset();
         release_steer();
         for (uint8_t *& p : rec_pin_) {
             if (p != nullptr) {
@@ -1826,6 +1852,9 @@ class dev_backend final : public q4::backend {
                     ops_->copy(pt.L, tr.data() + old, src, (size_t) (T * info_.n_embd) * sizeof(float));
                 }
                 {
+                    if (share_) {
+                        share_->end();
+                    }
                     const double took = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_step).count();
                     lane_note(0, T, took);
                     use_step(T, took, pre_read_sel && wsl_step_synced);
@@ -1871,6 +1900,9 @@ class dev_backend final : public q4::backend {
                 sync_all();
             }
         } catch (...) {
+            if (share_) {
+                share_->abort();
+            }
             for (const q4::restore_point & r : res.snaps) {
                 rp_free(r.id);
             }
@@ -4438,6 +4470,7 @@ class dev_backend final : public q4::backend {
         sharded_head_ = false;
         split_head_   = false;
         host_head_    = false;
+        share_.reset();
         if (tiers_) {
             try {
                 tiers_.reset();
@@ -5665,6 +5698,203 @@ class dev_backend final : public q4::backend {
         }
     }
 
+    // ---- GGUF experts of a small card: computed by the host and the device at the same time -------------------------
+    //
+    // A card without room for the usual start holds no routed expert at all: every one a token picks crosses the bus,
+    // which takes longer than the rest of a layer. The host computes a part of them meanwhile, from the memory they
+    // lie in (q4_dev_moe_share.h; the same bits for any part). How large a part, and with how many threads, is measured
+    // at the start, in about a second: every layer's MoE part with 0 to all of a token's experts on the host.
+    //   MAYA_Q4_GPU_RAM_EXPERTS=auto|cpu|gpu|N   auto (default): as measured; cpu: all of them on the host; gpu: none;
+    //                                            N: so many
+    static int share_env(int all) {  // -1: as measured
+        const char *      v = std::getenv("MAYA_Q4_GPU_RAM_EXPERTS");
+        const std::string t(v != nullptr ? v : "");
+        if (t == "gpu") {
+            return 0;
+        }
+        if (t == "cpu") {
+            return all;
+        }
+        return t.size() == 1 && t[0] >= '0' && t[0] <= '9' ? std::min(t[0] - '0', all) : -1;
+    }
+
+    // false: nothing is shared here, and why is not worth a word (or is in ram_note_)
+    bool setup_moe_share() {
+        const q4::hparams &    hp  = m_.hp();
+        auto * const           ops = dynamic_cast<q4_dev_moe_share_ops *>(ops_.get());
+        const int32_t          k0  = hp.n_expert_used.empty() ? 0 : (int32_t) hp.n_expert_used[0];
+        const int              want = share_env(k0);
+        if (!small_card_ || n_dev_ != 1 || ops == nullptr || want == 0 || k0 < 1 || k0 > 8 ||
+            (fast_mask_ & q4fast_experts) == 0 ||  // (0 with --repeatable)
+            !tiers_ || tiers_->n_ram() == 0 || tiers_->n_vram() + tiers_->n_file() + tiers_->n_unpinned() > 0) {
+            return false;
+        }
+        dev_part &          pt = parts_[0];
+        q4_moe_share::sizes z;
+        z.T_max   = q4_sel_log_rows;
+        z.k0      = k0;
+        z.k_il    = k0;
+        z.n_embd  = (int32_t) hp.n_embd;
+        z.n_ff    = (int32_t) hp.n_ff_exp[0];
+        z.threads = opt_.lane_threads;
+        std::vector<q4_moe_share::layer> layers(hp.n_layer);
+        fb_->set_fast_class(q4fast_experts);
+        fb_->set_fast(true);
+        for (uint32_t il = 0; il < hp.n_layer; ++il) {
+            const q4w_layer &     D      = plan_.dev.layers[il];
+            const bool            merged = D.gate_up_exps.data != nullptr || D.gate_up_exps.experts != nullptr;
+            const q4_wdesc &      gate   = merged ? D.gate_up_exps : D.gate_exps;
+            q4_moe_share::layer & y      = layers[il];
+            if (hp.n_expert_used[il] != hp.n_expert_used[0] || hp.n_ff_exp[il] != hp.n_ff_exp[0] ||
+                gate.experts == nullptr || D.down_exps.experts == nullptr ||
+                (!merged && (D.up_exps.experts == nullptr || D.up_exps.type != gate.type))) {
+                return false;
+            }
+            q4a_moe e{};  // (what moe_codes looks at)
+            if (merged) {
+                e.gate_up = gate;
+            } else {
+                e.gate = gate;
+                e.up   = D.up_exps;
+            }
+            e.down         = D.down_exps;
+            e.act          = pt.f.logits;
+            e.T            = 1;
+            e.k0 = e.k_il  = k0;
+            const int prec = ops->moe_codes(pt.L, e);
+            if (prec == 0 || (il > 0 && prec != z.prec)) {
+                return false;
+            }
+            z.prec      = prec;
+            y.il        = (int32_t) il;
+            y.gu_type   = gate.type;
+            y.down_type = D.down_exps.type;
+            for (int64_t x = 0; x < (int64_t) hp.n_expert; ++x) {
+                y.gate.push_back(tiers_->expert(gate.experts, x));
+                y.up.push_back(merged ? y.gate.back() + (uint64_t) z.n_ff * gate.row_bytes
+                                      : tiers_->expert(D.up_exps.experts, x));
+                y.down.push_back(tiers_->expert(D.down_exps.experts, x));
+            }
+        }
+        const std::string all = std::to_string(k0);
+        try {
+            share_.reset(new q4_moe_share(*ops_, pt.L, z, std::move(layers)));
+        } catch (const q4::error & e) {
+            ram_note_ = "all experts are read by the GPU (" + std::string(e.what()) + ")";
+            return true;
+        }
+        pt.f.share            = share_.get();
+        const std::string how = measure_share(want);
+        if (share_->slots() == 0) {
+            pt.f.share = nullptr;
+            share_.reset();
+            ram_note_ = "all experts are read by the GPU" + how;
+            return true;
+        }
+        ram_note_ = std::to_string(share_->slots()) + " of the " + all +
+                    " experts of a token are computed on the CPU, " + std::to_string(share_->pool().size()) +
+                    " threads" + (share_->slots() < k0 ? ", while the GPU reads and computes the others" : "") + how;
+        return true;
+    }
+
+    // Sets the part of the routed experts on the host (want of them, or for want < 0 as many as are best) and the
+    // number of its threads that make the MoE layers of a step of one input fastest; what to say of it. The threads are
+    // one a physical core, or all the CPU has but one: two on a core share its units, and with no CPU thread left for
+    // the rest of the process and the system, everything waits for the one that is interrupted.
+    std::string measure_share(int want) {
+        struct choice {
+            int    threads, m;
+            double s;
+        };
+        dev_part &          pt  = parts_[0];
+        const int           all = share_->k_il();
+        std::vector<int>    counts(1, opt_.lane_threads);
+        std::vector<choice> c;
+        if (opt_.lane_threads <= 0) {
+            counts[0] = std::max(1, q4::physical_core_count());
+            if (const int most = (int) std::thread::hardware_concurrency() - 1; most > 0 && most != counts[0]) {
+                counts.push_back(most);
+            }
+        }
+        for (const int n : counts) {
+            for (int m = all; m > 0; --m) {
+                if (want < 0 || m == want) {
+                    c.push_back({n, m, 0.0});
+                }
+            }
+        }
+        std::vector<float> x((size_t) m_.hp().n_embd);
+        uint32_t           lcg = 0x2545F491u;
+        q4_step            st;
+        st.T = 1;
+        small_scope scratch(pt, true);
+        const auto  probe = [&](int m) {  // seconds
+            for (float & v : x) {  // other inputs, so other experts
+                lcg = lcg * 1664525u + 1013904223u;
+                v   = (float) (int32_t) (lcg >> 8) * (1.0f / 8388608.0f) - 1.0f;
+            }
+            share_->set_slots(m);
+            const auto t0 = std::chrono::steady_clock::now();
+            share_->begin(1);
+            q4_dev_forward_moe_probe(pt.f, st, x.data());
+            share_->end();  // (first: it sleeps, and sync may keep a CPU thread busy that the experts need)
+            ops_->sync(pt.L);
+            return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        };
+        const auto faster = [](const choice & a, const choice & b) { return a.s < b.s; };
+        double     alone  = 0.0;
+        try {
+            for (int round = 0; round < 3; ++round) {
+                const double limit   = 1.25 * std::min_element(c.begin(), c.end(), faster)->s;
+                int          threads = 0;
+                for (choice & o : c) {
+                    if (round > 0 && o.s > limit) {
+                        continue;  // (too far behind to be the best)
+                    }
+                    if (o.threads != threads) {
+                        threads = o.threads;
+                        share_->set_threads(threads);
+                        probe(all);  // (wakes them, and the card)
+                    }
+                    const double s = probe(o.m);
+                    o.s            = round == 0 ? s : std::min(o.s, s);
+                }
+                const double s = probe(0);
+                alone          = round == 0 ? s : std::min(alone, s);
+            }
+        } catch (...) {
+            share_->abort();
+            throw;
+        }
+        if (swap_on_) {
+            clear_sel_logs();
+        }
+        if (const char * e = std::getenv("MAYA_Q4_GPU_RAM_EXPERTS_STATS"); e != nullptr && std::atoi(e) != 0) {
+            std::string list;
+            int         threads = 0;
+            for (const choice & o : c) {
+                if (o.threads != threads) {
+                    threads = o.threads;
+                    list += "; " + std::to_string(threads) + " threads:";
+                }
+                char t[32];
+                std::snprintf(t, sizeof(t), " %d %.1f", o.m, o.s * 1e3);
+                list += t;
+            }
+            std::fprintf(stderr, "maya-qwen4moe: a token's MoE layers, by the experts on the CPU, in ms: 0 %.1f%s\n",
+                         alone * 1e3, list.c_str());
+        }
+        const choice best = *std::min_element(c.begin(), c.end(), faster);
+        const bool   none = want < 0 && alone < best.s;
+        share_->set_threads(best.threads);
+        share_->set_slots(none ? 0 : best.m);
+        char say[128];
+        std::snprintf(say, sizeof(say), " (%smeasured: a token's MoE layers take %.1f ms, %.1f %s the CPU)",
+                      want < 0 ? "" : "MAYA_Q4_GPU_RAM_EXPERTS; ", (none ? alone : best.s) * 1e3,
+                      (none ? best.s : alone) * 1e3, none ? "with" : "without");
+        return say;
+    }
+
     // ---- execution -----------------------------------------------------------------------------------------------
 
     void run_stage(dev_part & pt, const q4_step & st, bool do_argmax = false, bool do_win_commit = false) {
@@ -5715,6 +5945,11 @@ class dev_backend final : public q4::backend {
             }
             q4_dev_window_commit(*ops_, pt.L, wc);
         };
+        // The host's part of the routed experts: it waits for the step's layers from here on (append ends it).
+        const int32_t shared = pt.f.share != nullptr && st.T <= q4_sel_log_rows ? pt.f.share->slots() : 0;
+        if (shared > 0) {
+            pt.f.share->begin(st.T);
+        }
         if (!pt.graphs || st.T > 8 || pt.f.host_sel || host_lane || (pt.f.ablate && q4::ablate_capture_on())) {
             q4_dev_forward_step(pt.f, st);
             if (do_argmax) {
@@ -5726,6 +5961,7 @@ class dev_backend final : public q4::backend {
         }
         const uint64_t key = (uint64_t) (uint32_t) st.T | (uint64_t) (uint32_t) st.n_out << 8 |
                              (uint64_t) (uint32_t) st.flags << 16 | (uint64_t) (uint32_t) st.slot << 32 |
+                             (uint64_t) (uint32_t) shared << 56 |
                              (do_win_commit ? 1ull << 61 : 0ull) |
                              ((do_argmax || pt.f.greedy_head) ? 1ull << 62 : 0ull) | (pt.f.ablate ? 1ull << 63 : 0ull);
         auto it = pt.graphs_map.find(key);
@@ -5851,9 +6087,18 @@ class dev_backend final : public q4::backend {
             a.T   = n;
             ops_->mm(pt.L, a);
             ops_->copy(pt.L, y_pin, pt.head_logits, (size_t) (n * nr) * sizeof(float));
+            if (pt.f.share != nullptr) {
+                pt.f.share->end();  // (the last layer is over: the wait below is short, and so exact)
+            }
             q4_dev_wait(*ops_, ev);
             ops_->event_free(ev);
-            q4_lane_matrix_rows(plan_.host.output, (int32_t) nr, (int32_t) V, x_pin, E, n, dst, V, head_pool_.get());
+            if (pt.f.share != nullptr) {  // the threads that computed the experts, which are looking for work
+                q4_lane_matrix_rows(plan_.host.output, (int32_t) nr, (int32_t) V, x_pin, E, n, dst, V,
+                                    pt.f.share->pool());
+            } else {
+                q4_lane_matrix_rows(plan_.host.output, (int32_t) nr, (int32_t) V, x_pin, E, n, dst, V,
+                                    head_pool_.get());
+            }
             ops_->sync(pt.L);
             for (int32_t r = 0; r < n; ++r) {
                 std::memcpy(dst + (int64_t) r * V, y_pin + (int64_t) r * nr, (size_t) nr * sizeof(float));
@@ -6886,6 +7131,7 @@ class dev_backend final : public q4::backend {
     std::unique_ptr<q4_lane_pool>    lane_pool_;
     std::vector<q4_fwd_lane>         lanes_;       // one per device part (sized once: the parts keep pointers)
     std::unordered_map<const uint32_t *, std::vector<uint32_t>> lane_signs_;
+    std::unique_ptr<q4_moe_share>    share_;       // GGUF experts on the host and the device (setup_moe_share)
     // experts placed by use (use_step)
     bool                             swap_on_ = false, use_paused_ = false;
     bool                             lend_on_ = false;           // spare VRAM is lent to experts (expert_lend_wanted)

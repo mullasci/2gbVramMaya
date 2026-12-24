@@ -18,6 +18,7 @@
 #include "q4_dev_hcfast.h"
 #include "q4_dev_lane_fitq.h"
 #include "q4_dev_mm_multi.h"
+#include "q4_dev_moe_share.h"
 #include "q4_dev_tiers.h"
 #include "gpu/q4a_mm.h"
 #include "gpu/q4a_moe.h"
@@ -981,6 +982,8 @@ struct runner {
         // (above) and keeps the batched path: the read-back is accounting, not placement.
         const int32_t ntile = pf ? q4a_moe_tile_cap((int32_t) T, (int32_t) k_il, (int32_t) ne) : 0;
         int32_t       n_lane = 0;  // slots of this layer the host computes (q4_fwd_lane)
+        // ... or the first of every input's slots, while the device computes the others (q4_moe_share)
+        const int32_t n_host = pf || f.share == nullptr ? 0 : f.share->slots(il, T);
         bool          pf_gu_bf16 = false;
         int32_t * const counts     = f.dev_i32 + (int64_t) f.T_cap * (k0 + d.n_top_max + 1);
         int32_t * const tiles      = counts + ne;
@@ -1041,7 +1044,11 @@ struct runner {
             n_lane = lane_begin(il, e, k0, k_il);
             f.fb->set_fast_class(q4fast_experts);
             f.fb->set_fast((f.fast & q4fast_experts) != 0);
-            f.ops->moe_up(f.L, e);
+            if (n_host > 0) {
+                share_begin(il, e, n_host);
+            } else {
+                f.ops->moe_up(f.L, e);
+            }
         }
         if (sh) {
             const int64_t nsh = L.up_sh.n_out;
@@ -1084,6 +1091,16 @@ struct runner {
         // shared expert's mm above left both of its own behind
         f.fb->set_fast_class(q4fast_experts);
         f.fb->set_fast((f.fast & q4fast_experts) != 0);
+        if (n_host > 0) {
+            q4a_moe_share a = share_args(il, e, n_host);
+            a.rows          = B(B_DOWN);
+            a.sh            = B(B_SH);
+            a.ldh           = (int32_t) d.E;
+            a.out           = B(B_BLK);
+            a.ldo           = (int32_t) d.E;
+            share_ops()->moe_share_join(f.L, a);
+            return false;
+        }
         if (pf) {
             q4a_fb c = fb0(q4fb_moe_comb);
             c.a      = B(B_DOWN);
@@ -1163,6 +1180,63 @@ struct runner {
             f.ops->moe_down(f.L, e);
         }
         return false;
+    }
+
+    // ---- a layer's experts shared with the host (q4_dev_moe_share.h)
+    q4_dev_moe_share_ops * share_ops() const { return dynamic_cast<q4_dev_moe_share_ops *>(f.ops); }
+
+    q4a_moe_share share_args(int il, const q4a_moe & e, int32_t m) const {
+        q4a_moe_share a{};
+        f.share->memory(il, a);
+        a.T      = e.T;
+        a.n_embd = e.n_embd;
+        a.k0     = e.k0;
+        a.k_il   = e.k_il;
+        a.m      = m;
+        a.sel    = e.sel;
+        a.wts    = e.wts;
+        a.cur    = e.cur;
+        a.ldx    = e.ldx;
+        return a;
+    }
+
+    // The host gets every input's first m slots (what it needs is on its way before the device starts its own part),
+    // the device computes the others: gate and up as ever, and the down rows one by one instead of their sum, which
+    // has to begin with the host's slots. A slot is an input of its own there, with one expert of weight 1.
+    void share_begin(int il, const q4a_moe & e, int32_t m) {
+        q4_dev_moe_share_ops * const ops = share_ops();
+        const int32_t                own = e.k_il - m;
+        if (ops == nullptr || e.lsel != e.k0 || e.lwt != e.k0 || ops->moe_codes(f.L, e) != f.share->prec()) {
+            throw error("GPU backend: layer " + std::to_string(il) + "'s experts cannot be shared with the host");
+        }
+        q4a_moe_share a = share_args(il, e, m);
+        a.rows          = B(B_DOWN);
+        a.out           = B(B_BLK);
+        a.ldo           = (int32_t) d.E;
+        ops->moe_share_send(f.L, a);
+        if (own == 0) {
+            return;
+        }
+        q4a_moe u = e;
+        u.sel     = e.sel + m;
+        u.act     = e.act + (int64_t) m * e.lda;
+        u.k_il    = own;
+        f.ops->moe_up(f.L, u);
+        for (int64_t t = 0; t < T; ++t) {
+            q4a_moe w = e;
+            w.T       = own;
+            w.k0      = 1;
+            w.k_il    = 1;
+            w.sel     = e.sel + t * e.k0 + m;
+            w.lsel    = 1;
+            w.wts     = f.share->ones();
+            w.lwt     = 1;
+            w.act     = e.act + (t * e.k0 + m) * e.lda;
+            w.sh      = nullptr;
+            w.out     = B(B_DOWN) + t * own * d.E;
+            w.ldo     = (int32_t) d.E;
+            f.ops->moe_down(f.L, w);
+        }
     }
 
     // The RAM-held FITQ experts of this layer's step go to the host (q4_fwd_lane): the selection and the input rows
@@ -2107,6 +2181,18 @@ void q4_dev_mtp_step(q4_fwd & f, const q4_step & st, const float * h_in, float *
     runner r{f, st, f.m->hp(), dims_of(*f.m, f.T_cap, f.n_ctx), st.T, false, false, {}};
     r.cell_pos();
     r.mtp_block(h_in, h_out);
+}
+
+void q4_dev_forward_moe_probe(q4_fwd & f, const q4_step & st, const float * x) {
+    runner r{f, st, f.m->hp(), dims_of(*f.m, f.T_cap, f.n_ctx), st.T, false, false, {}};
+    if (f.fb == nullptr || (int) f.buf.size() != B_N) {
+        throw q4::error("GPU backend: the forward's scratch is not allocated");
+    }
+    f.ops->copy(f.L, r.B(B_CUR), x, (size_t) (st.T * r.d.E) * sizeof(float));
+    const int32_t l1 = f.il1 < 0 ? (int32_t) f.m->hp().n_layer : f.il1;
+    for (int32_t il = f.il0; il < l1; ++il) {
+        r.moe(il, f.plan->dev.layers[(size_t) il]);
+    }
 }
 
 void q4_dev_forward_step(q4_fwd & f, const q4_step & st) {

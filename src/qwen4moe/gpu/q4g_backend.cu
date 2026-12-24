@@ -20,6 +20,7 @@
 #include "../q4_dev_forward.h"
 #include "../q4_dev_hcfast.h"
 #include "../q4_dev_mm_multi.h"
+#include "../q4_dev_moe_share.h"
 #include "../q4_exact.h"
 #include "q4a_attn.h"
 #include "q4a_selftest.h"
@@ -47,6 +48,7 @@
 #include "q4k_hcfast.h"
 #include "q4k_moe.h"
 #include "q4k_moe_ram.h"
+#include "q4k_moe_share.h"
 #include "q4k_moefast.h"
 #include "q4k_norm.h"
 #include "q4k_pfil.h"
@@ -505,7 +507,11 @@ void q4g_dense8_note(const q4_wdesc & w) {
 // ================================================================================================================
 // the ops object
 
-class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_multi_ops, public q4_dev_hcfast_ops {
+class q4g_ops final : public q4g_ops_base,
+                      public q4_dev_fb,
+                      public q4_dev_mm_multi_ops,
+                      public q4_dev_hcfast_ops,
+                      public q4_dev_moe_share_ops {
   public:
     explicit q4g_ops(const std::vector<int> & devices, bool repeatable = false)
         : q4g_ops_base(devices), repeatable_(repeatable) {
@@ -518,6 +524,7 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
             q4g_dec_mm_check();
             q4g_moevf_check();
             q4g_moef_check();
+            q4g_moe_share_check();
             q4g_norm_check();
             q4g_elem_check();
             q4g_gdn_check();
@@ -2713,27 +2720,14 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
         }
         const q4_wdesc     w  = mr ? a.gate_up : a.gate;
         const bool         ram = ram_blocks(l.dev) && (w.experts != nullptr || (!mr && a.up.experts != nullptr));
-        bool               use_fast   = false;
-        bool               use_gu_cu  = false;
-        if (moe_wide_) {
-            if (moe_fast_base(a)) {
-                // Keep exact FP32 SMEM-tiled IQ4_XS up when supported on sm_80+; otherwise allow zero-LDS dp4a
-                // gu_swiglu_cu for all wide/extra types (decoupled from a.down and q4f_budget).
+        bool               use_gu_cu = false;
 #if defined(Q4_GPU_CUDA)
-                if (smem_tiled_decode(l.dev) && decmm_ && q4g_moef_iq4xs_up_supported(a)) {
-                    q4g_moef_iq4xs_up(s, a);
-                    return;
-                }
-#endif
-                use_gu_cu = !mr && decmm_ && a.up.type == a.gate.type && a.up.row_bytes == a.gate.row_bytes &&
-                            q4g_moef_gu_cu_supported(ty, w.row_bytes, extra_moef_iq(l.dev), true);
-                const bool use_lds = q4g_moevf_supported(w.type, w.row_bytes) &&
-                                     (mr || (a.up.type == a.gate.type && q4g_moevf_supported(a.up.type, a.up.row_bytes)));
-                use_fast = use_gu_cu || use_lds;
-            }
-        } else {
-            use_fast = moe_fast(a);
+        if (moe_up_iq4xs(l, a)) {
+            q4g_moef_iq4xs_up(s, a);
+            return;
         }
+#endif
+        const bool         use_fast = moe_up_fast(l, a, use_gu_cu);
         if (!use_fast) {
             if (decmm_ && tls().fast && (tls().fast_cls & q4fast_experts) != 0 && q4g_moef_q4k_up_supported(a)) {
                 q4g_moef_q4k_up(s, a);
@@ -2809,21 +2803,8 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
             q4g_fitq_moe_down(s, a, buf, cap_f, &gc, use_fast);
             return;
         }
-        bool               use_fast    = false;
         bool               use_down_cu = false;
-        if (moe_wide_) {
-            if (moe_fast_base(a)) {
-#if defined(Q4_GPU_CUDA) || defined(Q4_GPU_HIP)
-                use_down_cu = decmm_ && q4g_moef_down_cu_supported(a.down.type, a.down.row_bytes, true);
-#endif
-                use_fast = use_down_cu || q4g_moevf_supported(a.down.type, a.down.row_bytes);
-            }
-        } else {
-            use_fast = moe_fast(a);
-#if defined(Q4_GPU_CUDA) || defined(Q4_GPU_HIP)
-            use_down_cu = use_fast && decmm_ && q4g_moef_down_cu_supported(a.down.type, a.down.row_bytes, false);
-#endif
-        }
+        const bool         use_fast    = moe_down_fast(a, use_down_cu);
         const bool ram = ram_blocks(l.dev) && a.down.experts != nullptr;
         if (ram && q4g_moevf_supported(a.down.type, a.down.row_bytes)) {
             use_down_cu = false;  // q4g_moevf_down copies the rows first (the same bits)
@@ -2870,6 +2851,25 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
         }
 #endif
         q4g_moevf_down(s, g, P);
+    }
+
+    // a layer's experts computed together with the host (q4_dev_moe_share.h)
+    int moe_codes(const q4_launch & l, const q4a_moe & a) override {
+        bool           cu = false;
+        const uint32_t ty = q4a_moe_gu_type(a);
+        if (!q4f_quantised(ty) || !q4f_quantised(a.down.type) || moe_up_iq4xs(l, a) || !moe_up_fast(l, a, cu) ||
+            !moe_down_fast(a, cu)) {
+            return 0;
+        }
+        return fast_prec();
+    }
+    void moe_share_send(const q4_launch & l, const q4a_moe_share & a) override {
+        pf_span pf(*this, l, PF_MOE_UP, false);
+        q4g_moe_share_send(st(l), a);
+    }
+    void moe_share_join(const q4_launch & l, const q4a_moe_share & a) override {
+        pf_span pf(*this, l, PF_MOE_DOWN, false);
+        q4g_moe_share_join(st(l), a);
     }
 
     void attn_prep(const q4_launch & l, const q4a_attn_prep & a) override {
@@ -3271,6 +3271,50 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
             return false;
         }
         return mr || (a.up.type == a.gate.type && q4g_moevf_supported(a.up.type, a.up.row_bytes));
+    }
+    // Which pass a layer's gate and up rows take at T <= 8. The exact FP32 tiled IQ4_XS kernel, where the card has it:
+    bool moe_up_iq4xs(const q4_launch & l, const q4a_moe & a) const {
+#if defined(Q4_GPU_CUDA)
+        return moe_wide_ && moe_fast_base(a) && smem_tiled_decode(l.dev) && decmm_ && q4g_moef_iq4xs_up_supported(a);
+#else
+        (void) l;
+        (void) a;
+        return false;
+#endif
+    }
+    // ... else the fast family (gu_cu: its kernel without group-local memory, which takes every wide type), or not:
+    bool moe_up_fast(const q4_launch & l, const q4a_moe & a, bool & gu_cu) const {
+        gu_cu = false;
+        if (!moe_wide_) {
+            return moe_fast(a);
+        }
+        if (!moe_fast_base(a)) {
+            return false;
+        }
+        const bool       mr = q4a_moe_merged(a);
+        const q4_wdesc & w  = mr ? a.gate_up : a.gate;
+        gu_cu = !mr && decmm_ && a.up.type == a.gate.type && a.up.row_bytes == a.gate.row_bytes &&
+                q4g_moef_gu_cu_supported(w.type, w.row_bytes, extra_moef_iq(l.dev), true);
+        return gu_cu || (q4g_moevf_supported(w.type, w.row_bytes) &&
+                         (mr || (a.up.type == a.gate.type && q4g_moevf_supported(a.up.type, a.up.row_bytes))));
+    }
+    // the same for its down rows
+    bool moe_down_fast(const q4a_moe & a, bool & down_cu) const {
+        down_cu = false;
+        if (!moe_wide_) {
+            const bool fast = moe_fast(a);
+#if defined(Q4_GPU_CUDA) || defined(Q4_GPU_HIP)
+            down_cu = fast && decmm_ && q4g_moef_down_cu_supported(a.down.type, a.down.row_bytes, false);
+#endif
+            return fast;
+        }
+        if (!moe_fast_base(a)) {
+            return false;
+        }
+#if defined(Q4_GPU_CUDA) || defined(Q4_GPU_HIP)
+        down_cu = decmm_ && q4g_moef_down_cu_supported(a.down.type, a.down.row_bytes, true);
+#endif
+        return down_cu || q4g_moevf_supported(a.down.type, a.down.row_bytes);
     }
     static q4a_moevf moe_args(const q4a_moe & a, const q4_wdesc & w) {
         q4a_moevf g{};

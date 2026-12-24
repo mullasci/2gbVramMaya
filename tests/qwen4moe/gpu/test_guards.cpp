@@ -45,6 +45,7 @@
 #include "../../../src/qwen4moe/gpu/q4g_hcfast.cu"
 #include "../../../src/qwen4moe/gpu/q4g_moe.cu"
 #include "../../../src/qwen4moe/gpu/q4g_moe_ram.cu"
+#include "../../../src/qwen4moe/gpu/q4g_moe_share.cu"
 #include "../../../src/qwen4moe/gpu/q4g_moefast.cu"
 #include "../../../src/qwen4moe/gpu/q4g_norm.cu"
 #include "../../../src/qwen4moe/gpu/q4g_ple.cu"

@@ -1753,6 +1753,9 @@ int q4_expert_tiers::rebalance(const q4_launch & l, int il, const int32_t * sel,
     if (il < 0 || (uint32_t) il >= n_planned_ || heat_.empty() || layer_tabs_[(size_t) il].empty() || budget_s <= 0.0) {
         return 0;
     }
+    if (n_[0] == 0 && spare_.empty()) {
+        return 0;  // no expert in VRAM to trade with, and no room lent
+    }
     // what a swap costs in picks: its measured time over the time the bus takes for one expert (the bus part of a
     // swap is exactly one expert's bytes). Before the first swap: 2, a swap being one upload and one copy in RAM.
     // times the factor judge() has learned: how much more than its plain cost a swap has had to promise to pay

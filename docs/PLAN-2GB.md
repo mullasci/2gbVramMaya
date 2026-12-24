@@ -2,7 +2,9 @@
 
 **Approved on 22 December 2026.** **M0 is complete**, run on the ML350 on 22 and 23 December 2026
 ([M0's results](#m0s-results)). **M1's code works** since 23 December 2026: UD-IQ2_XS runs on the 2 GB card with no flags.
-One of its three criteria, llama.cpp's exact tokens, is not met ([M1's results](#m1s-results)).
+One of its three criteria, llama.cpp's exact tokens, is not met ([M1's results](#m1s-results)). **M2 is complete** since
+24 December 2026: 19.3 to 19.5 tok/s on the three test prompts, without drafting, against a bar of 19.0
+([M2's seventh results](#m2s-seventh-results)).
 
 **Decided on 22 December 2026:**
 - **Model files:** GGUF only. FITQ is out of scope for the time being.
@@ -136,7 +138,7 @@ What Maya needs for that, and what it already has:
 
 | Piece | Maya today | Work |
 |---|---|---|
-| Experts on the CPU | FITQ only. A CPU lane for GGUF experts exists, but no step calls it ([M1's results](#m1s-results)) | **done:** the card reads RAM-held experts in blocks ([M2's first results](#m2s-first-results)). A CPU path for GGUF experts only if it still pays |
+| Experts on the CPU | FITQ only. A CPU lane for GGUF experts exists, but no step calls it ([M1's results](#m1s-results)) | **done:** the card reads RAM-held experts in blocks ([M2's first results](#m2s-first-results)), and the CPU computes most of a token's experts beside it, in the card's arithmetic ([M2's seventh results](#m2s-seventh-results)) |
 | KV pages in RAM | `MAYA_Q4_GPU_KV_RAM=1`, pages read in place by the GPU | measure on Pascal over PCIe 3.0; a window on the card if reading in place is too slow (2gbVramStrata keeps 4,096 positions on the card) |
 | Embedding and n-gram table on the host | yes | none |
 | **Head rows on the CPU** | the head can be split across GPUs (`run_sharded_head`), not onto the host | **new:** a host shard of the head, computed by a CPU path in the lane's canonical arithmetic, so `--repeatable` keeps its promise |
@@ -190,14 +192,15 @@ The pull requests, in order (each also lands on `planner-2gb`):
 | 4 | The hyper-connection mixer by tiles, automatic on Pascal | M2 | unchanged; speed only |
 | 5 | GEMVs with 8-byte loads, automatic on Pascal: the exact one of Q6_K, the decode one of Q8_0 | M2 | unchanged; speed only |
 | 6 | A small-card profile: the settings chosen on a card where the model does not fit today | M2 | unchanged |
-| 7 | Dense matrices requantized at load, opt-in (`MAYA_*`, off by default) | M3 | unchanged unless set |
-| 8 | Pascal decode products and CPU-lane AVX2 kernels | M4 | unchanged bits under `--repeatable`; speed only |
-| 9 | Prompt chunks and the KV window sized for a small card; the indexer within 48 KB of shared memory | M5 | unchanged |
-| 10 | MTP drafting with the head's rows split | M6 | unchanged |
+| 7 | GGUF experts of a small card shared by the card and the CPU: an AVX2 lane in the arithmetic of the card's fast passes | M2 | unchanged (only the small card's start uses it; the same bits) |
+| 8 | Dense matrices requantized at load, opt-in (`MAYA_*`, off by default) | M3 | unchanged unless set |
+| 9 | Pascal decode products and CPU-lane AVX2 kernels | M4 | unchanged bits under `--repeatable`; speed only |
+| 10 | Prompt chunks and the KV window sized for a small card; the indexer within 48 KB of shared memory | M5 | unchanged |
+| 11 | MTP drafting with the head's rows split | M6 | unchanged |
 
 ## Milestones
 
-**Status:** M0 complete; M1 implemented and tested, one criterion open (23 December 2026); M2 at 14.1 tok/s after seven fixes, its bar of 19.0 still open; M3 to M6 and A not started.
+**Status:** M0 complete; M1 implemented and tested, one criterion open (23 December 2026); M2 complete (24 December 2026): 19.3 to 19.5 tok/s on p1 to p3 after eight fixes, against 19.0; M3 to M6 and A not started.
 
 The same shape as 2gbVramStrata's. "Done when" uses its measured numbers as **reference points**, not as predictions
 for Maya. Every measurement is on the ML350, under the same rules as `BENCH-2GB.md`: clocks set, 3 runs, warm page
@@ -776,7 +779,7 @@ Three products still read their weights far below the memory's rate. At 85 GB/s 
 | Shared expert, gate and up (Q8_0) | 41 GB/s | 1.1 ms | a work-group a row, as down and inject had; the new kernel's form suits it |
 
 The other 12 ms have to come from the experts. The CPU is idle while the card computes the layers; it could compute part of a
-layer's experts at the same time.
+layer's experts at the same time ([done](#m2s-seventh-results)).
 
 **Tests.** `test_dec_q8_wide` holds the kernel to the old one's bits in the emulation at the three widths: every code; factors and
 inputs that are zero, very small, infinite or not a number; from one row to more than a work-group takes; 1 to 8 tokens; every way
@@ -785,6 +788,105 @@ the address and undefined-behaviour checkers. `q4_gpu_test_dec_multi_device` com
 their times. All 8 CUDA tests pass on the card. Of the Qwen4 tests of the CPU build, now 143, 140 pass under WSL and the 3
 `test_tiers` on the ML350, as before. The kernel compiles for compute capability 6.0, 6.1, 7.0, 8.0 and 9.0. Not compiled: AMD
 HIP.
+
+## M2's seventh results
+
+24 December 2026, on the ML350. The routed experts, the largest part of a token: the CPU now computes a part of them while the
+card computes the others.
+
+**What was built**
+- **The CPU's side** (`q4_dev_lane_fast.cpp`): experts in the arithmetic of the card's fast passes, bit for bit, with AVX2. It
+  takes the six types of the three files planned for 2 GB: IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS and Q4_K.
+- **The hand-over** (`q4_dev_moe_share.cpp`, `gpu/q4k_moe_share.h`): after the router the card writes the chosen experts and the
+  layer's input into pinned memory, and then a flag. The CPU's threads wait for it, compute the first experts of the token and
+  answer with a flag of their own. The card meanwhile computes the other experts and the shared expert, and waits for that answer.
+  A token stays one captured graph.
+- **The split** is measured at every start, in about a second: the MoE part of all layers with 0 to 8 of a token's experts on the
+  CPU, with one thread a core and with all threads of the CPU but one. `MAYA_Q4_GPU_RAM_EXPERTS`, until now for FITQ only, sets
+  the number of experts by hand.
+- **When:** only on a card that holds no routed expert (the small card's start), for steps of up to 8 tokens, on a CPU with AVX2,
+  and not with `--repeatable`. Everywhere else nothing changes.
+- **The same bits for every split,** so the same tokens as before.
+
+**Speed** (three alternating runs each, median; the 128 tokens one run each)
+
+| | Before | After |
+|---|---:|---:|
+| UD-IQ2_XS, p2, 32 tokens: decode | 14.1 tok/s | **20.0 tok/s** |
+| UD-Q2_K_XL, 4,096 positions, p2, 32 tokens: decode | 12.3 tok/s | **18.1 tok/s** |
+| UD-IQ2_XS, 128 tokens of p1, p2 and p3: decode | 13.7, 13.7, 13.7 tok/s | **19.4, 19.3, 19.5 tok/s** |
+
+**So M2's bar of 19.0 tok/s is met,** on all three prompts. The tokens are the same as before: 128 for each of them and with
+`--repeatable`, 32 for UD-Q2_K_XL. Prompts and `--repeatable` are as fast as before.
+
+UD-Q2_K_XL's runs scatter, from 16.0 to 18.6 tok/s: while a model has just been loaded afresh, the Linux kernel may still compact
+memory. The engine may then also measure a split that is not the best, and it keeps that until the next start. In one more run it
+took 5 experts to the CPU instead of 6 or 7 and got 15.1 tok/s.
+
+**Who is faster at an expert.** UD-IQ2_XS has two kinds of layers; the CPU works on 6 at a time:
+
+| One expert | 24 layers: IQ2_XS, IQ2_S (942 KB) | 16 layers: IQ2_S, IQ3_XXS (1,073 KB) |
+|---|---:|---:|
+| The card, reading it over the bus | 88 us | 99 us |
+| The CPU, 10 threads | 48 us | 54 us |
+| The CPU, 18 threads | **41 us** | **46 us** |
+| The CPU, only reading it | 17 us | 19 us |
+
+So on this Xeon the arithmetic is the limit, not the RAM. The best split is 6 on the CPU and 2 on the card (6 or 7 for
+UD-Q2_K_XL). The test on the card times the routed experts of a layer, without the shared one:
+
+| Experts on the CPU | 0 | 4 | 5 | 6 | 7 | 8 |
+|---|---:|---:|---:|---:|---:|---:|
+| 10 threads | 745 us | 410 us | 319 us | 317 us | 365 us | 410 us |
+| 19 threads | 745 us | 410 us | 320 us | **275 us** | 314 us | 356 us |
+| 20 threads | 745 us | 413 us | 328 us | 300 us | 342 us | 362 us |
+
+With all 20 threads of the CPU at work, every interruption of one of them holds up the whole layer. So one is left free.
+
+**What is left of a token.** It takes 50 ms. From the new trace (55 ms under the profiler, where the start chose 10 threads):
+
+| Part | ms a token |
+|---|---:|
+| Recurrent layers: q k v gate 8.9, output 2.8 | 11.8 |
+| Experts: the card's two 8.6, waiting for the CPU's six and adding them up 2.0 | 10.6 |
+| Waiting for the CPU's head rows | 7.4 |
+| Hyper-connections: mix 4.4, down and inject 2.3 | 6.7 |
+| Attention products | 5.2 |
+| The head's rows on the card | 3.1 |
+| Everything else | 10.5 |
+
+The card needs about 295 us for its two experts and the shared one, the CPU 275 for its six with 19 threads. So the card's part of
+a layer is the longer one now, and a faster shared expert would count in full. The three products listed in [M2's sixth
+results](#m2s-sixth-results) would still save about 6 ms together (an estimate); they belong to M4. The wait for the head needs
+more of its rows on the card: the CPU reads 348 MiB of them for every token. M3's requantized matrices would make that room.
+
+**Tried and left out**
+- **Unpacked experts:** 4 bits for each weight instead of the file's codebooks take the arithmetic to about half, but then the RAM
+  is the limit: 38 us an expert, for 18 GB more RAM.
+- **Fetching the next rows early,** with larger pieces of work: 2 to 3% less of the CPU's part, which the card's part hides.
+
+**Found on the way**
+- The lookups first loaded 32 bytes around each entry of the formats' tables, which often crosses a cache line or a page. Loading
+  each entry alone made the CPU's part 5 to 8% faster.
+- The test on the card found a fault that the emulation cannot show: when a token was given up halfway, the CPU's signal to let
+  the card go could overwrite an answer that the card had not read yet, and the card waited forever. The card now takes any later
+  signal as well.
+- With no expert in VRAM and no room there for one, the engine still copied every token's choices to the CPU and looked for
+  experts to swap. It no longer does.
+- The 3 `test_tiers` programs that failed under WSL did so because the engine detects WSL and keeps experts in another kind of
+  memory there. In a namespace where `/proc` does not name WSL they pass, so the whole suite now runs on the development PC.
+  Whether that mode has a fault of its own is open.
+
+**Tests.** `test_lane_fast` holds the CPU's code to the card's passes in the emulation at the three widths: every type, both
+precisions, 1 to 8 tokens, inputs that are zero, very small, infinite or not a number, and any number of threads. `test_moe_share`
+covers the hand-over: every split, errors on either side, a token given up while the card waits, and small models from start to
+end. Of the bugs planted on purpose they catch every one that can show in the emulation. Both sides are clean under the address,
+undefined-behaviour and thread checkers. On the card, `q4_gpu_test_lane_fast_device` and `q4_gpu_test_moe_share_device` repeat
+this with the real kernels at the real sizes.
+
+All 10 CUDA tests pass on the card, and all 149 Qwen4 tests of the CPU build pass under WSL. The kernels compile for compute
+capability 6.0, 6.1, 7.0, 8.0 and 9.0. Not compiled: AMD HIP. Ctrl-C ends the engine as before. Killed while the card waits for
+the CPU, the driver takes 2 s longer to free the card (3.8 s), and the next run gives the right tokens.
 
 ## Decisions
 

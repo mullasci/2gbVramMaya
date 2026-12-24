@@ -27,6 +27,7 @@
 #include <vector>
 
 class q4_expert_tiers;  // q4_dev_tiers.h
+class q4_moe_share;     // q4_dev_moe_share.h
 
 // The prompt workspace of the tensor-core matrix products (the buffers a prompt-sized step converts its weights
 // and inputs into; gpu/q4g_backend.cu tc_buf), as capacities: what the largest step of a device can ask for.
@@ -216,6 +217,8 @@ struct q4_fwd {
                                                // profile, the experts on the drive): such a step is never captured
     q4_expert_tiers *       tiers = nullptr;  // the experts' RAM and drive tiers and the routing counts (or none)
     q4_fwd_lane *           lane  = nullptr;  // RAM-held FITQ experts on the host (or none)
+    q4_moe_share *          share = nullptr;  // GGUF experts in RAM computed by the host and the device at the same
+                                              // time, in a step the backend opened for it (or none)
     // Placement by use (q4_dev_tiers.h): with sel_log, every MoE layer of a step of at most q4_sel_log_rows inputs
     // copies its expert selection [T][k0] into the device log q4_dev_forward_sel_log() at its planned layer (a copy
     // on the device: the step stays captured and nothing waits). The backend reads the log after the step.
@@ -309,6 +312,10 @@ int64_t q4_dev_forward_ints(const q4::model & m, int32_t T_cap, int64_t n_ctx);
 // i paired with the trunk's residual of input i - 1, the first with the slot's last_h before the step). The host
 // header st must be the record's. Throws q4::error.
 void q4_dev_forward_step(q4_fwd & f, const q4_step & st);
+
+// The MoE part of every trunk layer of f, one after the other, each over the same T input rows x (host, [T][n_embd]):
+// nothing but its time is of use. The backend measures with it how to share the routed experts (q4_fwd::share).
+void q4_dev_forward_moe_probe(q4_fwd & f, const q4_step & st, const float * x);
 
 // One draft step of the MTP block (q4_ref.cpp mtp_step): the record's single input (its token row) with the hc-wide
 // h_in (device, D floats); writes the block's residual to h_out (device, D floats) and the MTP head's logits row to

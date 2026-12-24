@@ -40,6 +40,7 @@
 namespace q4 {
 class thread_pool;
 }
+class q4_lane_pool;  // q4_dev_lane_fitq.h
 
 // The routed experts of one MoE layer, as the plan holds them (q4w_layer::gate_up_exps, gate_exps, up_exps,
 // down_exps): 3-D descriptors, expert e at data + e * expert_stride, or descriptors already offset by the caller
@@ -76,3 +77,5 @@ void q4_lane_expert_rows(const q4_lane_layer & l, int32_t expert, const float * 
 // null pointer, a range outside the matrix, strides narrower than a row, and as q4_lane_check does for the matrix.
 void q4_lane_matrix_rows(const q4_wdesc & w, int32_t r0, int32_t r1, const float * x, int64_t xs, int32_t T, float * y,
                          int64_t ys, q4::thread_pool * pool = nullptr);
+void q4_lane_matrix_rows(const q4_wdesc & w, int32_t r0, int32_t r1, const float * x, int64_t xs, int32_t T, float * y,
+                         int64_t ys, q4_lane_pool & pool);

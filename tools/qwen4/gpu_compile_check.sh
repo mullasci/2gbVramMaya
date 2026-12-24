@@ -414,7 +414,7 @@ for f in "${FILES[@]+"${FILES[@]}"}"; do
         # SYCL build only through the sycl/*.cpp that include them (compiled below), or never
         */q4k_attn_fast.h | */q4k_attn_pf.h | */q4k_dec_mm.h | */q4k_dec_q8_wide.h | */q4k_gdn_fast.h | \
             */q4k_gemvp.h | */q4k_gemvx.h | */q4k_gemvx_wide.h | */q4k_hcfast.h | */q4k_i8g128_imma.h | \
-            */q4k_i8g128_imma_check.h | */q4k_moefast.h | */q4k_pfil_amd.h)
+            */q4k_i8g128_imma_check.h | */q4k_moe_share.h | */q4k_moefast.h | */q4k_pfil_amd.h)
             add_jobs "$f" cuda hip ;;
         *.h) add_jobs "$f" cuda hip sycl ;;  # headers compile under SYCL too (q4_gpu.h's SYCL half)
         *) add_jobs "$f" cuda hip ;;          # kernel files reach SYCL through the sycl/*.cpp that include them

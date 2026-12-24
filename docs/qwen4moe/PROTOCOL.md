@@ -106,8 +106,9 @@ checklist `serve/test_qwen4moe_contract.py` follows.
   group-128 rows, on for FITQ, off for GGUF; slightly different arithmetic), `MAYA_Q4_GPU_DRAFT_VOCAB` (`auto` |
   `off` | a number, default `auto`: the MTP draft head's vocabulary prefix; the tokens do not change),
   `MAYA_Q4_GPU_EXPERT_SWAP` (`auto` | `on` | `off`, default `auto` = on: experts placed in VRAM by use, GGUF included,
-  with the expert profile beside the calibration store), `MAYA_Q4_GPU_RAM_EXPERTS` (`auto` | `cpu` | `gpu`, default
-  `auto`: which side computes the FITQ experts held in RAM), `MAYA_Q4_FITQ_IMMA` and `MAYA_Q4_DENSE8_IMMA` (`auto` |
+  with the expert profile beside the calibration store), `MAYA_Q4_GPU_RAM_EXPERTS` (`auto` | `cpu` | `gpu` | a
+  number, default `auto`: which side computes the FITQ experts held in RAM; on a card too small for any GGUF expert, how
+  many of a token's experts the CPU computes beside it), `MAYA_Q4_FITQ_IMMA` and `MAYA_Q4_DENSE8_IMMA` (`auto` |
   `on` | `off`, default `auto`: INT8 tensor-core products on NVIDIA compute capability 8.0 and newer after a start-up
   self-check, the same bits), `MAYA_Q4_SM75_TC` (`auto` | `on` | `off`, default `auto`: the compute capability 7.5
   tensor-core kernels of the chunked DeltaNet step and the attention scores after a self-check at the first FITQ load;

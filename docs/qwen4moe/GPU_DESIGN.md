@@ -862,8 +862,9 @@ Routed experts, decode (T ≤ 8):
   - `MAYA_Q4_GPU_EXPERT_SWAP` (`auto` | `on` | `off`, default `auto` = on, GGUF included): routed experts placed by
     use (`q4_dev_tiers.h`), the counts kept as `expert-profile-<quant>.bin` beside the calibration store; same bits
     (lane parity B);
-  - `MAYA_Q4_GPU_RAM_EXPERTS` (`auto` | `cpu` | `gpu`, default `auto`): RAM-held FITQ experts read by the device or
-    computed by the host, measured once and kept in the calibration store; same bits;
+  - `MAYA_Q4_GPU_RAM_EXPERTS` (`auto` | `cpu` | `gpu` | `0` to `8`, default `auto`): RAM-held FITQ experts read by the
+    device or computed by the host, measured once and kept in the calibration store; GGUF experts of a small card shared
+    by both (6.2), so many of an input's slots on the host, measured at every start; same bits;
   - `MAYA_Q4_FITQ_IMMA` and `MAYA_Q4_DENSE8_IMMA` (`auto` | `on` | `off`, default `auto`; the second follows the first
     when unset): INT8 IMMA tensor-core products on CUDA compute capability 8.0 and newer, bit-identical to the dp4a
     path, behind a per-device start-up self-check that falls back to dp4a when it fails;
@@ -1487,6 +1488,24 @@ Q4X_HD float q4x_roundf(float x);    // C roundf (half away from zero): t = trun
   mapped file, read ahead by the lane threads for the experts the router chose (later: predicted from the previous
   layer).
 - On an integrated GPU (sun) everything is device-visible: one tier.
+- **Shared with the host** (`q4_dev_moe_share.h`; GGUF, the start of a card without room for the usual one, which holds
+  no routed expert). In a step of up to 8 inputs the host computes every input's first m slots from where they lie,
+  while the device computes the others and the shared expert. The host uses the arithmetic of the fast passes
+  (`q4_dev_lane_fast.h`: the codes of `q4k_quantf` and the integer products of `q4k_moevf_body`, with AVX2), and the
+  slots are added in slot order: the host's partial sum first, then the device's down rows, each with its fma. So the
+  bits do not depend on m, and are those of the device alone.
+  - The step stays one queue, or one captured graph (6.3). After the router, `q4k_moe_share_send` writes the chosen
+    experts, their weights and the input rows into pinned host memory, then a flag. A thread of the host waits for that
+    flag, computes on the lane's pool, writes its sums and a flag of its own. `q4k_moe_share_join`, behind the
+    device's own slots, waits for that one. The flags are counts with one writer each, and nothing is reset while the
+    device runs, so what an earlier step left cannot be taken for this step's.
+  - A step that cannot be queued to its end is given up (`q4_moe_share::abort`): the host goes one count further than
+    it answered, and `q4k_moe_share_join` lets itself go for any count from its own on. An error of the host's part is
+    thrown when the step ends; the device is answered all the same. The host looks after the device while it waits for
+    the end of a step, so a device that fails is an error and no endless wait.
+  - m and the number of the host's threads (one a physical core, or all the CPU has but one) are measured at every
+    start, in about a second: the MoE part of all layers with 0 to all of an input's slots on the host.
+    `MAYA_Q4_GPU_RAM_EXPERTS` sets m.
 
 ### 6.3 Graphs
 
@@ -1496,7 +1515,8 @@ Q4X_HD float q4x_roundf(float x);    // C roundf (half away from zero): t = trun
   layers, whose slots loop over their chunks: 4.8.7). Buffers come from arenas fixed at creation, so addresses do not
   move.
 - With every expert in VRAM a step is one graph. With a RAM tier the step is split into one graph per span between
-  MoE layers (the host acts at each MoE layer, 6.2).
+  MoE layers (the host acts at each MoE layer, 6.2), except where the kernels read the experts from host memory or the
+  host answers them through flags (6.2, shared with the host): then it is one graph as well.
 - CUDA graphs via stream capture (CUDA 12.0), HIP graphs (HIP 5.7+). SYCL: eager on an in-order queue first; the
   `sycl_ext_oneapi_graph` extension later. The emulation runs eagerly. Graph runs must equal eager runs bit for bit
   (a Step 9 test).
@@ -1610,7 +1630,7 @@ on random A35-shaped layers before freezing them (4.0). Order: G0 → G1, G2
 | G9 GDN | `gpu/q4a_gdn.h`, `gpu/q4k_gdn.h`, `gpu/q4g_gdn.cu`, `sycl/q4s_gdn.cpp` | `gpu/test_gdn.cpp` | one step = token by token (B); dumps N(1e-5) after 600 inputs; WY against the scan with realistic decays (g ~ U(−5, 0)) over 4096 tokens: the FP32 bar set from that run (start N(2e-6)), the MMA path F(2e-3) after 4096 tokens |
 | G10 PLE | `gpu/q4a_ple.h`, `gpu/q4k_ple.h`, `gpu/q4g_ple.cu`, `sycl/q4s_ple.cpp` | `gpu/test_ple.cpp` | `ple_gate` U(8), `ple_conv_out` N(1e-6) on q4tiny-full and q4tiny-wide; history across steps; EOS cut; embedding rows |
 | G11 Head and MTP | `gpu/q4a_head.h`, `gpu/q4k_head.h` (embed, mtp_in, draft_pick), `gpu/q4g_head.cu`, `sycl/q4s_head.cpp` | `gpu/test_head.cpp` | logits N(1e-5) with F32 KV; F16 and Q8_0 KV the targets of 4.0; draft tokens S against `ref_engine::mtp_draft` |
-| G12 Backend | `q4_dev_backend.cpp`, `q4_dev_forward.cpp`, `q4_dev_lane.cpp`, `gpu/q4g_backend.cu`, `sycl/q4s_backend.cpp` | `gpu/test_backend.cpp`; the serve contract tests on the emulated GPU backend | the `q4_backend.h` contract; end to end on the tiny models: against `make_cpu_backend` with F32 KV, logits N(1e-5); with F16 and Q8_0 KV against the oracle runs of 4.0 (same cache type, flash attention off, no rotation; `make_cpu_backend` keeps FP32 KV and is no target there), bars measured from them; argmax equal where the margin is above 1e-3; chunked = one-shot, restore = fresh, copy, draft; all at widths 16, 32, 64; then Step 9 |
+| G12 Backend | `q4_dev_backend.cpp`, `q4_dev_forward.cpp`, `q4_dev_lane.cpp`, `q4_dev_lane_fast.cpp`, `q4_dev_moe_share.cpp`, `gpu/q4k_moe_share.h`, `gpu/q4g_moe_share.cu`, `gpu/q4g_backend.cu`, `sycl/q4s_backend.cpp` | `gpu/test_backend.cpp`; the serve contract tests on the emulated GPU backend | the `q4_backend.h` contract; end to end on the tiny models: against `make_cpu_backend` with F32 KV, logits N(1e-5); with F16 and Q8_0 KV against the oracle runs of 4.0 (same cache type, flash attention off, no rotation; `make_cpu_backend` keeps FP32 KV and is no target there), bars measured from them; argmax equal where the margin is above 1e-3; chunked = one-shot, restore = fresh, copy, draft; all at widths 16, 32, 64; then Step 9 |
 | G13 Vision tower | (plan 4.9) its own design, after 3.1b | | |
 | G14 Metal | `metal/q4_metal.h`, `metal/q4m_*.metal`, `metal/q4m_ctx.h/.mm`, `metal/q4m_launch.h`, `metal/q4m_backend.cpp`, `tools/qwen4/metal_flatten.py` | `metal/test_ctx_metal.mm`, `metal/test_mm_metal.cpp`, `metal/test_backend_metal.cpp`, `metal/test_<family>_metal.cpp` | the G2 to G12 bars on an Apple GPU (B against the CPU twins wherever no value is subnormal); the real model against `make_cpu_backend` with `MAYA_Q4_CPU_LANE=off` |
 
