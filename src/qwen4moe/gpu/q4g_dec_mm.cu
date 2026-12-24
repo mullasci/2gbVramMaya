@@ -1,10 +1,12 @@
 // Project Maya - qwen4moe
 //
 // gpu/q4g_dec_mm.cu - CUDA / HIP / emulation entry points and launchers for coalesced T = 1..8 exact FP32 dense
-// decode GEMVs (F32, BF16, Q5_K, Q8_0) and fused Q5_K shared-expert gate+up+SwiGLU (gpu/q4k_dec_mm.h).
+// decode GEMVs (F32, BF16, Q5_K, Q8_0) and fused Q5_K shared-expert gate+up+SwiGLU (gpu/q4k_dec_mm.h); Q8_0 with
+// 8-byte loads (gpu/q4k_dec_q8_wide.h).
 //
 #include "q4g_p4.h"
 #include "q4k_dec_mm.h"
+#include "q4k_dec_q8_wide.h"
 #include "q4k_i8g128_imma.h"
 #include "q4k_i8g128_imma_check.h"
 
@@ -251,6 +253,12 @@ __global__ void Q4_LAUNCH_BOUNDS(128, 4) q4k_i8g128_imma_dual_m32_entry(const q4
 template <int G32, int TC> __global__ void Q4_LAUNCH_BOUNDS(q4k_dec_nt) q4k_dec_q8_0_entry(const q4a_mm a) {
     Q4_DYNAMIC_SMEM(unsigned char, lds);
     q4k_dec_q8_0<G32, TC>(q4_item(), lds, a, 0);
+}
+
+// (Two work-groups a multiprocessor: the registers must leave room for both, as the launcher counts on them.)
+template <int NT, int STEPS> __global__ void Q4_LAUNCH_BOUNDS(NT, 2) q4k_dec_q8_0_wide_entry(const q4a_mm a, int per) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_dec_q8_0_wide<NT, STEPS>(q4_item(), lds, a, per);
 }
 
 #if defined(Q4_GPU_CUDA)
@@ -1195,7 +1203,22 @@ void q4g_dec_q8_0_q8x_t16(q4g_stream_t s, const q4a_mm & a) {
 }
 #endif
 
-void q4g_dec_mm(q4g_stream_t s, const q4a_mm & a, int scale_cu) {
+// A launch that q4d_wide_takes: the rows of each column shared among `groups` work-groups.
+static void q4g_dec_q8_0_wide(q4g_stream_t s, const q4a_mm & a, int groups) {
+    const int      per  = q4d_wide_rows(a.w.n_out, groups);
+    const unsigned grid = (unsigned) ((a.w.n_out + per - 1) / per);
+    void (*k)(const q4a_mm, int) = nullptr;
+    switch (a.w.n_in) {
+        case 1024: k = &q4k_dec_q8_0_wide_entry<q4d_wide_nt, 1>; break;
+        case 2048: k = &q4k_dec_q8_0_wide_entry<q4d_wide_nt, 2>; break;
+        case 4096: k = &q4k_dec_q8_0_wide_entry<q4d_wide_nt, 4>; break;
+        default: k = &q4k_dec_q8_0_wide_entry<q4d_wide_nt, 8>; break;
+    }
+    Q4_LAUNCH(k, dim3(grid, (unsigned) a.T), dim3((unsigned) q4d_wide_nt), q4d_wide_lds(a, per), s, a, per);
+    Q4G_CHECK(Q4G(GetLastError)());
+}
+
+void q4g_dec_mm(q4g_stream_t s, const q4a_mm & a, int scale_cu, int wide_groups) {
     q4a_check_mm(a, "gemv");
     const int    tc  = q4_gemv_tc(a.T);
     const size_t lds = (size_t) (16 * tc) * sizeof(float);
@@ -1335,6 +1358,10 @@ void q4g_dec_mm(q4g_stream_t s, const q4a_mm & a, int scale_cu) {
             return;
         }
 #endif
+        if (wide_groups > 0 && q4d_wide_takes(a)) {
+            q4g_dec_q8_0_wide(s, a, wide_groups);
+            return;
+        }
         void (*k)(const q4a_mm) = nullptr;
         switch (tc) {
             case 1: k = &q4k_dec_q8_0_entry<8, 1>; break;
@@ -2195,6 +2222,10 @@ void q4g_dec_mm_check() {
     Q4_DEC_CHK_TC(q4k_dec_q5k_multi_entry, 2, "q4k_dec_q5k_multi")
     Q4_DEC_CHK_TC(q4k_dec_q5k_multi_entry, 4, "q4k_dec_q5k_multi")
     Q4_DEC_CHK_TC(q4k_dec_q8_0_entry, 8, "q4k_dec_q8_0")
+    q4g_check_kernel(&q4k_dec_q8_0_wide_entry<q4d_wide_nt, 1>, q4d_wide_nt, "q4k_dec_q8_0_wide<256, 1>");
+    q4g_check_kernel(&q4k_dec_q8_0_wide_entry<q4d_wide_nt, 2>, q4d_wide_nt, "q4k_dec_q8_0_wide<256, 2>");
+    q4g_check_kernel(&q4k_dec_q8_0_wide_entry<q4d_wide_nt, 4>, q4d_wide_nt, "q4k_dec_q8_0_wide<256, 4>");
+    q4g_check_kernel(&q4k_dec_q8_0_wide_entry<q4d_wide_nt, 8>, q4d_wide_nt, "q4k_dec_q8_0_wide<256, 8>");
     Q4_DEC_CHK_TC(q4k_dec_q8_0_multi_entry, 8, "q4k_dec_q8_0_multi")
     Q4_DEC_CHK_TC(q4k_shexp_gu_swiglu_q5k_entry, 2, "q4k_shexp_gu_swiglu_q5k")
     Q4_DEC_CHK_TC(q4k_shexp_gu_swiglu_q5k_entry, 4, "q4k_shexp_gu_swiglu_q5k")

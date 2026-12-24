@@ -4853,7 +4853,8 @@ void q4g_dec_i8g128_swiglu(q4g_stream_t s, const q4a_mm & a, const float * shgu,
 void q4g_dec_bf16_v2(q4g_stream_t s, const q4a_mm & a, int n_cu);
 void q4g_dec_bf16_v2_multi(q4g_stream_t s, const q4a_mm * a, int n, int n_cu);
 void q4g_dec_bf16_v2_swiglu(q4g_stream_t s, const q4a_mm & a, const float * shgu, int32_t ld_shgu, int n_cu);
-void q4g_dec_mm(q4g_stream_t s, const q4a_mm & a, int scale_cu = 0);
+// wide_groups: not 0, a launch that gpu/q4k_dec_q8_wide.h takes runs there, its rows shared among so many work-groups
+void q4g_dec_mm(q4g_stream_t s, const q4a_mm & a, int scale_cu = 0, int wide_groups = 0);
 #if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
 void q4g_dec_q8_0_q8x_t16(q4g_stream_t s, const q4a_mm & a);
 #endif

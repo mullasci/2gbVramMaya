@@ -1667,7 +1667,14 @@ on random A35-shaped layers before freezing them (4.0). Order: G0 → G1, G2
     of 16; measured from L2). For Q6_K rows of up to 8192 values with four groups a row (the recurrent layers' output)
     sm_6x takes one with 8-byte loads and eight lanes a thread (`gpu/q4k_gemvx_wide.h`), a third of the instructions
     and the bits of `q4k_gemvx_q6k_t1`: B against it in the emulation (`gpu/test_gemvx.cpp` `q6k_wide`) and on a device
-    (`gpu_real/q4_real_gemvx_tiled.cu`, which prints the time of both).
+    (`gpu_real/q4_real_gemvx_tiled.cu`, which prints the time of both). The decode GEMV of Q8_0 (`gpu/q4k_dec_mm.h`)
+    has a work-group a row, which loads x again: 32 KB for the 8.7 KB of a row of the hyper-connections' down
+    projection. sm_6x takes one whose rows two work-groups a multiprocessor share evenly, each with x in LDS once
+    (`gpu/q4k_dec_q8_wide.h`, rows of 1024 to 8192 values, the bits of `q4k_dec_q8_0`): B against it in the emulation
+    (`gpu/test_dec_q8_wide.cpp`) and on a device (`gpu_real/q4_real_dec_multi.cu`, with the time of both). The length
+    of the code counts as well: dozens of kernels run between two calls of one in a decode step, so its instructions
+    come from global memory again, at some 5 us for 1000 of them. A benchmark that calls one kernel in a row does not
+    show it.
 13. **Batching across sequences** is not in `q4_backend.h` (one sequence per `append`); GEMV columns T > 1 come from
     verification and prefill only. A batched append would be a later interface change.
 14. **PLE row cache (4.10)**: its size option (`ple_cache_mb`, 3.10) and its counters (hits, lookups, bytes read) need

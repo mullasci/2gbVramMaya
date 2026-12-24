@@ -1260,7 +1260,7 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
             ((tls().fast && (tls().fast_cls != q4fast_head || (a.w.type == q4::T_Q4_K && a.T > 1)) &&
               q4g_dec_mm_supported(a)) ||
              gdn_wide_q8)) {
-            q4g_dec_mm(s, a, gpu_caps(l.dev).scale_n_cu());
+            q4g_dec_mm(s, a, gpu_caps(l.dev).scale_n_cu(), is_pascal(l.dev) ? 2 * gpu_caps(l.dev).n_cu : 0);
             return;
         }
 #endif
@@ -3220,7 +3220,8 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
 #endif
     }
     // Pascal: by default the kernels that read the weights in blocks take the place of those whose bits they give
-    // (experts in RAM, the tiled exact GEMV, the tiled hyper-connection mixer), as measured on a GTX 1050.
+    // (experts in RAM; the exact GEMV by tiles or with 8-byte loads; the decode GEMV of Q8_0 with 8-byte loads; the
+    // hyper-connection mixer by tiles), as measured on a GTX 1050.
     bool is_pascal(int dev) const {
         const int cc = gpu_caps(dev).cc;  // (0 off CUDA)
         return cc >= 60 && cc < 70;

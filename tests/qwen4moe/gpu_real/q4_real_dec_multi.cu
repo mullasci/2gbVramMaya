@@ -3,8 +3,14 @@
 // Exercise the real CUDA multi-projection dispatcher directly, including the paths normally
 // bypassed by the DP4A shortcut. A compute_61 PTX-only build also exercises the fallback on
 // newer devices. Each launch starts with a fresh sentinel, including the generic reference.
+//
+// And the Q8_0 decode GEMV with 8-byte loads (gpu/q4k_dec_q8_wide.h, on Pascal) against the generic one, bit for bit
+// at the model's sizes, with the time of both. The emulation tests it too (gpu/test_dec_q8_wide.cpp), but not its
+// loads and its operation on bits, which are CUDA's own.
 #include "q4k_dec_mm.h"
 
+#include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -126,6 +132,101 @@ bool check_case(const shape & c) {
     return true;
 }
 
+// one call in us: the best of the batches of a tenth of a second, in which the card also raises its clocks
+double time_us(const q4a_mm & a, int groups) {
+    using clock = std::chrono::steady_clock;
+    constexpr int runs = 50;
+    double        best = 1e9;
+    for (const auto end = clock::now() + std::chrono::milliseconds(100); clock::now() < end;) {
+        const auto start = clock::now();
+        for (int i = 0; i < runs; ++i) {
+            q4g_dec_mm(nullptr, a, 0, groups);
+        }
+        Q4G_CHECK(cudaDeviceSynchronize());
+        const std::chrono::duration<double, std::micro> batch = clock::now() - start;
+        best = std::min(best, batch.count() / runs);
+    }
+    return best;
+}
+
+bool check_wide(int n_in, int n_out) {
+    constexpr int        T_max = 8, pad = 16;
+    const uint64_t       rb    = q4::row_bytes(q4::T_Q8_0, n_in);
+    uint64_t             state = 4711;
+    std::vector<uint8_t> weights((size_t) (rb * (uint64_t) n_out));
+    auto next = [&] {
+        state = state * 6364136223846793005ull + 1442695040888963407ull;
+        return (uint32_t) (state >> 33);
+    };
+    for (size_t i = 0; i < weights.size(); i += 2) {  // the block factors, 16 bits each, are finite
+        const uint16_t v = (uint16_t) (next() & (i % 34 != 0 ? 0xffffu : 0xbbffu));
+        std::memcpy(&weights[i], &v, 2);
+    }
+    std::vector<float> x((size_t) T_max * n_in);
+    for (float & v : x) {
+        v = (float) ((int) (next() % 2001) - 1000) / 700.0f;
+    }
+    const int              ldy = n_out + pad;
+    const size_t           bytes = (size_t) T_max * ldy * sizeof(float);
+    device_buffer<uint8_t> dw(weights.size());
+    device_buffer<float>   dx(x.size()), dy(bytes / sizeof(float)), dy2(bytes / sizeof(float));
+    Q4G_CHECK(cudaMemcpy(dw.ptr, weights.data(), weights.size(), cudaMemcpyHostToDevice));
+    Q4G_CHECK(cudaMemcpy(dx.ptr, x.data(), x.size() * sizeof(float), cudaMemcpyHostToDevice));
+    int            dev = 0;
+    cudaDeviceProp prop{};
+    Q4G_CHECK(cudaGetDevice(&dev));
+    Q4G_CHECK(cudaGetDeviceProperties(&prop, dev));
+    const int groups = 2 * prop.multiProcessorCount;
+    q4a_mm    a{};
+    a.w.data      = dw.ptr;
+    a.w.type      = q4::T_Q8_0;
+    a.w.n_in      = n_in;
+    a.w.n_out     = n_out;
+    a.w.row_bytes = rb;
+    a.x           = dx.ptr;
+    a.ldx         = n_in;
+    a.y           = dy.ptr;
+    a.ldy         = ldy;
+    for (a.T = 1; a.T <= T_max; ++a.T) {
+        for (const bool apart : {false, true}) {  // the hyper-connections' epilogue: silu, the last rows apart
+            a.epi   = apart ? q4_epi_scale_silu_lo : q4_epi_none;
+            a.alpha = apart ? 0.25f : 1.0f;
+            a.n_lo  = apart ? n_out - 4 : 0;
+            a.y2    = apart ? dy2.ptr : nullptr;
+            a.ldy2  = ldy;
+            std::vector<uint32_t> got[2];
+            for (int wide = 0; wide < 2; ++wide) {
+                Q4G_CHECK(cudaMemset(dy.ptr, 0xff, bytes));
+                Q4G_CHECK(cudaMemset(dy2.ptr, 0xff, bytes));
+                q4g_dec_mm(nullptr, a, 0, wide * groups);
+                got[wide].resize(2 * bytes / 4);
+                Q4G_CHECK(cudaMemcpy(got[wide].data(), dy.ptr, bytes, cudaMemcpyDeviceToHost));
+                Q4G_CHECK(cudaMemcpy(got[wide].data() + bytes / 4, dy2.ptr, bytes, cudaMemcpyDeviceToHost));
+            }
+            size_t written = 0;
+            for (size_t i = 0; i < got[0].size(); ++i) {
+                written += got[0][i] != 0xffffffffu ? 1 : 0;
+                if (got[1][i] != got[0][i]) {
+                    std::fprintf(stderr, "Q8_0 %d x %d, T %d%s: value %zu: generic %08x, 8-byte loads %08x\n", n_in,
+                                 n_out, a.T, apart ? ", silu" : "", i, got[0][i], got[1][i]);
+                    return false;
+                }
+            }
+            if (written != (size_t) a.T * n_out) {
+                std::fprintf(stderr, "Q8_0 %d x %d, T %d: %zu values written\n", n_in, n_out, a.T, written);
+                return false;
+            }
+        }
+    }
+    std::printf("Q8_0 %d x %d: the same bits for 1 to %d columns;", n_in, n_out, T_max);
+    for (const int T : {1, 2, T_max}) {
+        a.T = T;
+        const double generic = time_us(a, 0), wide = time_us(a, groups);
+        std::printf(" T %d: %.1f us, with 8-byte loads %.1f us%s", T, generic, wide, T == T_max ? "\n" : ";");
+    }
+    return true;
+}
+
 }  // namespace
 
 int main() {
@@ -150,6 +251,11 @@ int main() {
                 ok = false;
             }
         }
+        // the hyper-connections' down and inject, the recurrent layers' gate, and shapes between and beyond them
+        ok = check_wide(8192, 260) && ok;
+        ok = check_wide(4096, 64) && ok;
+        ok = check_wide(2048, 1000) && ok;
+        ok = check_wide(1024, 37) && ok;
         return ok ? 0 : 1;
     } catch (const std::exception & e) {
         std::fprintf(stderr, "CUDA multi-projection test failed: %s\n", e.what());
