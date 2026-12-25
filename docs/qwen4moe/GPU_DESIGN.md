@@ -908,8 +908,12 @@ Routed experts, decode (T ≤ 8):
     (`q4_lane_matrix_rows`) while the card computes its own (`run_host_head`). Both sides use the canonical arithmetic
     of 5.3, with and without `--repeatable`, so the logits do not depend on the split. Automatic: only where
     `q4_mem_plan` would refuse the start, and as few rows as that takes; when that is not enough (`q4_no_room`) the
-    start is planned once more for a small card (`small_card_start`: steps of 64 inputs, 64 MiB left free, KV pages in
-    RAM; what was asked for stands). A start that had room before is planned as before.
+    start is planned once more for a small card (`small_card_start`: steps of 128 inputs, or of 64 where those leave no
+    room, 64 MiB left free, KV pages in RAM; what was asked for stands). A start that had room before is planned as
+    before. The indexer's raw keys go with the pages there (`q4_mem_knobs::kraw_follows`): 256 B a cell and layer, 160
+    MiB for 64K cells of A35 and nearly all that grows with the context on the card. A step only writes them; a cut
+    inside a pool, a copy and a saved state read them. The room goes to rows of the head, and contexts of 64K and 128K
+    cells fit a card of 2 GB.
     The full list of switches: `docs/qwen4moe/SWITCHES.md`.
 
 Routed experts, prefill (T > 8): `q4k_moe_count` (integer atomics into `counts`), `q4k_moe_scan<NT = 256>` (one

@@ -7,8 +7,13 @@
 //            the cap of MAYA_Q4_GPU_VRAM_MIB
 //   profile  a profile written and read back gives the hot order (count descending, ties by index order)
 //   kv place with VRAM short of the experts the KV pages go to RAM from a 64K context up, stay in VRAM below it
-//            (the experts then go to RAM) and with MAYA_Q4_GPU_KV_RAM=0 (q4_mem_plan, host only); the drive ring is
-//            kept from the pin budget only when experts are left to the drive
+//            (the experts then go to RAM) and with MAYA_Q4_GPU_KV_RAM=0 (q4_mem_plan, host only); the indexer's raw
+//            keys go with them only where that is asked for; the drive ring is kept from the pin budget only when
+//            experts are left to the drive
+//   head     rows of the output head on the CPU: the plan, the same bits for any share, and the start of a small card
+//            as the card gets smaller: its prompt steps of 128 inputs, then of 64, then a refusal
+//   raw keys in RAM (the small card's start): cuts inside a pool, copies, states as bytes and restores leave the state
+//            of a new sequence with the same tokens
 //   ring     pinned memory short of the drive ring (a pin cap): the RAM tier's chunk goes back to the drive, the ring
 //            is pinned, every selected expert's table entry and bytes are right; a cap below one slot is refused
 //   tiers    (a) 50 % of the routed experts in VRAM, the others in pinned RAM read in place; (b) 30 % in VRAM by a
@@ -300,6 +305,41 @@ void test_kv_place() {
     q4w_plan p1;
     CHECK(q4_mem_plan(*m, wo, di, 0, 0, need, k, p1).kv_ram, "MAYA_Q4_GPU_KV_RAM=1 at 64K");
     k.kv_ram = 0;
+
+    // the indexer's raw keys: part of what is fixed on the device, but for the start of a small card, where they go
+    // with the pages. The weights then get their room
+    need.kraw  = 1 << 16;
+    need.fixed = (1 << 20) + need.kraw;
+    for (const bool follows : {false, true}) {
+        for (const int ram : {0, 1}) {
+            for (const uint64_t raw : {need.kraw, (uint64_t) 0}) {
+                q4_mem_need n  = need;
+                n.kraw         = raw;
+                k.kraw_follows = follows;
+                k.kv_ram       = ram;
+                q4_dev_info short_of = di;  // (not all experts fit, or the plan names no budget)
+                short_of.mem_free    = n.fixed + (ram == 1 ? 0 : n.kv) + w - (1 << 18);
+                q4w_plan           p2;
+                const q4_mem_split s    = q4_mem_plan(*m, wo, short_of, 0, 0, n, k, p2);
+                const bool         want = follows && ram == 1 && raw > 0;
+                const uint64_t     left = w - (1 << 18) + (want ? raw : 0);
+                CHECK(s.kraw_ram == want && s.kv_ram == (ram == 1),
+                      "raw keys: follow %d, KV pages in RAM %d, %llu bytes: in RAM %d", (int) follows, ram,
+                      (unsigned long long) raw, (int) s.kraw_ram);
+                CHECK(s.budget == left, "raw keys: %llu bytes for the weights, not %llu",
+                      (unsigned long long) s.budget, (unsigned long long) left);
+                bool said = false;
+                for (const std::string & note : s.notes) {
+                    said = said || note.find("QSA raw keys in RAM") != std::string::npos;
+                }
+                CHECK(said == want, "raw keys: the start line %s", said ? "names them" : "does not name them");
+            }
+        }
+    }
+    k          = q4_mem_knobs();
+    k.kv_ram   = 0;
+    need.fixed = 1 << 20;
+    need.kraw  = 0;
     std::printf("kv place: ok\n");
 
     // the drive tier's ring is kept from the pin budget before the RAM tier, only when experts are left to the drive
@@ -462,10 +502,143 @@ void test_head_host_run(const std::string & name) {
             refused = true;
         }
     }
-    unsetenv("Q4_EMU_DISCRETE");
     CHECK(n_usual > 0 && n_small > 0 && refused, "%s: %d usual starts, %d small ones, refused %d", name.c_str(), n_usual,
           n_small, (int) refused);
+    // prompt steps of 128 inputs, and in the last room there is before a refusal steps of 64; what is asked for stands
+    const auto steps = [&](uint64_t room) {  // of the small card's start; 0: refused
+        go.vram_reserve = free0 - room;
+        try {
+            const std::string said = q4::make_gpu_backend(*m, go)->info().description;
+            const size_t      at   = said.find("prompt steps of ");
+            return at == std::string::npos ? -1 : std::atoi(said.c_str() + at + 16);
+        } catch (const q4::error &) {
+            return 0;
+        }
+    };
+    uint64_t least = 0, most = 256ull << 20;  // refused, and not
+    while (most - least > 1024) {
+        const uint64_t mid = (least + most) / 2;
+        (steps(mid) == 0 ? least : most) = mid;
+    }
+    CHECK(steps(most) == 64, "%s: steps of %d in the least room", name.c_str(), steps(most));
+    CHECK(run(*q4::make_gpu_backend(*m, go), p, 3, V).rows == ref.rows, "%s, least room: rows differ", name.c_str());
+    uint64_t room = most;
+    while (steps(room) == 64 && room < (256ull << 20)) {
+        room += 64 << 10;
+    }
+    CHECK(steps(room) == 128 && room < most + (8 << 20), "%s: steps of %d with %llu KiB more", name.c_str(),
+          steps(room), (unsigned long long) ((room - most) >> 10));
+    int asked = 0;
+    for (const int32_t n : {32, 300}) {  // (steps() is negative where the usual start has room for such steps)
+        go.n_ubatch = n;
+        for (uint64_t in = most + (8ull << 20); in > most; in -= 512 << 10) {
+            const int is = steps(in);
+            CHECK(is <= 0 || is == n, "%s: steps of %d where %d were asked for", name.c_str(), is, n);
+            asked += is == n;
+        }
+    }
+    CHECK(asked > 0, "%s: no small card's start with steps that were asked for", name.c_str());
+    unsetenv("Q4_EMU_DISCRETE");
     std::printf("head rows on the CPU, %s: ok\n", name.c_str());
+}
+
+// The small card's start keeps the indexer's raw keys in RAM. Tokens that follow each other never read them. What does
+// is a cut inside a pool (of a verify window; back to a restore point that came as bytes), a copy of the sequence and
+// its state as bytes, which hold the raw keys themselves. After each of them the state has to be that of a new sequence
+// that got the same tokens at once, and both starts have to give the same rows and states.
+void test_small_cuts(const std::string & name) {
+    std::unique_ptr<q4::model> m = q4::model::load("bench/qwen4moe/" + name + ".gguf");
+    const int64_t              V = m->hp().n_vocab, kp = m->hp().kpool;
+    q4::gpu_backend_options    go;
+    go.n_ctx              = 512;
+    go.n_seq_max          = 3;
+    go.kv_type            = "f16";
+    go.repeatable         = true;
+    go.vram_reserve_given = true;
+    go.verify_window      = 8;
+    env_clear();
+    setenv("Q4_EMU_DISCRETE", "1", 1);
+    const uint64_t free0 = q4::make_gpu_dev_ops(go)->info(0).mem_free;
+    struct got {
+        std::vector<float>                rows;
+        std::vector<std::vector<uint8_t>> states;
+    } out[2];
+    bool have[2] = {false, false};  // the usual start, the small card's
+    for (uint64_t cap = 256; cap > 0 && !have[1]; cap -= 8) {
+        go.vram_reserve = free0 > (cap << 20) ? free0 - (cap << 20) : 0;
+        auto       b    = q4::make_gpu_backend(*m, go);
+        const auto said = b->info().description;
+        const int  i    = said.find("small card") != std::string::npos ? 1 : 0;
+        if (have[i]) {
+            continue;
+        }
+        have[i] = true;
+        CHECK((said.find("QSA raw keys in RAM") != std::string::npos) == (i == 1), "%s: %s", name.c_str(),
+              said.c_str());
+        got &                o = out[i];
+        const int32_t        s = b->seq_new(), s2 = b->seq_new(), fresh = b->seq_new();
+        std::vector<int32_t> held, held2;  // what s and s2 have to hold
+        const auto           add = [&](int32_t to, int64_t n, uint32_t seed) {
+            const std::vector<int32_t> t = tokens((int) n, (uint32_t) V, seed);
+            const std::vector<float>   r = append(*b, to, t, q4::logits_mode::last);
+            o.rows.insert(o.rows.end(), r.begin(), r.end());
+            (to == s ? held : held2).insert((to == s ? held : held2).end(), t.begin(), t.end());
+        };
+        const auto state = [&](int32_t of, const char * after) {
+            std::vector<uint8_t> x, y;
+            b->seq_write(of, x);
+            b->seq_clear(fresh);
+            append(*b, fresh, of == s ? held : held2, q4::logits_mode::last);
+            b->seq_write(fresh, y);
+            CHECK(x == y, "%s, %s start: after %s the state is not a new sequence's", name.c_str(),
+                  i == 1 ? "small" : "usual", after);
+            o.states.push_back(std::move(x));
+        };
+        add(s, kp + 1, 1);
+        for (const int64_t keep : {kp, kp / 2 + 1}) {  // windows of 8 tokens, cut back to lengths inside a pool
+            const std::vector<int32_t> w  = tokens(8, (uint32_t) V, 10 + (uint32_t) keep);
+            const int64_t              n0 = b->seq_len(s);
+            q4::seq_input              in;
+            q4::append_options         ao;
+            std::vector<float>         r;
+            in.n = 8, in.tokens = w.data();
+            ao.logits = q4::logits_mode::all, ao.logits_out = &r, ao.verify_window = true;
+            b->append(s, in, ao);
+            o.rows.insert(o.rows.end(), r.begin(), r.end());
+            b->window_keep(s, n0 + keep);
+            held.insert(held.end(), w.begin(), w.begin() + keep);
+            CHECK((n0 + keep) % kp != 0, "%s: a cut between two pools reads no raw keys", name.c_str());
+            add(s, 1, 20 + (uint32_t) keep);
+        }
+        state(s, "two cut windows");
+        b->seq_copy(s, s2);
+        held2 = held;
+        const q4::restore_point rp = b->rp_take(s);  // its bytes have no pool: a restore takes it from the raw keys
+        std::vector<uint8_t>    rb;
+        CHECK(rp.pos % kp != 0, "%s: a restore point between two pools reads no raw keys", name.c_str());
+        b->rp_write(rp.id, rb);
+        const q4::restore_point rq = b->rp_read(rb.data(), rb.size());
+        add(s2, kp, 30);
+        state(s2, "a copy");
+        add(s, kp + 1, 31);
+        b->seq_restore(s, rq.id);
+        held.resize((size_t) rq.pos);
+        add(s, 2, 32);
+        state(s, "a restore");
+        b->seq_clear(s2);  // (and other tokens' raw keys where the state's go)
+        append(*b, s2, tokens((int) held.size(), (uint32_t) V, 33), q4::logits_mode::last);
+        b->seq_read(s2, o.states.back().data(), o.states.back().size());
+        b->seq_restore(s2, rq.id);
+        held2.assign(held.begin(), held.begin() + (std::ptrdiff_t) rq.pos);
+        add(s2, 1, 34);
+        state(s2, "a state read and restored");
+    }
+    CHECK(have[0] && have[1], "%s: the usual start %d, the small one %d", name.c_str(), (int) have[0], (int) have[1]);
+    CHECK(out[0].rows == out[1].rows, "%s: rows after cuts differ (rel %.3e)", name.c_str(),
+          rel(out[1].rows, out[0].rows));
+    CHECK(out[0].states == out[1].states, "%s: the states as bytes differ", name.c_str());
+    unsetenv("Q4_EMU_DISCRETE");
+    std::printf("raw keys in RAM, %s: ok\n", name.c_str());
 }
 
 // ---- pinned memory short of the drive ring (q4_expert_tiers' pin cap; as the WSL2 driver's limit, or a refused pin):
@@ -880,6 +1053,7 @@ int main(int argc, char ** argv) {
     try {
         test_head_host_plan();
         test_head_host_run("q4tiny-full");
+        test_small_cuts("q4tiny-sparse");
     } catch (const std::exception & e) {
         CHECK(false, "head rows on the CPU: %s", e.what());
     }

@@ -44,6 +44,8 @@ struct q4_mem_knobs {
                                                   // least this percent of the output head's rows on the CPU
     int                   mtp_vram         = -1;  // -1: auto (Pascal only); 0 off; 1 pin MTP layer experts in VRAM
     int                   drop_mmap        = -1;  // -1: auto (Pascal only); 0 off; 1 drop clean mmap cache after copy
+    bool                  kraw_follows     = false;  // the indexer's raw keys go to RAM when the KV pages do (the
+                                                     // start of a small card; no variable of its own)
     bool                  expert_tables    = false;  // q4w_options::expert_tables
     std::string           profile, profile_out;
 
@@ -66,7 +68,7 @@ struct q4_mem_need {
     uint64_t kv_page_bytes = 0;  // bytes of one KV page (0 if no attention layers)
     int32_t  kv_page_cells = 256;
     int32_t  kv_total_pages = 0; // total KV pages allocated across all slots (n_seq * max_pages)
-    uint64_t kraw          = 0;  // indexer raw keys (included in fixed; moved to RAM alongside hybrid KV)
+    uint64_t kraw          = 0;  // indexer raw keys (included in fixed; in RAM with a hybrid KV or kraw_follows)
     int64_t  n_ctx = 0;
     int64_t  t_cap = 0;  // inputs of one step (the drive ring holds at most t_cap * k experts of a layer; 0: no bound)
     int64_t  n_seq = 1;  // sequences the KV pages are for (a token reads the pages of its own sequence only)

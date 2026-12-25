@@ -559,7 +559,7 @@ q4_mem_split q4_mem_plan(const q4::model & m, q4w_options wo, const q4_dev_info 
         s.kv_ram_pages  = s.kv_ram ? need.kv_total_pages : 0;
         kv_vram_bytes   = s.kv_ram ? 0 : need.kv;
         kv_ram_bytes    = s.kv_ram ? need.kv : 0;
-        s.kraw_ram      = false;
+        s.kraw_ram      = k.kraw_follows && s.kv_ram && need.kraw > 0;
     }
     const uint64_t pin_kv_bytes = kv_ram_bytes + (s.kraw_ram ? need.kraw : 0);
     const uint64_t dev_other    = sub0(need.fixed, s.kraw_ram ? need.kraw : 0) + kv_vram_bytes;
@@ -610,7 +610,8 @@ q4_mem_split q4_mem_plan(const q4::model & m, q4w_options wo, const q4_dev_info 
                           ", pinned, streamed by GPU)" +
                           (s.kraw_ram ? "; QSA raw keys in RAM (" + mib(need.kraw) + ")" : ""));
     } else if (s.kv_ram) {
-        s.notes.push_back("KV pages in RAM: " + mib(need.kv) + " (pinned, read in place by the GPU)");
+        s.notes.push_back("KV pages in RAM: " + mib(need.kv) + " (pinned, read in place by the GPU)" +
+                          (s.kraw_ram ? "; QSA raw keys in RAM (" + mib(need.kraw) + ")" : ""));
     }
     if (k.streaming) {
         s.streaming.limit = s.pin_budget;

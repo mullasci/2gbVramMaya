@@ -76,9 +76,10 @@ bool is_out_of_memory(const std::exception & e) {
 
 constexpr uint64_t k_retry_step = 256ull << 20;
 
-// The start of a card that has no room for the usual one (small_card_start): the inputs of a prompt step, the bytes
-// left free, and what a retry after an out-of-memory leaves free on top.
-constexpr int32_t  k_small_chunk      = 64;
+// The start of a card that has no room for the usual one (small_card_start): the inputs of a prompt step (the second
+// number where the first leaves no room), the bytes left free, and what a retry after an out-of-memory leaves free on
+// top.
+constexpr int32_t  k_small_chunks[]   = {128, 64};
 constexpr uint64_t k_small_reserve    = 64ull << 20;
 constexpr uint64_t k_small_retry_step = 32ull << 20;
 
@@ -602,7 +603,7 @@ class dev_backend final : public q4::backend {
                 refused.clear();
                 break;
             } catch (const q4_no_room &) {
-                if (small_card_ || !small_card_start(so, di0)) {
+                if (!small_card_start(so, di0)) {
                     throw;
                 }
                 unplace();
@@ -3238,22 +3239,31 @@ class dev_backend final : public q4::backend {
 
     // The card has no room for what must be on it, even with rows of the output head on the CPU: plan again for a small
     // card, with short prompt steps (their scratch and logits), the exact attention in batches of a short step's inputs
-    // (its partial sums), a small reserve and the KV pages in RAM. A chunk, a reserve or a place of the pages that was
-    // asked for stands. false: this start cannot (the refusal stands).
+    // (its partial sums), a small reserve and the KV pages in RAM. With them go the indexer's raw keys, 160 MiB for 64K
+    // cells of the real model: a step only writes them, and a cut inside a pool reads them back. A chunk, a reserve or
+    // a place of the pages that was asked for stands. false: this start cannot (the refusal stands).
+    // Called again when that plan has no room either, it takes the shorter steps. The longer ones read a prompt faster,
+    // the more so behind a long context, which every step copies to the card once. Their scratch costs rows of the
+    // head, which the CPU then computes.
     bool small_card_start(const q4_step_options & so, const q4_dev_info & di) {
-        q4w_options wo;
-        wo.mtp = mtp_;
-        if (n_dev_ != 1 || opt_.kv_override || opt_.kv_resident || q4_mem_knobs_env().head_host == 0 ||
-            !q4_head_host_why(m_, wo, di).empty()) {
-            return false;
+        const bool again = small_card_;
+        if (!again) {
+            q4w_options wo;
+            wo.mtp = mtp_;
+            if (n_dev_ != 1 || opt_.kv_override || opt_.kv_resident || q4_mem_knobs_env().head_host == 0 ||
+                !q4_head_host_why(m_, wo, di).empty()) {
+                return false;
+            }
+            small_card_ = true;
+            attn_batch_ = fb_->set_attn_batch(q4_sel_log_rows) ? q4_sel_log_rows : 0;
         }
-        small_card_ = true;
-        attn_batch_ = fb_->set_attn_batch(q4_sel_log_rows) ? q4_sel_log_rows : 0;
-        if (opt_.n_ubatch == 512 && std::getenv("MAYA_Q4_GPU_UBATCH") == nullptr && Tc_ > k_small_chunk) {
-            Tc_ = k_small_chunk;  // (win_cap_ is at most 16; the host's record buffers are only larger than needed)
-            builder_.reset(new q4_step_builder(m_, Tc_, false, so, nullptr));
-            out_cap_ = std::min<int32_t>(64, Tc_);
+        const int32_t chunk = k_small_chunks[again ? 1 : 0];
+        if (opt_.n_ubatch != 512 || std::getenv("MAYA_Q4_GPU_UBATCH") != nullptr || Tc_ <= chunk) {
+            return !again;
         }
+        Tc_ = chunk;  // (win_cap_ is at most 16; the host's record buffers are only larger than needed)
+        builder_.reset(new q4_step_builder(m_, Tc_, false, so, nullptr));
+        out_cap_ = std::min<int32_t>(64, Tc_);
         return true;
     }
 
@@ -3269,6 +3279,7 @@ class dev_backend final : public q4::backend {
         if (small_card_ && knobs.kv_ram < 0 && knobs.kv_vram_ctx < 0) {
             knobs.kv_ram = 1;
         }
+        knobs.kraw_follows = small_card_;
         const uint64_t reserve = extra + (small_card_ && !opt_.vram_reserve_given
                                               ? std::min(opt_.vram_reserve, k_small_reserve)
                                               : opt_.vram_reserve);

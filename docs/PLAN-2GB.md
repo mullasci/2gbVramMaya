@@ -4,8 +4,9 @@
 ([M0's results](#m0s-results)). **M1's code works** since 23 December 2026: UD-IQ2_XS runs on the 2 GB card with no flags.
 One of its three criteria, llama.cpp's exact tokens, is not met ([M1's results](#m1s-results)). **M2 is complete** since
 24 December 2026: 19.3 to 19.5 tok/s on the three test prompts, without drafting, against a bar of 19.0
-([M2's seventh results](#m2s-seventh-results)). **M5 has begun:** prompts of up to 32K tokens are read at 104 to 135 tok/s
-instead of 11 to 14 ([M5's first results](#m5s-first-results-prompts)).
+([M2's seventh results](#m2s-seventh-results)). **M5 works** since 25 December 2026: contexts of up to 128K tokens fit, prompts
+are read at 106 to 146 tok/s, and writing behind 120,000 tokens takes 64 ms a token
+([M5's second results](#m5s-second-results-contexts-of-64k-and-128k)).
 
 **Decided on 22 December 2026:**
 - **Model files:** GGUF only. FITQ is out of scope for the time being.
@@ -197,13 +198,14 @@ The pull requests, in order (each also lands on `planner-2gb`):
 | 8 | Dense matrices requantized at load, opt-in (`MAYA_*`, off by default) | M3 | unchanged unless set |
 | 9 | Pascal decode products and CPU-lane AVX2 kernels | M4 | unchanged bits under `--repeatable`; speed only |
 | 10 | Pascal: products of prompt steps that read the weights eight bytes at a time, the mixer for them, and the attention with a work-group for each token | M5 | the same bits; speed only. Except for a prompt's last step of 9 to 15 tokens, which now takes the attention kernel of the longer ones (last bits) |
-| 11 | Prompts of a small card: experts on the CPU for several tokens at once, two steps at once, the KV pages copied in blocks, steps of 64 | M5 | unchanged (only the small card's start uses it) |
-| 12 | A small card's long contexts: what grows with the context in RAM; the indexer within 48 KB of shared memory | M5 | unchanged |
-| 13 | MTP drafting with the head's rows split | M6 | unchanged |
+| 11 | Prompts of a small card: experts on the CPU for several tokens at once, two steps at once, the KV pages copied in blocks, steps of 128 or 64 | M5 | unchanged (only the small card's start uses it) |
+| 12 | Pascal: FP16 KV rows read 16 bytes at a time (choosing the cells of a token, its attention); the exact product of one token by the kernel of prompts | M5 | the same bits; speed only |
+| 13 | A small card's long contexts: the indexer's raw keys in RAM with the KV pages | M5 | unchanged |
+| 14 | MTP drafting with the head's rows split | M6 | unchanged |
 
 ## Milestones
 
-**Status:** M0 complete; M1 implemented and tested, one criterion open (23 December 2026); M2 complete (24 December 2026): 19.3 to 19.5 tok/s on p1 to p3 after eight fixes, against 19.0; M5 begun (24 December 2026): prompts of up to 32K tokens; M3, M4, M6 and A not started.
+**Status:** M0 complete; M1 implemented and tested, one criterion open (23 December 2026); M2 complete (24 December 2026): 19.3 to 19.5 tok/s on p1 to p3 after eight fixes, against 19.0; M5 (25 December 2026): the prompts of 32K, 64K and 120K tokens read, the password found every time, in single runs; M3, M4, M6 and A not started.
 
 The same shape as 2gbVramStrata's. "Done when" uses its measured numbers as **reference points**, not as predictions
 for Maya. Every measurement is on the ML350, under the same rules as `BENCH-2GB.md`: clocks set, 3 runs, warm page
@@ -894,7 +896,8 @@ the CPU, the driver takes 2 s longer to free the card (3.8 s), and the next run 
 
 ## M5's first results: prompts
 
-24 December 2026, on the ML350. How fast a prompt is read, up to 32K tokens. Longer contexts do not fit yet (see the end).
+24 December 2026, on the ML350. How fast a prompt is read, up to 32K tokens. Longer contexts did not fit yet
+([they do now](#m5s-second-results-contexts-of-64k-and-128k)).
 
 **Where the time went.** With steps of 32 tokens a prompt took 68.8 ms a token: 34.9 for the experts, 30.4 for the products of
 the dense matrices and 3.5 for the rest. In longer prompts the attention came on top, because it reads the context from RAM.
@@ -987,9 +990,10 @@ the attention, 0.4 for the recurrent layers' state, 0.6 waiting for the CPU and 
   slower.
 - **Sixteen tokens at a time** in the card's products: no faster than eight.
 - **Steps of 128 tokens** read 6 to 10% faster still (`MAYA_Q4_GPU_UBATCH=128`), but leave the card room for 6,400 rows of the
-  output head instead of 28,800, about 1 ms more for every token written.
+  output head instead of 28,800, about 1 ms more for every token written. (Taken where they fit
+  [since then](#m5s-second-results-contexts-of-64k-and-128k).)
 
-**What is open for long contexts**
+**What is open for long contexts** (both [done](#m5s-second-results-contexts-of-64k-and-128k))
 - **64K and 128K tokens do not fit:** with all of the output head on the CPU the start is still 134 and 297 MiB short. Of the
   163 MiB that every 64K tokens take, 160 are the raw keys of the attention's indexer. In RAM, like the KV pages, they would
   leave room for both.
@@ -1004,6 +1008,90 @@ real sizes, the attention also with one written out for the host. Of 104 bugs pl
 the other one changes nothing that is read. The memory, undefined-behaviour and thread checkers find nothing in the hand-over
 and the CPU's code. The whole Qwen4 suite passes on the PC (149 of 149), and so do the 12 card tests. The new files compile for
 compute capability 6.0 to 9.0.
+
+## M5's second results: contexts of 64K and 128K
+
+25 December 2026, on the ML350. Contexts of 64K and 128K tokens fit the card. Prompts of 64,000 and 120,000 tokens are read,
+and writing behind them costs little more than behind a short prompt.
+
+**What was built**
+- **The index keys in RAM.** Of all that grows with the context on the card, nearly everything was one table of the
+  attention's indexer, 160 MiB for every 64K tokens. A step only writes it. It is read when a conversation is cut back inside
+  a group of four tokens, copied or saved. The small card's start now keeps it in RAM with the KV pages. In contexts that
+  fitted before, the room goes to rows of the output head.
+- **Choosing the cells to attend to** (`gpu/q4k_qsa_rows.h`). For every token the card compares the whole context, one key for
+  each four tokens, and the keys lie in RAM. It fetched each key four times, two bytes at a time, and that was why writing
+  slowed down behind a long prompt. Now it fetches a key once, 16 bytes at a time.
+- **The attention of a written token** (`gpu/q4k_attn_rows.h`): the same for the 2,048 cells it has chosen.
+- **The choice for a prompt's tokens** (`gpu/q4k_qsa_p4.h`): keys fetched 16 bytes at a time, once for 32 tokens instead of 16,
+  and a fifth of the exchanges between threads.
+- **The output head's rows on the card.** More rows on the card first made writing slower: it read them a byte at a time and
+  took longer for them than the CPU for all the others. The kernel that prompts have used since M5's first results gives the
+  same bits, so it now computes them too. Everything else that is exact for one token uses it as well.
+- **Steps of 128 tokens** for prompts where the card has room for them, else 64 as before. A step copies the context to the card
+  once, so longer steps save the more the longer the context is.
+
+**Speed** (UD-IQ2_XS; before: commit `9bad7c53`)
+
+| Tokens of context | Prompt, before | After | A written token, before | After |
+|---|---:|---:|---:|---:|
+| 256 | 1.89 s (136 tok/s) | **1.76 s (146)** | 52.3 ms | **50.4 ms** |
+| 2,539 | 19.4 s (131) | **18.3 s (139)** | 63.5 ms | **53.0 ms** |
+| 7,597 | 62.2 s (122) | **57.0 s (133)** | 73.7 ms | **52.2 ms** |
+| 31,960 | 308 s (104) | **256 s (125)** | 122 ms | **57 ms** |
+| 63,960 | did not start | **547 s (117)** | | **59 ms** |
+| 119,960 | did not start | **1,137 s (106)** | | **64 ms** |
+
+Medians of three alternating runs for 256 tokens, single runs for the others, with 16 to 64 tokens written. Each of the three long
+prompts asks for the password hidden a tenth of the way in, and the model gave it every time.
+
+**Beside 2gbVramStrata,** with the same model file and prompts (the means of its three runs: prompts after its section 4.20 of
+22 December, writing from its M5, where the answers were 8 tokens long):
+
+| Tokens | Prompt, Maya | Strata | Writing, Maya | Strata |
+|---|---:|---:|---:|---:|
+| 31,960 | **125 tok/s** | 70.2 tok/s | **17.6 tok/s** | 14.9 tok/s |
+| 63,960 | **117** | 60.5 | **16.9** | 13.2 |
+| 119,960 | **106** | 49.0 | **15.7** | 13.2 |
+
+**One layer on the card,** the KV pages in RAM (every row gives the same bits)
+
+| | Before | After |
+|---|---:|---:|
+| A written token chooses its cells, 8,001 tokens of context | 1.55 ms | **0.10 ms** |
+| ... 64,002 tokens | 12.4 ms | **0.50 ms** |
+| ... 120,001 tokens | 23.1 ms | **0.89 ms** |
+| Its attention over 2,048 cells | 0.94 ms | **0.43 ms** |
+| 64 tokens of a prompt choose theirs, 120,064 tokens | 43.6 ms | **5.2 ms** |
+| The output head (once a token, not a layer): 61,952 rows, from a trace | 9.8 ms | **3.3 ms** |
+
+**The answers are the same as before.** After prompts of 2,539 and 7,597 tokens, the logits of 16 tokens are the same bits as
+those of commit `9bad7c53`. Steps of 64 and of 128 tokens give the same tokens.
+
+**Also gained**
+- `--repeatable` writes 1.9 times as fast: 104 ms a token instead of 197, the same tokens.
+- UD-Q2_K_XL now starts with contexts of 32K and 128K. Before, 32K was refused. It keeps steps of 64 tokens, because longer ones
+  leave it no room.
+
+**What still grows with the context**
+- **Reading a prompt:** with steps of 64 a token took 8.3 ms at 6,000 tokens of context and 13.9 at 117,000. Steps of 128 read
+  all 119,960 in 1,137 s instead of 1,329. A step still copies the whole context to the card for each of the ten attention
+  layers, and its tokens together choose only a part of it: with steps of 64, 47% of the cells at 28,672 tokens and 24% at
+  118,784. Copying only those would save up to about a tenth there (an estimate).
+- **Writing:** the keys, 64 bytes a token of context and layer. At 120,000 tokens the bus needs 7 ms for them.
+
+**Tried and left out**
+- **Asking for a chunk's rows while the one before is worked on:** no faster, the bus is the limit.
+- **More threads or fewer** for a prompt's choice (128 instead of 256 a work-group): 5% faster there, for a second form of the
+  staging of 8-bit keys.
+
+**Tests.** `test_qsa` (`qsa_rows`) and `test_attn` (`attn_rows`) hold the new kernels to the old ones' bits in the emulation at the
+three widths, with every finite FP16 value. `test_tiers` covers the memory plan, the length of the steps, and the raw keys in RAM:
+after cuts inside a group, a copy, a saved state and a restore, the state has to be that of a sequence which got the same tokens at
+once. On the card, `q4_gpu_test_kv_rows_device` compares the kernels at the real sizes up to 131,072 tokens, those of a prompt with
+the same sums on the host. Of 81 bugs planted in the new code the tests catch 75, and the other six change nothing that is used.
+The whole Qwen4 suite passes on the PC (149 of 149), and so do the 13 card tests. The address and undefined-behaviour checkers
+find nothing in the two new kernels. The new files compile for compute capability 6.0 to 9.0.
 
 ## Decisions
 
