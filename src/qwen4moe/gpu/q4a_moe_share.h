@@ -9,6 +9,8 @@
 #include <cstdint>
 #include <string>
 
+constexpr int32_t q4a_moe_share_most = 4096;  // inputs of a launch
+
 struct q4a_moe_share {
     int32_t T = 0, n_embd = 0;
     int32_t k0 = 0, k_il = 0;  // the slots an input has in sel and wts, and those of them that are summed
@@ -35,7 +37,7 @@ struct q4a_moe_share {
 // Empty when a launch may use these arguments, else why not.
 inline std::string q4a_moe_share_why(const q4a_moe_share & a) {
     auto off = [](const void * p) { return p == nullptr || ((uintptr_t) p & 15u) != 0u; };
-    if (a.T < 1 || a.T > 8 || a.n_embd < 4 || a.n_embd % 4 != 0) {
+    if (a.T < 1 || a.T > q4a_moe_share_most || a.n_embd < 4 || a.n_embd % 4 != 0) {
         return std::to_string(a.T) + " inputs of " + std::to_string(a.n_embd) + " values";
     }
     if (a.k_il < 1 || a.k0 < a.k_il || a.m < 1 || a.m > a.k_il) {

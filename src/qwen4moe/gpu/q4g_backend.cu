@@ -513,7 +513,8 @@ class q4g_ops final : public q4g_ops_base,
                       public q4_dev_fb,
                       public q4_dev_mm_multi_ops,
                       public q4_dev_hcfast_ops,
-                      public q4_dev_moe_share_ops {
+                      public q4_dev_moe_share_ops,
+                      public q4_dev_near_ops {
   public:
     explicit q4g_ops(const std::vector<int> & devices, bool repeatable = false)
         : q4g_ops_base(devices), repeatable_(repeatable) {
@@ -612,6 +613,10 @@ class q4g_ops final : public q4g_ops_base,
         }
     }
     void set_prompt_fast(bool on) override { tls().prompt_fast = on; }
+    bool set_attn_batch(int32_t n) override {
+        attn_batch_ = std::max(1, std::min(n, q4a_attn_ta));
+        return true;
+    }
     void set_verify_window(bool on) override { tls().verify_window = on; }
     void set_fast_class(uint32_t cls) override { tls().fast_cls = cls; }
     void set_kernels2(bool on) override { tls().kernels2 = on; }
@@ -2954,7 +2959,7 @@ class q4g_ops final : public q4g_ops_base,
                     q4g_attn_pf_packed(st(l), a, tb.w16, (int) ((want - 64) / words))) return;
             }
 #endif
-            q4g_attn(st(l), a);
+            q4g_attn(st(l), a, attn_batch_);
             return;
         }
         if (attnfast_ && any_fast_.load(std::memory_order_relaxed) && q4g_attn_fast_supported(a)) {
@@ -2988,7 +2993,19 @@ class q4g_ops final : public q4g_ops_base,
             q4g_attn_pf(st(l), a, tls().kernels2, kv_f16, kv_cells, gpu_caps(l.dev).n_cu);
             return;
         }
-        q4g_attn(st(l), a);
+        q4g_attn(st(l), a, attn_batch_);
+    }
+    // KV pages in host memory through a copy of a few of them (q4_fwd_near)
+    bool attn_part_ok(const q4_launch & l, uint32_t kv_type, int32_t hd, int32_t nkv, int32_t nh) override {
+        return is_pascal(l.dev) && gemmtc_ && q4g_p4_compiled() && hd == Q4_ATTNPF_HD && nkv > 0 &&
+               nh == nkv * Q4_ATTNPF_GRP && kv_type == q4a_kv_f16;
+    }
+    void attn_part(const q4_launch & l, const q4a_attn & a, const q4a_kv & far, int32_t c0, int32_t c1,
+                   float * carry) override {
+        pf_span pf(*this, l, PF_ATTN, true);
+        if (!q4g_p4_attn_part(st(l), a, far, c0, c1, carry)) {
+            throw q4::error("attn_part: not on this device");
+        }
     }
     void ple_gate(const q4_launch & l, const q4a_ple & a) override {
 #if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
@@ -3548,6 +3565,7 @@ class q4g_ops final : public q4g_ops_base,
         const char * e = std::getenv("MAYA_Q4_GPU_DECMM");
         return e == nullptr || std::atoi(e) != 0;
     }();
+    int32_t               attn_batch_ = q4a_attn_ta;  // set_attn_batch
     bool                  attnfast_ = [] {
         const char * e = std::getenv("MAYA_Q4_GPU_ATTNFAST");
         return e == nullptr || std::atoi(e) != 0;

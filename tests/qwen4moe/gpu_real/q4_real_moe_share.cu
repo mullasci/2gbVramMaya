@@ -3,8 +3,9 @@
 // A layer's routed experts computed by the host and the card together (q4_dev_moe_share.h), on the card, at the sizes
 // of the real files: whatever part the host takes, the bits are those of the card alone; and the time of a layer for
 // every part, which is what a start on a small card measures. The experts are random and lie in pinned memory, more of
-// them than the CPU's caches hold. And a step that is given up while the card waits for the host: the emulation has no
-// queue that would show it.
+// them than the CPU's caches hold. Two steps at once, where the card is in the next layer of one before it waits for
+// the other's. And a step that is given up while the card waits for the host: the emulation has no queue that
+// would show either.
 #include "q4_gpu.h"
 #include "q4a_moe.h"
 
@@ -47,8 +48,10 @@ struct card {
     q4_dev_fb *                 fb    = nullptr;
     q4_launch                   L{0, q4_queue_compute};
     std::vector<layer>          y;
-    float *   cur = nullptr, * wts = nullptr, * act = nullptr, * rows = nullptr, * sh = nullptr, * out = nullptr;
-    int32_t * sel = nullptr;
+    struct {  // of a step, or of two at once
+        float *   cur = nullptr, * wts = nullptr, * act = nullptr, * rows = nullptr, * sh = nullptr, * out = nullptr;
+        int32_t * sel = nullptr;
+    } of[2];
 
     template <class T> T * room(size_t n) { return static_cast<T *>(ops->alloc(0, n * sizeof(T), q4_mem::device)); }
 
@@ -95,11 +98,14 @@ struct card {
             ops->copy(L, v.table, t.data(), t.size() * sizeof(t[0]));
             y.push_back(std::move(v));
         }
-        cur = room<float>(8 * E), wts = room<float>(8 * k), act = room<float>(8 * k * 2 * ff);
-        rows = room<float>(8 * k * E), sh = room<float>(8 * E), out = room<float>(8 * E), sel = room<int32_t>(8 * k);
+        for (auto & b : of) {
+            b.cur = room<float>(8 * E), b.wts = room<float>(8 * k), b.act = room<float>(8 * k * 2 * ff);
+            b.rows = room<float>(8 * k * E), b.sh = room<float>(8 * E), b.out = room<float>(8 * E);
+            b.sel = room<int32_t>(8 * k);
+        }
     }
 
-    void inputs(int T) {
+    void inputs(int T, int which = 0) {
         std::vector<float>   x((size_t) (T * E)), w((size_t) (T * k)), s((size_t) (T * E));
         std::vector<int32_t> e((size_t) (T * k));
         for (float & v : x) {
@@ -114,13 +120,14 @@ struct card {
         for (int32_t & v : e) {
             v = (int32_t) (rnd() % ne);
         }
-        ops->copy(L, cur, x.data(), x.size() * 4);
-        ops->copy(L, wts, w.data(), w.size() * 4);
-        ops->copy(L, sh, s.data(), s.size() * 4);
-        ops->copy(L, sel, e.data(), e.size() * 4);
+        ops->copy(L, of[which].cur, x.data(), x.size() * 4);
+        ops->copy(L, of[which].wts, w.data(), w.size() * 4);
+        ops->copy(L, of[which].sh, s.data(), s.size() * 4);
+        ops->copy(L, of[which].sel, e.data(), e.size() * 4);
     }
 
-    q4a_moe args(int i, int T) const {
+    q4a_moe args(int i, int T, int which = 0) const {
+        const auto &  b = of[which];
         const layer & v = y[(size_t) i];
         q4a_moe       a{};
         auto matrix = [&](int which, uint32_t type, int n_in, int n_out) {
@@ -133,16 +140,25 @@ struct card {
             return w;
         };
         a.gate = matrix(0, v.gu, E, ff), a.up = matrix(1, v.gu, E, ff), a.down = matrix(2, v.down, ff, E);
-        a.cur = cur, a.ldx = E, a.T = T, a.sel = sel, a.lsel = k, a.k0 = k, a.k_il = k, a.wts = wts, a.lwt = k;
-        a.act = act, a.lda = 2 * ff, a.sh = sh, a.ldh = E, a.out = out, a.ldo = E;
+        a.cur = b.cur, a.ldx = E, a.T = T, a.sel = b.sel, a.lsel = k, a.k0 = k, a.k_il = k, a.wts = b.wts, a.lwt = k;
+        a.act = b.act, a.lda = 2 * ff, a.sh = b.sh, a.ldh = E, a.out = b.out, a.ldo = E;
         a.n_ff = ff, a.n_embd = E, a.n_expert = ne;
         return a;
     }
 
-    // layer i as the forward queues it (q4_dev_forward.cpp share_begin)
-    void run(const q4_moe_share & s, int i, int T) {
-        const q4a_moe e = args(i, T);
-        const int     m = s.slots(i, T), own = k - m;
+    q4a_moe_share share_args(const q4_moe_share & s, int i, int T, int which) const {
+        const auto &  b = of[which];
+        q4a_moe_share a{};
+        s.memory(i, which, a);
+        a.T = T, a.n_embd = E, a.k0 = k, a.k_il = k, a.m = s.slots(i, T, which), a.sel = b.sel, a.wts = b.wts;
+        a.cur = b.cur, a.ldx = E, a.rows = b.rows, a.sh = b.sh, a.ldh = E, a.out = b.out, a.ldo = E;
+        return a;
+    }
+
+    // layer i as the forward queues it (q4_dev_forward.cpp share_begin), up to where the card waits for the host
+    void first(const q4_moe_share & s, int i, int T, int which = 0) {
+        const q4a_moe e = args(i, T, which);
+        const int     m = s.slots(i, T, which), own = k - m;
         fb->set_fast_class(q4fast_experts);
         fb->set_fast(true);
         if (m == 0) {
@@ -150,11 +166,7 @@ struct card {
             ops->moe_down(L, e);
             return;
         }
-        q4a_moe_share a{};
-        s.memory(i, a);
-        a.T = T, a.n_embd = E, a.k0 = k, a.k_il = k, a.m = m, a.sel = sel, a.wts = wts, a.cur = cur, a.ldx = E;
-        a.rows = rows, a.sh = sh, a.ldh = E, a.out = out, a.ldo = E;
-        share->moe_share_send(L, a);
+        share->moe_share_send(L, share_args(s, i, T, which));
         if (own > 0) {
             q4a_moe u = e;
             u.sel += m, u.act += m * e.lda, u.k_il = own;
@@ -162,11 +174,16 @@ struct card {
             for (int t = 0; t < T; ++t) {
                 q4a_moe w = e;
                 w.T = own, w.k0 = w.k_il = 1, w.sel = e.sel + t * k + m, w.lsel = 1, w.wts = s.ones(), w.lwt = 1;
-                w.act = e.act + (t * k + m) * e.lda, w.sh = nullptr, w.out = rows + t * own * E, w.ldo = E;
+                w.act = e.act + (t * k + m) * e.lda, w.sh = nullptr, w.out = of[which].rows + t * own * E, w.ldo = E;
                 ops->moe_down(L, w);
             }
         }
-        share->moe_share_join(L, a);
+    }
+    void run(const q4_moe_share & s, int i, int T) {
+        first(s, i, T);
+        if (s.slots(i, T) > 0) {
+            share->moe_share_join(L, share_args(s, i, T, 0));
+        }
     }
 };
 
@@ -197,7 +214,7 @@ bool check(const char * what, const std::vector<std::pair<uint32_t, uint32_t>> &
                 s.begin(T);
                 for (int i = 0; i < n_layer; ++i) {
                     c.run(s, i, T);
-                    c.ops->copy(c.L, one.data(), c.out, one.size() * 4);
+                    c.ops->copy(c.L, one.data(), c.of[0].out, one.size() * 4);
                     all.insert(all.end(), one.begin(), one.end());
                 }
                 s.end();
@@ -215,6 +232,46 @@ bool check(const char * what, const std::vector<std::pair<uint32_t, uint32_t>> &
             }
         }
     }
+    // Two steps at once, a layer of one between the two parts of a layer of the other, each against itself alone.
+    const int     Tp[2] = {8, 5};
+    float * const kept  = c.room<float>((size_t) (2 * n_layer * 8 * E));  // (on the card: a copy to here would wait)
+    auto          at    = [&](int which, int i) { return kept + (which * n_layer + i) * 8 * E; };
+    for (int round = 0; round < 6; ++round) {
+        std::vector<uint32_t> want((size_t) (2 * n_layer * 8 * E)), got(want.size());
+        s.set_slots(0);
+        c.ops->fill(c.L, kept, 0, want.size() * 4);
+        for (int which = 0; which < 2; ++which) {
+            c.inputs(Tp[which], which);
+            for (int i = 0; i < n_layer; ++i) {
+                c.first(s, i, Tp[which], which);
+                c.ops->copy(c.L, at(which, i), c.of[which].out, (size_t) (Tp[which] * E) * 4);
+            }
+        }
+        c.ops->copy(c.L, want.data(), kept, want.size() * 4);
+        for (const int m : {k, k / 2}) {
+            s.set_slots(m);
+            c.ops->fill(c.L, kept, 0, want.size() * 4);
+            s.begin(Tp[0], Tp[1]);
+            for (int i = 0; i <= n_layer; ++i) {
+                for (int which = 0; which < 2; ++which) {
+                    if (i > 0) {
+                        c.share->moe_share_join(c.L, c.share_args(s, i - 1, Tp[which], which));
+                        c.ops->copy(c.L, at(which, i - 1), c.of[which].out, (size_t) (Tp[which] * E) * 4);
+                    }
+                    if (i < n_layer) {
+                        c.first(s, i, Tp[which], which);
+                    }
+                }
+            }
+            s.end();
+            c.ops->copy(c.L, got.data(), kept, got.size() * 4);
+            if (got != want) {
+                std::fprintf(stderr, "%s: other bits for two steps at once, %d of %d slots on the host\n", what, m, k);
+                return false;
+            }
+        }
+    }
+    c.ops->release(0, kept, q4_mem::device);
     // The third layer is queued, which the host does not reach without the second: the card waits, until abort().
     s.set_slots(k / 2);
     for (int round = 0; round < 3; ++round) {
@@ -230,7 +287,7 @@ bool check(const char * what, const std::vector<std::pair<uint32_t, uint32_t>> &
             for (int i = 0; i < n_layer; ++i) {
                 c.run(s, i, 1);
             }
-            c.ops->copy(c.L, (m != 0 ? got : want).data(), c.out, got.size() * 4);
+            c.ops->copy(c.L, (m != 0 ? got : want).data(), c.of[0].out, got.size() * 4);
             s.end();
         }
         if (got != want) {
@@ -239,7 +296,7 @@ bool check(const char * what, const std::vector<std::pair<uint32_t, uint32_t>> &
         }
         s.set_slots(k / 2);
     }
-    std::printf("%s: the same bits for 1, 2 and 8 inputs and every share; precision %d\n"
+    std::printf("%s: the same bits for 1, 2 and 8 inputs and every share, and for two steps at once; precision %d\n"
                 "  a layer, one input, 0 to %d of its experts on the host's %d threads (their own time):",
                 what, prec, k, s.pool().size());
     std::fflush(stdout);

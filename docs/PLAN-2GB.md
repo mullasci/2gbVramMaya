@@ -4,7 +4,8 @@
 ([M0's results](#m0s-results)). **M1's code works** since 23 December 2026: UD-IQ2_XS runs on the 2 GB card with no flags.
 One of its three criteria, llama.cpp's exact tokens, is not met ([M1's results](#m1s-results)). **M2 is complete** since
 24 December 2026: 19.3 to 19.5 tok/s on the three test prompts, without drafting, against a bar of 19.0
-([M2's seventh results](#m2s-seventh-results)).
+([M2's seventh results](#m2s-seventh-results)). **M5 has begun:** prompts of up to 32K tokens are read at 104 to 135 tok/s
+instead of 11 to 14 ([M5's first results](#m5s-first-results-prompts)).
 
 **Decided on 22 December 2026:**
 - **Model files:** GGUF only. FITQ is out of scope for the time being.
@@ -195,12 +196,14 @@ The pull requests, in order (each also lands on `planner-2gb`):
 | 7 | GGUF experts of a small card shared by the card and the CPU: an AVX2 lane in the arithmetic of the card's fast passes | M2 | unchanged (only the small card's start uses it; the same bits) |
 | 8 | Dense matrices requantized at load, opt-in (`MAYA_*`, off by default) | M3 | unchanged unless set |
 | 9 | Pascal decode products and CPU-lane AVX2 kernels | M4 | unchanged bits under `--repeatable`; speed only |
-| 10 | Prompt chunks and the KV window sized for a small card; the indexer within 48 KB of shared memory | M5 | unchanged |
-| 11 | MTP drafting with the head's rows split | M6 | unchanged |
+| 10 | Pascal: products of prompt steps that read the weights eight bytes at a time, the mixer for them, and the attention with a work-group for each token | M5 | the same bits; speed only. Except for a prompt's last step of 9 to 15 tokens, which now takes the attention kernel of the longer ones (last bits) |
+| 11 | Prompts of a small card: experts on the CPU for several tokens at once, two steps at once, the KV pages copied in blocks, steps of 64 | M5 | unchanged (only the small card's start uses it) |
+| 12 | A small card's long contexts: what grows with the context in RAM; the indexer within 48 KB of shared memory | M5 | unchanged |
+| 13 | MTP drafting with the head's rows split | M6 | unchanged |
 
 ## Milestones
 
-**Status:** M0 complete; M1 implemented and tested, one criterion open (23 December 2026); M2 complete (24 December 2026): 19.3 to 19.5 tok/s on p1 to p3 after eight fixes, against 19.0; M3 to M6 and A not started.
+**Status:** M0 complete; M1 implemented and tested, one criterion open (23 December 2026); M2 complete (24 December 2026): 19.3 to 19.5 tok/s on p1 to p3 after eight fixes, against 19.0; M5 begun (24 December 2026): prompts of up to 32K tokens; M3, M4, M6 and A not started.
 
 The same shape as 2gbVramStrata's. "Done when" uses its measured numbers as **reference points**, not as predictions
 for Maya. Every measurement is on the ML350, under the same rules as `BENCH-2GB.md`: clocks set, 3 runs, warm page
@@ -313,7 +316,8 @@ before its first reading.
   apply to UD-IQ2_XS too.
 - **UD-Q2_K_XL misses by 16 MiB** at 4,096 positions with the whole head on the CPU; it and the larger files need M3, as
   planned.
-- A prompt chunk of 32 costs prompt speed; how much is not measured.
+- A prompt chunk of 32 costs prompt speed; how much is not measured. (Since M5's first results: 7,597 tokens take 70 s in
+  steps of 32 and 62 s in steps of 64, now the small card's.)
 
 **The card against the CPU backend** (tiny models, 64 greedy tokens): the same tokens. The logits are not the same bits even
 with `--repeatable`: they differ by at most 2.1e-4 with f16 KV and 6.6e-6 with f32 KV, for logits up to about 4. Two runs on
@@ -887,6 +891,119 @@ this with the real kernels at the real sizes.
 All 10 CUDA tests pass on the card, and all 149 Qwen4 tests of the CPU build pass under WSL. The kernels compile for compute
 capability 6.0, 6.1, 7.0, 8.0 and 9.0. Not compiled: AMD HIP. Ctrl-C ends the engine as before. Killed while the card waits for
 the CPU, the driver takes 2 s longer to free the card (3.8 s), and the next run gives the right tokens.
+
+## M5's first results: prompts
+
+24 December 2026, on the ML350. How fast a prompt is read, up to 32K tokens. Longer contexts do not fit yet (see the end).
+
+**Where the time went.** With steps of 32 tokens a prompt took 68.8 ms a token: 34.9 for the experts, 30.4 for the products of
+the dense matrices and 3.5 for the rest. In longer prompts the attention came on top, because it reads the context from RAM.
+
+**What was built**
+- **Products for the card** (`gpu/q4k_gemm_wide.h`, `gpu/q4k_hc_wide.h`, for Pascal): the weights are read eight bytes at a
+  time and unpacked once for eight tokens, without the conversions this card is slow at. The same bits as before.
+- **A prompt's experts on the CPU.** Tokens of a step that want the same expert are multiplied together, so its weights are
+  unpacked once for up to eight of them. In a step of 64 tokens an expert that is wanted at all is wanted by 4.7 on average.
+- **Two steps at once.** While the CPU computes the experts of one step, the card computes a layer of the next. Both use the
+  same scratch memory but for what a layer hands from its first half to its second, 41 KB a token.
+- **The context in blocks** (`gpu/q4k_attn_near.h`). The KV pages stay in RAM. A step copies a layer's pages to the card, four
+  at a time, and all its tokens use them there. Before, the attention read them again for every four tokens, two bytes at a
+  time. Beyond 2,048 tokens of context each token keeps cells of its own choice, and the kernel is made for that.
+- **Steps of 64 tokens instead of 32.** The exact attention, which prompts here no longer use, had 34 MB of the card reserved
+  for 32 tokens at a time. It now takes 8 at a time, with the same bits, and that pays for the longer steps.
+
+**Speed** (UD-IQ2_XS unless noted; before: commit `34240026`)
+
+| | Before | After |
+|---|---:|---:|
+| 22 tokens (p2) | 1.84 s | **0.34 s** |
+| 256 tokens | 17.8 s (14.4 tok/s) | **1.89 s (135 tok/s)** |
+| 2,539 tokens | 221 s (11.5 tok/s) | **19.5 s (130 tok/s)** |
+| 7,597 tokens | not measured | **62.3 s (122 tok/s)** |
+| 31,960 tokens | not measured | **308 s (104 tok/s)** |
+| UD-Q2_K_XL, 4,096 positions, 256 tokens | 18.4 s (13.9 tok/s) | **1.96 s (130 tok/s)** |
+
+Alternating runs on a quiet server, medians of three for 256 tokens and of two for UD-Q2_K_XL and the new time of 2,539; the
+others are single runs. Writing is as fast as before: 51.7 ms a token after 256 tokens, where it was 52.0. The prompt of 31,960
+tokens is the first of 2gbVramStrata's three long ones: asked for the password hidden a tenth of the way in, the model gave it.
+
+**The products on the card** (one call for 32 tokens; the new kernels in a file of their own, see below)
+
+| Product | Before | After | |
+|---|---:|---:|---:|
+| Recurrent layers, q k v gate (Q5_K, 2,048 × 12,288) | 15,056 us | **2,064 us** | 7.3 times |
+| Recurrent layers, output (Q6_K, 4,096 × 2,048) | 5,395 us | **924 us** | 5.8 times |
+| Attention, q (Q6_K, 2,048 × 8,192) | 10,839 us | **2,376 us** | 4.6 times |
+| Hyper-connections, down and inject (Q8_0, 8,192 × 260) | 866 us | **184 us** | 4.7 times |
+| Hyper-connections, mix (Q6_K), 16 tokens | 292 us | **110 us** | 2.7 times |
+| Shared expert, gate (Q8_0, 2,048 × 512) | 408 us | **147 us** | 2.8 times |
+| Router (F32, 2,048 × 256) | 1,372 us | **100 us** | 13.7 times |
+
+**The attention** (one layer, 64 tokens; every row gives the same bits)
+
+| Tokens of context | 1,064 | 2,564 | 7,064 | 12,288 |
+|---|---:|---:|---:|---:|
+| The old kernel, 16 bytes at a time from RAM | 11.4 ms | 49.6 ms | 50.2 ms | 51.1 ms |
+| The old kernel on blocks copied to the card | 5.2 ms | 17.2 ms | 18.3 ms | 20.0 ms |
+| The new kernel on blocks | **2.4 ms** | **4.7 ms** | **6.0 ms** | **7.6 ms** |
+
+**What made these fast,** found by trying about forty variants on the card:
+- **Registers.** The first Q6_K kernel was hardly faster than the old one (4.3 ms instead of 5.4). It needed more registers than
+  the compiler may use when two work-groups share a core, and one table was read at an index known only at run time. Both put
+  values into slow memory. With its state shared by a thread's rows it takes 0.9 ms. The attention's first version had the same
+  fault in one loop: 3.9 ms, and 3.0 without it.
+- **Small work-groups:** four to seven of 64 or 128 threads a core instead of two of 256, so that one works while another waits
+  for memory.
+- **Short code:** a loop written out four times as long is a third slower, because it no longer fits the core's instruction
+  cache.
+- **The other way of loading.** On Pascal, Maya's build lets most kernels keep loaded values in the core's cache
+  (`-dlcm=ca`). These kernels lose up to a third of their speed that way, so they are compiled without it.
+
+**The answers can differ from before.** On the small card, a prompt's experts now take the arithmetic that writing has always
+used. Before, a prompt took the exact one. The same goes for the attention of a prompt's last step when that has 9 to 15 tokens.
+The results agree closely, but where two tokens are nearly equally likely the choice can change: p1, p2 and p3 give other words
+after 8, 2 and 27 tokens. The 16 tokens after 2,539 are the same as before, and `--repeatable` gives the same bits as before.
+Against the exact arithmetic, over 1,499 tokens of a text with code (`--kld`):
+
+| | Mean KL | Same first choice | Perplexity |
+|---|---:|---:|---:|
+| Exact (`--repeatable`) | | | 2.284 |
+| Prompts before | 0.0005 | 99.6% | 2.283 |
+| Prompts now | 0.0029 | 97.9% | 2.289 |
+| Writing, before and now | 0.0030 | 98.2% | 2.288 |
+
+So prompts are now as far from the exact arithmetic as writing has always been, and a little further than they were.
+
+**What the answers do not depend on:** the length of a step, whether the context is in RAM or on the card, the size of a block,
+and how the work is split between CPU and card. The logits after prompts of 2,539 and 7,597 tokens and in the five tokens written
+after them are the same bits with steps of 32, 64 and 128 tokens, and with the context read directly or by blocks.
+
+**What is left of a prompt token** (2,539 tokens, steps of 64, from a trace): 7.3 ms, of which 5.5 for the dense products, 0.4 for
+the attention, 0.4 for the recurrent layers' state, 0.6 waiting for the CPU and 0.4 for the rest.
+
+**Tried and left out**
+- **The CPU's weights made positive,** so that each token needs fewer operations: 31 instead of 51 for 256 weights. On the Xeon
+  it is faster for four or more tokens an expert and slower for one, and a whole layer of 16 or 32 tokens came out 4 to 6%
+  slower.
+- **Sixteen tokens at a time** in the card's products: no faster than eight.
+- **Steps of 128 tokens** read 6 to 10% faster still (`MAYA_Q4_GPU_UBATCH=128`), but leave the card room for 6,400 rows of the
+  output head instead of 28,800, about 1 ms more for every token written.
+
+**What is open for long contexts**
+- **64K and 128K tokens do not fit:** with all of the output head on the CPU the start is still 134 and 297 MiB short. Of the
+  163 MiB that every 64K tokens take, 160 are the raw keys of the attention's indexer. In RAM, like the KV pages, they would
+  leave room for both.
+- **Writing slows down behind a long prompt:** 52 ms a token at 256 tokens of context, 65 at 2,539, 75 at 7,597 and 122 at 31,960.
+  A token's own attention still reads the context over the bus, two bytes at a time. Not profiled yet.
+
+**Tests.** `test_gemm` (`wide`) and `test_hc` (`mix_wide`) hold the new kernels to the old ones' bits in the emulation at the
+three widths, `test_lane_fast` the CPU's code for up to eight tokens an expert, and `test_moe_share` the hand-over with two steps
+at once, errors on either side and small models from start to end. On the card, `q4_gpu_test_gemm_wide_device`,
+`q4_gpu_test_hc_tile_device`, `q4_gpu_test_moe_share_device` and `q4_gpu_test_attn_near_device` compare the real kernels at the
+real sizes, the attention also with one written out for the host. Of 104 bugs planted in the new code the tests catch 103, and
+the other one changes nothing that is read. The memory, undefined-behaviour and thread checkers find nothing in the hand-over
+and the CPU's code. The whole Qwen4 suite passes on the PC (149 of 149), and so do the 12 card tests. The new files compile for
+compute capability 6.0 to 9.0.
 
 ## Decisions
 

@@ -9,6 +9,9 @@
 // side in one register, in order. The codebook formats are looked up as magnitudes, 8 or 4 at a time, and the signs go
 // to the activation codes; vpmaddubsw multiplies and adds in pairs, which fits 16 bits for every format here.
 //
+// Unpacking the weights is two thirds of the work of a product. The inputs of a step that want the same expert are
+// therefore multiplied together, up to eight at a time: the weights are unpacked once for all of them (NC below).
+//
 // The block formats are those of ggml (llama.cpp ggml-quants.c, MIT) as q4_quant.cpp and gpu/q4k_decode.h read them;
 // the code here is written for this engine.
 
@@ -251,9 +254,9 @@ template <int P> Q4_LANE_INLINE __m256i products(const tables & t, __m256i u, __
     const __m256i l = _mm256_maddubs_epi16(u, _mm256_sub_epi8(_mm256_xor_si256(m, aligned(q + k_block)), m));
     return finish_products<P>(t, h, l);
 }
-// the same for weights w that are signed bytes, and for unsigned ones
-template <int P> Q4_LANE_INLINE __m256i products_signed(const tables & t, __m256i w, const int8_t * q) {
-    const __m256i u = _mm256_abs_epi8(w), h = _mm256_maddubs_epi16(u, _mm256_sign_epi8(aligned(q), w));
+// the same for weights w that are signed bytes (u: their magnitudes), and for unsigned ones
+template <int P> Q4_LANE_INLINE __m256i products_signed(const tables & t, __m256i w, __m256i u, const int8_t * q) {
+    const __m256i h = _mm256_maddubs_epi16(u, _mm256_sign_epi8(aligned(q), w));
     if (P == 1) {
         return h;
     }
@@ -357,19 +360,29 @@ Q4_LANE_INLINE __m256i with_parity(const tables & t, __m256i s7) {
 }
 
 // ----------------------------------------------------------------------------------------------------------------
-// the formats: value() gives v of the block's eight units (q4_dev_lane_fast.h, 2.); q, s: its codes and their sums
+// the formats: value() gives v of the block's eight units (q4_dev_lane_fast.h, 2.) for NC inputs at once; q, s: per
+// input the block's codes and their sums
+
+#    if defined(__GNUC__) && !defined(__clang__)
+#        define Q4_LANE_UNROLL _Pragma("GCC unroll 8")
+#    else
+#        define Q4_LANE_UNROLL
+#    endif
 
 struct iq2 {  // what IQ2_XS and IQ2_S share: scales of 16 weights, codebook entries of 8, d (0.5 + s) / 4
-    template <int P>
-    static Q4_LANE_INLINE __m256 value(const tables & t, const uint8_t * b, const uint64_t * book, index_t * i,
-                                       __m256i signs, const uint8_t * scales, const int8_t * q) {
-        __m256i y[8];
-#    if defined(__GNUC__) && !defined(__clang__)
-#        pragma GCC unroll 8
-#    endif
+    template <int P, int NC>
+    static Q4_LANE_INLINE void value(const tables & t, const uint8_t * b, const uint64_t * book, index_t * i,
+                                     __m256i signs, const uint8_t * scales, const int8_t * const (&q)[NC],
+                                     __m256 (&v)[NC]) {
+        __m256i y[NC][8];
+        Q4_LANE_UNROLL
         for (int j = 0; j < 8; ++j) {
             const __m256i u = entries4(book, i[2 * j], i[2 * j + 1], i[2 * j + 16], i[2 * j + 17]);
-            y[j]            = products<P>(t, u, negative(t, signs, j), q + 32 * j);
+            const __m256i m = negative(t, signs, j);
+            Q4_LANE_UNROLL
+            for (int c = 0; c < NC; ++c) {
+                y[c][j] = products<P>(t, u, m, q[c] + 32 * j);
+            }
         }
         const __m256  d  = fp16_at(b);
         const __m256  d4 = _mm256_mul_ps(d, _mm256_load_ps(t.quarter)), d8 = _mm256_mul_ps(d, _mm256_load_ps(t.eighth));
@@ -377,29 +390,34 @@ struct iq2 {  // what IQ2_XS and IQ2_S share: scales of 16 weights, codebook ent
         // (s d / 4 + d / 8 is exact: 16 significant bits)
         const __m256 c0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_and_si256(z, aligned(t.low4))), d4, d8);
         const __m256 c1 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_srli_epi32(z, 4)), d4, d8);
-        return _mm256_fmadd_ps(c1, half_sums<P>(t, y + 1), _mm256_mul_ps(c0, half_sums<P>(t, y)));
+        Q4_LANE_UNROLL
+        for (int c = 0; c < NC; ++c) {
+            v[c] = _mm256_fmadd_ps(c1, half_sums<P>(t, y[c] + 1), _mm256_mul_ps(c0, half_sums<P>(t, y[c])));
+        }
     }
 };
 
 struct iq2_xs {
     // d | 32 times 9 index bits and 7 sign bits | 8 bytes of scales
     static constexpr int bytes = 74;
-    template <int P>
-    static Q4_LANE_INLINE __m256 value(const tables & t, const uint8_t * b, const int8_t * q, const float *) {
+    template <int P, int NC>
+    static Q4_LANE_INLINE void value(const tables & t, const uint8_t * b, const int8_t * const (&q)[NC],
+                                     const float * const (&)[NC], __m256 (&v)[NC]) {
         alignas(32) uint16_t i[32];
         const __m256i        lo = load(b + 2), hi = load(b + 34);
         _mm256_store_si256(reinterpret_cast<__m256i *>(i), _mm256_and_si256(lo, aligned(t.idx9)));
         _mm256_store_si256(reinterpret_cast<__m256i *>(i + 16), _mm256_and_si256(hi, aligned(t.idx9)));
         const __m256i s7 = _mm256_packus_epi16(_mm256_srli_epi16(lo, 9), _mm256_srli_epi16(hi, 9));
-        return iq2::value<P>(t, b, t.iq2xs, i, with_parity(t, _mm256_permute4x64_epi64(s7, 0xD8)), b + 66, q);
+        iq2::value<P, NC>(t, b, t.iq2xs, i, with_parity(t, _mm256_permute4x64_epi64(s7, 0xD8)), b + 66, q, v);
     }
 };
 
 struct iq2_s {
     // d | 32 low index bytes | 32 sign bytes | 8 bytes of high index bits | 8 bytes of scales
     static constexpr int bytes = 82;
-    template <int P>
-    static Q4_LANE_INLINE __m256 value(const tables & t, const uint8_t * b, const int8_t * q, const float *) {
+    template <int P, int NC>
+    static Q4_LANE_INLINE void value(const tables & t, const uint8_t * b, const int8_t * const (&q)[NC],
+                                     const float * const (&)[NC], __m256 (&v)[NC]) {
         alignas(32) uint16_t i[32];
         const __m256i high = _mm256_broadcastq_epi64(_mm_loadl_epi64(reinterpret_cast<const __m128i *>(b + 66)));
 #    if defined(__GNUC__) && !defined(__clang__)
@@ -411,30 +429,36 @@ struct iq2_s {
             _mm256_store_si256(reinterpret_cast<__m256i *>(i + 16 * h),
                                _mm256_or_si256(lo, _mm256_and_si256(hi, aligned(t.idx_hi))));
         }
-        return iq2::value<P>(t, b, t.iq2s, i, load(b + 34), b + 74, q);
+        iq2::value<P, NC>(t, b, t.iq2s, i, load(b + 34), b + 74, q, v);
     }
 };
 
-struct iq3 {  // what IQ3_XXS and IQ3_S share: one scale a unit, codebook entries of 4 weights
-    template <int P, class I>
-    static Q4_LANE_INLINE __m256 sums(const tables & t, const uint32_t * book, const I * i, __m256i signs,
-                                      const int8_t * q) {
-        __m256i y[8];
-#    if defined(__GNUC__) && !defined(__clang__)
-#        pragma GCC unroll 8
-#    endif
+struct iq3 {  // what IQ3_XXS and IQ3_S share: one scale a unit (c), codebook entries of 4 weights
+    template <int P, int NC, class I>
+    static Q4_LANE_INLINE void value(const tables & t, const uint32_t * book, const I * i, __m256i signs, __m256 scale,
+                                     const int8_t * const (&q)[NC], __m256 (&v)[NC]) {
+        __m256i y[NC][8];
+        Q4_LANE_UNROLL
         for (int j = 0; j < 8; ++j) {
-            y[j] = products<P>(t, entries8(book, i + 4 * j, i + 4 * j + 32), negative(t, signs, j), q + 32 * j);
+            const __m256i u = entries8(book, i + 4 * j, i + 4 * j + 32), m = negative(t, signs, j);
+            Q4_LANE_UNROLL
+            for (int c = 0; c < NC; ++c) {
+                y[c][j] = products<P>(t, u, m, q[c] + 32 * j);
+            }
         }
-        return unit_sums<P, true>(t, y);
+        Q4_LANE_UNROLL
+        for (int c = 0; c < NC; ++c) {
+            v[c] = _mm256_mul_ps(scale, unit_sums<P, true>(t, y[c]));
+        }
     }
 };
 
 struct iq3_xxs {
     // d | 64 index bytes | 8 times four times 7 sign bits and 4 of scale; d (0.5 + s) / 2
     static constexpr int bytes = 98;
-    template <int P>
-    static Q4_LANE_INLINE __m256 value(const tables & t, const uint8_t * b, const int8_t * q, const float *) {
+    template <int P, int NC>
+    static Q4_LANE_INLINE void value(const tables & t, const uint8_t * b, const int8_t * const (&q)[NC],
+                                     const float * const (&)[NC], __m256 (&v)[NC]) {
         const __m256i aux = load(b + 66);
         __m256i       w[2];
         for (int h = 0; h < 2; ++h) {
@@ -444,16 +468,16 @@ struct iq3_xxs {
         const __m256 d  = fp16_at(b);
         const __m256 d2 = _mm256_mul_ps(d, _mm256_load_ps(t.half)), d4 = _mm256_mul_ps(d, _mm256_load_ps(t.quarter));
         const __m256 c  = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_srli_epi32(aux, 28)), d2, d4);  // (exact)
-        return _mm256_mul_ps(
-            c, iq3::sums<P>(t, t.iq3xxs, b + 2, with_parity(t, _mm256_packus_epi16(w[0], w[1])), q));
+        iq3::value<P, NC>(t, t.iq3xxs, b + 2, with_parity(t, _mm256_packus_epi16(w[0], w[1])), c, q, v);
     }
 };
 
 struct iq3_s {
     // d | 64 low index bytes | 8 bytes of ninth index bits | 32 sign bytes | 8 nibbles of scale; d (1 + 2 s)
     static constexpr int bytes = 110;
-    template <int P>
-    static Q4_LANE_INLINE __m256 value(const tables & t, const uint8_t * b, const int8_t * q, const float *) {
+    template <int P, int NC>
+    static Q4_LANE_INLINE void value(const tables & t, const uint8_t * b, const int8_t * const (&q)[NC],
+                                     const float * const (&)[NC], __m256 (&v)[NC]) {
         alignas(32) uint16_t i[64];
         const __m256i high = _mm256_broadcastq_epi64(_mm_loadl_epi64(reinterpret_cast<const __m128i *>(b + 66)));
         for (int h = 0; h < 4; ++h) {
@@ -466,53 +490,58 @@ struct iq3_s {
         const __m256  d  = fp16_at(b);
         const __m256  c  = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_and_si256(s4, aligned(t.low4))),
                                            _mm256_add_ps(d, d), d);  // (exact)
-        return _mm256_mul_ps(c, iq3::sums<P>(t, t.iq3s, static_cast<index_t *>(i), load(b + 74), q));
+        iq3::value<P, NC>(t, t.iq3s, static_cast<index_t *>(i), load(b + 74), c, q, v);
     }
 };
 
 struct iq4_xs {
     // d | 8 times 2 high bits of scale | 8 nibbles of low ones | 8 times 32 nibbles; d (s - 32)
     static constexpr int bytes = 136;
-    template <int P>
-    static Q4_LANE_INLINE __m256 value(const tables & t, const uint8_t * b, const int8_t * q, const float *) {
+    template <int P, int NC>
+    static Q4_LANE_INLINE void value(const tables & t, const uint8_t * b, const int8_t * const (&q)[NC],
+                                     const float * const (&)[NC], __m256 (&v)[NC]) {
         const __m256i nl = aligned(t.nl), nib = aligned(t.nib);
-        __m256i       y[8];
-#    if defined(__GNUC__) && !defined(__clang__)
-#        pragma GCC unroll 4
-#    endif
-        for (int u = 0; u < 4; ++u) {
-            const __m256i v = two_halves(b + 8 + 16 * u, b + 72 + 16 * u);
-            const __m256i lo = _mm256_and_si256(v, nib), hi = _mm256_and_si256(_mm256_srli_epi16(v, 4), nib);
-            y[2 * u]     = products_signed<P>(t, _mm256_shuffle_epi8(nl, lo), q + 64 * u);
-            y[2 * u + 1] = products_signed<P>(t, _mm256_shuffle_epi8(nl, hi), q + 64 * u + 32);
+        __m256i       y[NC][8];
+        Q4_LANE_UNROLL
+        for (int j = 0; j < 8; ++j) {  // register j: the low (j even) or the high nibbles of 32 bytes
+            const __m256i n = two_halves(b + 8 + 16 * (j / 2), b + 72 + 16 * (j / 2));
+            const __m256i w = _mm256_shuffle_epi8(nl, _mm256_and_si256(j % 2 != 0 ? _mm256_srli_epi16(n, 4) : n, nib));
+            const __m256i u = _mm256_abs_epi8(w);
+            Q4_LANE_UNROLL
+            for (int c = 0; c < NC; ++c) {
+                y[c][j] = products_signed<P>(t, w, u, q[c] + 32 * j);
+            }
         }
         const __m256i w  = _mm256_set1_epi32((int) (word_at(b) >> 16));
         const __m256i lo = _mm256_srlv_epi32(_mm256_set1_epi32((int) word_at(b + 4)), aligned(t.shift4));
         const __m256i hi = _mm256_slli_epi32(
             _mm256_and_si256(_mm256_srlv_epi32(w, aligned(t.shift2)), aligned(t.low2)), 4);
         const __m256i s  = _mm256_or_si256(_mm256_and_si256(lo, aligned(t.low4)), hi);
-        const __m256  c  = _mm256_mul_ps(fp16_at(b), _mm256_cvtepi32_ps(_mm256_sub_epi32(s, aligned(t.bias))));
-        return _mm256_mul_ps(c, unit_sums<P, false>(t, y));
+        const __m256  f  = _mm256_mul_ps(fp16_at(b), _mm256_cvtepi32_ps(_mm256_sub_epi32(s, aligned(t.bias))));
+        Q4_LANE_UNROLL
+        for (int c = 0; c < NC; ++c) {
+            v[c] = _mm256_mul_ps(f, unit_sums<P, false>(t, y[c]));
+        }
     }
 };
 
 struct q4_k {
     // d, dmin | 8 scales and 8 minima of 6 bits | 8 times 32 nibbles; d s q - dmin m
     static constexpr int bytes = 144;
-    template <int P>
-    static Q4_LANE_INLINE __m256 value(const tables & t, const uint8_t * b, const int8_t * q, const float * sums) {
+    template <int P, int NC>
+    static Q4_LANE_INLINE void value(const tables & t, const uint8_t * b, const int8_t * const (&q)[NC],
+                                     const float * const (&sums)[NC], __m256 (&v)[NC]) {
         const __m256i nib = aligned(t.nib);
-        __m256i       y[8];
-#    if defined(__GNUC__) && !defined(__clang__)
-#        pragma GCC unroll 2
-#    endif
-        for (int c = 0; c < 2; ++c) {  // units 2 c and 2 c + 1: the low and the high nibbles of 32 bytes
-            const __m256i v = two_halves(b + 16 + 32 * c, b + 80 + 32 * c);
-            const __m256i w = two_halves(b + 32 + 32 * c, b + 96 + 32 * c);
-            y[4 * c]        = products_unsigned<P>(t, _mm256_and_si256(v, nib), q + 128 * c);
-            y[4 * c + 1]    = products_unsigned<P>(t, _mm256_and_si256(w, nib), q + 128 * c + 32);
-            y[4 * c + 2] = products_unsigned<P>(t, _mm256_and_si256(_mm256_srli_epi16(v, 4), nib), q + 128 * c + 64);
-            y[4 * c + 3] = products_unsigned<P>(t, _mm256_and_si256(_mm256_srli_epi16(w, 4), nib), q + 128 * c + 96);
+        __m256i       y[NC][8];
+        Q4_LANE_UNROLL
+        for (int j = 0; j < 8; ++j) {  // units 2 i and 2 i + 1: the low and the high nibbles of 32 bytes
+            const int     at = 32 * (j / 4) + 16 * (j % 2);
+            const __m256i n  = two_halves(b + 16 + at, b + 80 + at);
+            const __m256i u  = _mm256_and_si256(j % 4 >= 2 ? _mm256_srli_epi16(n, 4) : n, nib);
+            Q4_LANE_UNROLL
+            for (int c = 0; c < NC; ++c) {
+                y[c][j] = products_unsigned<P>(t, u, q[c] + 32 * j);
+            }
         }
         // The first four scales and minima are six bits of a byte each, whose top two belong to the last four.
         const uint32_t a = word_at(b + 4), m = word_at(b + 8), n = word_at(b + 12);
@@ -520,8 +549,11 @@ struct q4_k {
         const uint64_t m8 = (m & 0x3f3f3f3fu) | (uint64_t) (((n >> 4) & 0x0f0f0f0fu) | ((m >> 2) & 0x30303030u)) << 32;
         const __m256   s  = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_cvtsi64_si128((long long) s8)));
         const __m256   mn = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_cvtsi64_si128((long long) m8)));
-        const __m256   v  = _mm256_mul_ps(_mm256_mul_ps(fp16_at(b), s), unit_sums<P, true>(t, y));
-        return _mm256_fnmadd_ps(_mm256_mul_ps(fp16_at(b + 2), mn), _mm256_load_ps(sums), v);
+        const __m256   f  = _mm256_mul_ps(fp16_at(b), s), o = _mm256_mul_ps(fp16_at(b + 2), mn);
+        Q4_LANE_UNROLL
+        for (int c = 0; c < NC; ++c) {
+            v[c] = _mm256_fnmadd_ps(o, _mm256_load_ps(sums[c]), _mm256_mul_ps(f, unit_sums<P, true>(t, y[c])));
+        }
     }
 };
 
@@ -536,30 +568,58 @@ Q4_LANE_INLINE float sum16(__m256 e, __m256 o) {
     return _mm_cvtss_f32(_mm_add_ss(c, _mm_shuffle_ps(c, c, 1)));
 }
 
-// y[r] = row r . x, for n rows of nb blocks, rb bytes apart
-template <class F, int P>
-Q4_LANE_TARGET void rows(const tables & t, const uint8_t * w, uint64_t rb, int n, int nb, const codes & x, float * y) {
+// y[c][r] = row r . x[c], for n rows of nb blocks, rb bytes apart, and NC inputs
+template <class F, int P, int NC>
+Q4_LANE_TARGET void rows(const tables & t, const uint8_t * w, uint64_t rb, int n, int nb, const codes * x,
+                         float * const * y) {
     for (int r = 0; r < n; ++r, w += rb) {
-        __m256 lane[2] = {_mm256_setzero_ps(), _mm256_setzero_ps()};
-        for (int b = 0; b < nb; ++b) {
-            const __m256 v = F::template value<P>(t, w + F::bytes * b, x.q + (size_t) b * P * k_block, x.s + 8 * b);
-            lane[b & 1]    = _mm256_fmadd_ps(_mm256_load_ps(x.d + 8 * b), v, lane[b & 1]);
+        __m256 lane[NC][2];
+        for (int c = 0; c < NC; ++c) {
+            lane[c][0] = lane[c][1] = _mm256_setzero_ps();
         }
-        y[r] = sum16(lane[0], lane[1]);
+        for (int b = 0; b < nb; ++b) {
+            const int8_t * q[NC];
+            const float *  s[NC];
+            __m256         v[NC];
+            for (int c = 0; c < NC; ++c) {
+                q[c] = x[c].q + (size_t) b * P * k_block;
+                s[c] = x[c].s + 8 * b;
+            }
+            F::template value<P, NC>(t, w + F::bytes * b, q, s, v);
+            for (int c = 0; c < NC; ++c) {
+                lane[c][b & 1] = _mm256_fmadd_ps(_mm256_load_ps(x[c].d + 8 * b), v[c], lane[c][b & 1]);
+            }
+        }
+        for (int c = 0; c < NC; ++c) {
+            y[c][r] = sum16(lane[c][0], lane[c][1]);
+        }
     }
 }
 
-using rows_fn = void (*)(const tables &, const uint8_t *, uint64_t, int, int, const codes &, float *);
+using rows_fn = void (*)(const tables &, const uint8_t *, uint64_t, int, int, const codes *, float * const *);
 
-rows_fn rows_of(uint32_t type, int prec) {
+struct rows_fns {
+    rows_fn of[9];  // by the number of inputs: 1, 2, 3, 4 and 8
+};
+template <class F, int P> rows_fns rows_for() {
+    return {{nullptr, rows<F, P, 1>, rows<F, P, 2>, rows<F, P, 3>, rows<F, P, 4>, nullptr, nullptr, nullptr,
+             rows<F, P, 8>}};
+}
+constexpr int k_inputs = 8;  // of one call at most
+
+int inputs_at_once(int left) {
+    return left >= 8 ? 8 : std::min(left, 4);
+}
+
+rows_fns rows_of(uint32_t type, int prec) {
     switch (type) {
-        case q4::T_IQ2_XS: return prec == 2 ? rows<iq2_xs, 2> : rows<iq2_xs, 1>;
-        case q4::T_IQ2_S: return prec == 2 ? rows<iq2_s, 2> : rows<iq2_s, 1>;
-        case q4::T_IQ3_XXS: return prec == 2 ? rows<iq3_xxs, 2> : rows<iq3_xxs, 1>;
-        case q4::T_IQ3_S: return prec == 2 ? rows<iq3_s, 2> : rows<iq3_s, 1>;
-        case q4::T_IQ4_XS: return prec == 2 ? rows<iq4_xs, 2> : rows<iq4_xs, 1>;
-        case q4::T_Q4_K: return prec == 2 ? rows<q4_k, 2> : rows<q4_k, 1>;
-        default: return nullptr;
+        case q4::T_IQ2_XS: return prec == 2 ? rows_for<iq2_xs, 2>() : rows_for<iq2_xs, 1>();
+        case q4::T_IQ2_S: return prec == 2 ? rows_for<iq2_s, 2>() : rows_for<iq2_s, 1>();
+        case q4::T_IQ3_XXS: return prec == 2 ? rows_for<iq3_xxs, 2>() : rows_for<iq3_xxs, 1>();
+        case q4::T_IQ3_S: return prec == 2 ? rows_for<iq3_s, 2>() : rows_for<iq3_s, 1>();
+        case q4::T_IQ4_XS: return prec == 2 ? rows_for<iq4_xs, 2>() : rows_for<iq4_xs, 1>();
+        case q4::T_Q4_K: return prec == 2 ? rows_for<q4_k, 2>() : rows_for<q4_k, 1>();
+        default: return rows_fns{};
     }
 }
 
@@ -639,7 +699,7 @@ std::string q4_lane_fast_check(const q4_lane_fast_layer & l, int prec) {
         return "precision " + num(prec);
     }
     for (const uint32_t type : {l.gu_type, l.down_type}) {
-        if (rows_of(type, prec) == nullptr) {
+        if (rows_of(type, prec).of[1] == nullptr) {
             return "no kernel for experts of type " + num(type);
         }
     }
@@ -667,9 +727,11 @@ std::string q4_lane_fast_check(const q4_lane_fast_layer & l, int prec) {
 struct q4_lane_fast::impl {
     static constexpr int up_rows = 16, down_rows = 16;  // a piece of work: so many gate and up rows, or down rows
 
-    struct alignas(64) slot {
+    // The slots of a step that want the same expert: order[first .. first + n).
+    struct alignas(64) group {
         std::atomic<int> left{0};   // pieces of its gate and up rows still to do
-        std::atomic<int> ready{0};  // its down rows' input is rounded
+        std::atomic<int> ready{0};  // its down rows' inputs are rounded
+        int32_t          expert = 0, first = 0, n = 0;
     };
     int32_t              n_embd, n_ff, slots;
     std::vector<uint8_t> room;
@@ -678,7 +740,9 @@ struct q4_lane_fast::impl {
         uint8_t * p    = nullptr;
         size_t    each = 0;
     } x, a;                              // [slots] the tokens', and the slots' own
-    std::unique_ptr<slot[]> state;
+    std::unique_ptr<group[]> groups;     // [slots at most] of the step, the largest first
+    int32_t                  n_groups = 0;
+    std::vector<int32_t>     order, count, place;
 
     static size_t row_bytes(int32_t n) {  // the codes at precision 2, the scales and the sums, 64-byte aligned each
         return 2 * (size_t) n + 2 * (((size_t) n / k_unit * sizeof(float) + 63) & ~(size_t) 63);
@@ -708,7 +772,41 @@ struct q4_lane_fast::impl {
         act         = reinterpret_cast<float *>(p);
         x.p         = p + (size_t) most * acts;
         a.p         = x.p + (size_t) most * x.each;
-        state.reset(new slot[(size_t) most]);
+        groups.reset(new group[(size_t) most]);
+        order.resize((size_t) most);
+    }
+
+    float * act_of(int64_t slot) const { return act + slot * (int64_t) (((size_t) n_ff + 15) & ~(size_t) 15); }
+
+    // The step's slots by expert. Which slots are computed together changes no bit, only the time.
+    void group_slots(const q4_lane_fast_step & s, int32_t n_expert, int n_up) {
+        count.assign((size_t) n_expert, 0);
+        for (int64_t i = 0; i < (int64_t) s.T * s.k; ++i) {
+            ++count[(size_t) s.sel[i / s.k * s.ls + i % s.k]];
+        }
+        place.clear();
+        for (int32_t e = 0; e < n_expert; ++e) {
+            if (count[(size_t) e] > 0) {
+                place.push_back(e);
+            }
+        }
+        std::stable_sort(place.begin(), place.end(),
+                         [&](int32_t p, int32_t q) { return count[(size_t) p] > count[(size_t) q]; });
+        n_groups   = (int32_t) place.size();
+        int32_t at = 0;
+        for (int32_t g = 0; g < n_groups; ++g) {
+            group & G = groups[(size_t) g];
+            G.expert  = place[(size_t) g];
+            G.first   = at;
+            G.n       = count[(size_t) G.expert];
+            G.left.store(n_up, std::memory_order_relaxed);
+            G.ready.store(0, std::memory_order_relaxed);
+            count[(size_t) G.expert] = at;  // from here on where the expert's next slot goes
+            at += G.n;
+        }
+        for (int64_t i = 0; i < (int64_t) s.T * s.k; ++i) {
+            order[(size_t) count[(size_t) s.sel[i / s.k * s.ls + i % s.k]]++] = (int32_t) i;
+        }
     }
 };
 
@@ -725,8 +823,8 @@ void q4_lane_fast::run(const q4_lane_fast_layer & l, int prec, const q4_lane_fas
     if (s.T <= 0 || s.k <= 0) {
         return;
     }
-    const rows_fn gu_rows = rows_of(l.gu_type, prec), dn_rows = rows_of(l.down_type, prec);
-    if (gu_rows == nullptr || dn_rows == nullptr || l.n_embd != m.n_embd || l.n_ff > m.n_ff ||
+    const rows_fns gu_rows = rows_of(l.gu_type, prec), dn_rows = rows_of(l.down_type, prec);
+    if (gu_rows.of[1] == nullptr || dn_rows.of[1] == nullptr || l.n_embd != m.n_embd || l.n_ff > m.n_ff ||
         (int64_t) s.T * s.k > m.slots) {
         throw q4::error("q4_dev_lane_fast: a step of " + num(s.T) + " x " + num(s.k) + " slots it has no room for");
     }
@@ -742,55 +840,92 @@ void q4_lane_fast::run(const q4_lane_fast_layer & l, int prec, const q4_lane_fas
     const uint64_t gu_rb   = q4::row_bytes(l.gu_type, l.n_embd), dn_rb = q4::row_bytes(l.down_type, l.n_ff);
     const int      n_up    = (l.n_ff + impl::up_rows - 1) / impl::up_rows;
     const int      n_down  = (l.n_embd + impl::down_rows - 1) / impl::down_rows;
-    const int64_t  all_up  = (int64_t) s.T * s.k * n_up, all = all_up + (int64_t) s.T * n_down;
-    for (int32_t t = 0; t < s.T; ++t) {
-        impl::round_into(m.x, t, s.x + t * s.xs, l.n_embd, prec);
+    m.group_slots(s, l.n_expert, n_up);
+    // The pieces of work: the inputs to round (one or two of them this thread rounds at once), then 16 gate and 16 up
+    // rows of a group, then 16 down rows of every slot.
+    const int64_t  n_round = pool != nullptr && pool->size() > 1 && s.T > 2 ? s.T : 0;
+    const int64_t  n_gu    = (int64_t) m.n_groups * n_up, all = n_round + n_gu + n_down;
+    if (n_round == 0) {
+        for (int32_t t = 0; t < s.T; ++t) {
+            impl::round_into(m.x, t, s.x + t * s.xs, l.n_embd, prec);
+        }
     }
-    for (int64_t i = 0; i < (int64_t) s.T * s.k; ++i) {
-        m.state[(size_t) i].left.store(n_up, std::memory_order_relaxed);
-        m.state[(size_t) i].ready.store(0, std::memory_order_relaxed);
-    }
+    std::atomic<int64_t> unrounded{n_round};
 
-    // 16 gate and 16 up rows of a slot; whoever does a slot's last ones rounds the input of its down rows
-    const auto up = [&](int64_t i) {
-        const int64_t slot = i / n_up, t = slot / s.k, j = slot % s.k;
+    const auto up = [&](int64_t i) {  // whoever does a group's last ones rounds the inputs of its down rows
+        impl::group & g  = m.groups[(size_t) (i / n_up)];
         const int     r0 = (int) (i % n_up) * impl::up_rows, n = std::min(impl::up_rows, l.n_ff - r0);
-        const int32_t e  = s.sel[t * s.ls + j];
-        const codes   x  = impl::codes_of(m.x, t, l.n_embd);
-        float         g[impl::up_rows], u[impl::up_rows];
-        gu_rows(tab, l.gate[e] + (uint64_t) r0 * gu_rb, gu_rb, n, l.n_embd / k_block, x, g);
-        gu_rows(tab, l.up[e] + (uint64_t) r0 * gu_rb, gu_rb, n, l.n_embd / k_block, x, u);
-        float * const act = m.act + slot * (int64_t) (((size_t) m.n_ff + 15) & ~(size_t) 15);
-        swiglu(g, u, n, act + r0);
-        if (m.state[(size_t) slot].left.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-            impl::round_into(m.a, slot, act, l.n_ff, prec);
-            m.state[(size_t) slot].ready.store(1, std::memory_order_release);
+        while (unrounded.load(std::memory_order_acquire) > 0) {
+            relax();
+        }
+        for (int32_t c = 0; c < g.n;) {
+            const int     nc   = inputs_at_once(g.n - c);
+            const int32_t * at = &m.order[(size_t) (g.first + c)];
+            codes         x[k_inputs];
+            float         gate[k_inputs][impl::up_rows], ups[k_inputs][impl::up_rows], *gp[k_inputs], *upp[k_inputs];
+            for (int k = 0; k < nc; ++k) {
+                x[k]   = impl::codes_of(m.x, at[k] / s.k, l.n_embd);
+                gp[k]  = gate[k];
+                upp[k] = ups[k];
+            }
+            gu_rows.of[nc](tab, l.gate[g.expert] + (uint64_t) r0 * gu_rb, gu_rb, n, l.n_embd / k_block, x, gp);
+            gu_rows.of[nc](tab, l.up[g.expert] + (uint64_t) r0 * gu_rb, gu_rb, n, l.n_embd / k_block, x, upp);
+            for (int k = 0; k < nc; ++k) {
+                swiglu(gate[k], ups[k], n, m.act_of(at[k]) + r0);
+            }
+            c += nc;
+        }
+        if (g.left.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+            for (int32_t c = 0; c < g.n; ++c) {
+                const int32_t slot = m.order[(size_t) (g.first + c)];
+                impl::round_into(m.a, slot, m.act_of(slot), l.n_ff, prec);
+            }
+            g.ready.store(1, std::memory_order_release);
         }
     };
-    // 16 values of a token's sum: those down rows of its slots, in slot order
-    const auto down = [&](int64_t i) {
-        const int64_t t  = i / n_down;
-        const int     r0 = (int) (i % n_down) * impl::down_rows, n = std::min(impl::down_rows, l.n_embd - r0);
-        float         v[impl::down_rows] = {}, d[impl::down_rows];
-        for (int32_t j = 0; j < s.k; ++j) {
-            const int64_t slot = t * s.k + j;
-            while (m.state[(size_t) slot].ready.load(std::memory_order_acquire) == 0) {
+    const auto down = [&](int64_t i) {  // 16 values of every token's sum, each in slot order
+        static thread_local std::vector<float> d;  // [slots][down_rows]
+        const int r0 = (int) i * impl::down_rows, n = std::min(impl::down_rows, l.n_embd - r0);
+        if (d.size() < (size_t) s.T * (size_t) s.k * impl::down_rows) {
+            d.resize((size_t) s.T * (size_t) s.k * impl::down_rows);
+        }
+        for (int32_t j = 0; j < m.n_groups; ++j) {
+            impl::group & g = m.groups[(size_t) j];
+            while (g.ready.load(std::memory_order_acquire) == 0) {
                 relax();
             }
-            const uint8_t * w = l.down[s.sel[t * s.ls + j]] + (uint64_t) r0 * dn_rb;
-            dn_rows(tab, w, dn_rb, n, l.n_ff / k_block, impl::codes_of(m.a, slot, l.n_ff), d);
-            add_weighted(d, s.wts[t * s.lw + j], n, v);
+            for (int32_t c = 0; c < g.n;) {
+                const int       nc = inputs_at_once(g.n - c);
+                const int32_t * at = &m.order[(size_t) (g.first + c)];
+                codes           x[k_inputs];
+                float *         y[k_inputs];
+                for (int k = 0; k < nc; ++k) {
+                    x[k] = impl::codes_of(m.a, at[k], l.n_ff);
+                    y[k] = d.data() + (size_t) at[k] * impl::down_rows;
+                }
+                dn_rows.of[nc](tab, l.down[g.expert] + (uint64_t) r0 * dn_rb, dn_rb, n, l.n_ff / k_block, x, y);
+                c += nc;
+            }
         }
-        std::memcpy(s.y + t * s.ys + r0, v, (size_t) n * sizeof(float));
+        for (int64_t t = 0; t < s.T; ++t) {
+            float v[impl::down_rows] = {};
+            for (int64_t j = 0; j < s.k; ++j) {
+                add_weighted(d.data() + (size_t) (t * s.k + j) * impl::down_rows, s.wts[t * s.lw + j], n, v);
+            }
+            std::memcpy(s.y + t * s.ys + r0, v, (size_t) n * sizeof(float));
+        }
     };
     std::atomic<int64_t>               next{0};
     const std::function<void(int64_t)> work = [&](int64_t) {
         for (int64_t i = next.fetch_add(1, std::memory_order_relaxed); i < all;
              i         = next.fetch_add(1, std::memory_order_relaxed)) {
-            if (i < all_up) {
-                up(i);
+            if (i < n_round) {
+                impl::round_into(m.x, i, s.x + i * s.xs, l.n_embd, prec);
+                unrounded.fetch_sub(1, std::memory_order_release);
+            } else if (i < n_round + n_gu) {
+                up(i - n_round);
             } else {
-                down(i - all_up);
+                down(i - n_round - n_gu);
             }
         }
     };

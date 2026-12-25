@@ -20,7 +20,7 @@ Statuses: `done` (maya-qwen4moe has it: its flag, key or setting is in `src/qwen
 - ds4: 56 flags here, 54 in the plan.
 - hy4: 54 flags here, 48 in the plan.
 - distinct flags: 270 here, 264 in the plan.
-- docs/SETTINGS.md: 826 rows of its setting tables name a setting (ds4 273, hy4 128, ik2 83, ling 1, maya 238, mm3 45, shared 58); 1 more names none and is not an item (`Models page: Refusal ablation`). 717 of the rows name an environment variable, 98 a flag (both: 5), 16 only a config, request or GEN key. The plan says about 600 engine-setting rows: that is the rows naming a variable (717).
+- docs/SETTINGS.md: 827 rows of its setting tables name a setting (ds4 273, hy4 128, ik2 83, ling 1, maya 238, mm3 45, shared 59); 1 more names none and is not an item (`Models page: Refusal ablation`). 718 of the rows name an environment variable, 98 a flag (both: 5), 16 only a config, request or GEN key. The plan says about 600 engine-setting rows: that is the rows naming a variable (718).
 - Branches on a family, an engine_kind or an engine's program name: maya.py 175, serve/server.py 20, serve/models.py 60.
 
 Rows: 115 (done 32, partial 23, planned 35, open 2, n/a 23).
@@ -484,7 +484,7 @@ KV streaming for long contexts: a window of the K/V in VRAM, the rest in pinned 
 
 - Flags: `--kv-resident` (maya, mm3, hy4, ik2), `--kv-streaming` (maya, mm3, hy4, ik2)
 - INFO / STAT keys: `kv_host_gb` (hy4, ik2), `kv_resident` (maya, ds4, mm3, hy4, ik2), `kv_streaming` (hy4, ik2)
-- docs/SETTINGS.md: 6 rows: `--kv-resident`, `--kv-streaming`, `--kv-streaming, --kv-resident`, `--kv-streaming, --kv-resident`, `HY4_KV_GROW`, `HY4_KV_MORE`
+- docs/SETTINGS.md: 7 rows: `--kv-resident`, `--kv-streaming`, `--kv-streaming, --kv-resident`, `--kv-streaming, --kv-resident`, `HY4_KV_GROW`, `HY4_KV_MORE`, `MAYA_Q4_GPU_KV_NEAR`
 
 ### kv-usage
 
@@ -2534,6 +2534,7 @@ Each row of a setting table, by section: the names in its first cell, whose sett
 | `MAYA_Q4_POOL_SPIN_US` | shared | cpu-threads |
 | `MAYA_Q4_GPU_RAM_BLOCKS` | shared | expert-ram-tier |
 | `MAYA_Q4_GPU_HEAD_HOST` | shared | cpu-lane |
+| `MAYA_Q4_GPU_KV_NEAR` | shared | kv-streaming |
 
 #### NemoChonk Nano: repeatable mode (`--repeatable` / `MAYA_NC_REPEATABLE`)
 

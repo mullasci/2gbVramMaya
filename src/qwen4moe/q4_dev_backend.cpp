@@ -78,7 +78,7 @@ constexpr uint64_t k_retry_step = 256ull << 20;
 
 // The start of a card that has no room for the usual one (small_card_start): the inputs of a prompt step, the bytes
 // left free, and what a retry after an out-of-memory leaves free on top.
-constexpr int32_t  k_small_chunk      = 32;
+constexpr int32_t  k_small_chunk      = 64;
 constexpr uint64_t k_small_reserve    = 64ull << 20;
 constexpr uint64_t k_small_retry_step = 32ull << 20;
 
@@ -884,6 +884,7 @@ class dev_backend final : public q4::backend {
                 clear_sel_logs();
             }
             spare_kv_sync();
+            setup_near();
             if (!setup_moe_share()) {
                 setup_ram_experts();
             }
@@ -954,6 +955,8 @@ class dev_backend final : public q4::backend {
         sync_all_noexcept();
         drop_graphs();
         share_.reset();
+        release_pair();
+        release_near();
         release_steer();
         for (uint8_t *& p : rec_pin_) {
             if (p != nullptr) {
@@ -1657,6 +1660,15 @@ class dev_backend final : public q4::backend {
                     continue;
                 }
                 int64_t       T         = std::min<int64_t>(cap, seg_n);
+                // Two steps of a prompt at once (run_pair): the inputs of the first, or 0.
+                const int64_t Ta = pair_.on && T > 8 && seg_n - T > 8 && !all && !opt.verify_window && !ablate_on &&
+                                           tap_ids_.empty() && parts_[0].f.snap_prev == nullptr
+                                       ? T
+                                       : 0;
+                if (Ta > 0) {
+                    T += std::min<int64_t>(cap, seg_n - Ta);
+                }
+                const int64_t Tb        = T - Ta;  // the inputs of the step, or of the second one
                 const bool    last_step = done + T == in.n;
                 int32_t       n_out     = 0;
                 if (all) {
@@ -1664,29 +1676,41 @@ class dev_backend final : public q4::backend {
                 } else if (opt.logits == q4::logits_mode::last && last_step) {
                     n_out = 1;
                 }
-                q4_step_input si;
-                si.T = T;
-                if (in.tokens != nullptr) {
-                    si.tokens = in.tokens + done;
-                    si.pos    = in.pos != nullptr ? in.pos + done : nullptr;
-                } else {
-                    si.embd = in.embd + done * (int64_t) info_.n_embd;
-                    si.pos  = in.pos + 4 * done;
-                }
+                const auto inputs = [&](int64_t at, int64_t n) {  // n inputs from `at` on, without output rows
+                    q4_step_input i;
+                    i.T = n;
+                    if (in.tokens != nullptr) {
+                        i.tokens = in.tokens + at;
+                        i.pos    = in.pos != nullptr ? in.pos + at : nullptr;
+                    } else {
+                        i.embd = in.embd + at * (int64_t) info_.n_embd;
+                        i.pos  = in.pos + 4 * at;
+                    }
+                    i.slot  = seq;
+                    i.flags = opt_.repeatable ? q4_step_repeatable : 0;
+                    return i;
+                };
+                q4_step_input si = inputs(done + Ta, Tb);
                 const bool step_bp4_am = want_argmax && bp4_ctrl_ != nullptr && n_out > 0 && n_out <= 16;
                 si.n_out  = n_out;
                 si.slot   = seq;
                 si.flags  = (opt_.repeatable ? q4_step_repeatable : 0) | (opt.verify_window ? q4_step_window : 0) |
                             (step_bp4_am ? q4_step_argmax : 0);
                 wait_rec_events();
+                q4_step first;
+                if (Ta > 0) {
+                    uint8_t * const r = align16(pair_.pin);
+                    first             = builder_->build(S.cells, inputs(done, Ta), r, false, false);
+                    upload_step_record(parts_[0], first, r, parts_[0].L, pair_.dev);
+                }
                 uint8_t *  rec       = host_rec(0);
-                const bool defer_ple = builder_->layout().dims.ple && T >= 32 && ple_dev_ == 0 && parts_[0].has_ple &&
+                const bool defer_ple = builder_->layout().dims.ple && Tb >= 32 && ple_dev_ == 0 && parts_[0].has_ple &&
                                        parts_[0].f.plan != nullptr && !parts_[0].f.plan->dev.layers.empty() &&
                                        !parts_[0].f.plan->dev.layers[0].ple && step_pool_ != nullptr &&
-                                       step_pool_->size() > 1 && !lane_step(parts_[0], (int32_t) T);
-                const bool    compact_step = (n_dev_ == 1 && T <= 8 && !defer_ple);
+                                       step_pool_->size() > 1 && !lane_step(parts_[0], (int32_t) Tb);
+                const bool    compact_step = (n_dev_ == 1 && Tb <= 8 && !defer_ple);
                 const q4_step st           = builder_->build(S.cells, si, rec, defer_ple, compact_step);
-                bool          ple_live = defer_ple && builder_->start_ple_async(T, rec);
+                bool          ple_live = defer_ple && builder_->start_ple_async(Tb, rec);
                 struct ple_async_guard {
                     q4_step_builder * b;
                     q4_fwd &          fwd;
@@ -1703,7 +1727,7 @@ class dev_backend final : public q4::backend {
                             }
                         }
                     }
-                } ple_scope{builder_.get(), parts_[0].f, T, rec, ple_live};
+                } ple_scope{builder_.get(), parts_[0].f, Tb, rec, ple_live};
                 for (int d = 0; d < n_dev_; ++d) {
                     parts_[(size_t) d].f.rec = parts_[(size_t) d].rec_slots[0];
                     upload_step_record(parts_[(size_t) d], st, rec, parts_[(size_t) d].L,
@@ -1717,10 +1741,10 @@ class dev_backend final : public q4::backend {
                     parts_[0].f.before_ple = [&, async_copy]() {
                         if (ple_live) {
                             ple_live = false;
-                            builder_->wait_ple_async(T, rec);
+                            builder_->wait_ple_async(Tb, rec);
                         }
                         const size_t ple_bytes =
-                            (size_t) T * (size_t) builder_->layout().dims.n_embd * sizeof(float);
+                            (size_t) Tb * (size_t) builder_->layout().dims.n_embd * sizeof(float);
                         if (async_copy) {
                             const q4_launch lc{0, q4_queue_copy};
                             ops_->event_wait(lc, ev_slot_free);
@@ -1745,7 +1769,11 @@ class dev_backend final : public q4::backend {
                     !parts_[0].f.host_sel && !lane_step(parts_[0], (int32_t) T) &&
                     !(parts_[0].f.ablate && q4::ablate_capture_on()) &&
                     (attn_layers_.size() + mtp_layers_.size()) <= 16;
-                run_step(st, stage_argmax, step_win_commit);
+                if (Ta > 0) {
+                    run_pair(first, st, stage_argmax);
+                } else {
+                    run_step(st, stage_argmax, step_win_commit);
+                }
                 parts_[0].f.before_ple = nullptr;
                 const bool pre_read_sel = is_wsl2_sycl_ && n_dev_ == 1 && swap_on_ && !use_paused_ && tiers_ &&
                                           tiers_->n_ram() > 0 && sel_pin_ != nullptr && T <= q4_sel_log_rows &&
@@ -2539,7 +2567,8 @@ class dev_backend final : public q4::backend {
             return 0;
         }
         uint64_t n = sizeof(int32_t) * (uint64_t) q4_dev_forward_ints(m_, q4_sel_log_rows, opt_.n_ctx) + 256;
-        for (uint64_t x : q4_dev_forward_bufs(m_, q4_sel_log_rows, opt_.n_ctx, has_mtp, has_ple, attn_slots)) {
+        for (uint64_t x :
+             q4_dev_forward_bufs(m_, q4_sel_log_rows, opt_.n_ctx, has_mtp, has_ple, attn_slots, attn_batch_)) {
             n += 4 * x + 256;
         }
         return n;
@@ -2581,7 +2610,7 @@ class dev_backend final : public q4::backend {
             fixed += (uint64_t) pipe_slots_ * (uint64_t) hop_cap_ * (uint64_t) hp.hc_dim() * sizeof(float);
         }
         const int32_t attn_slots = dev_attn_slots(parts_[(size_t) d].di);
-        for (uint64_t x : q4_dev_forward_bufs(m_, Tc_, opt_.n_ctx, has_mtp, true, attn_slots)) {
+        for (uint64_t x : q4_dev_forward_bufs(m_, Tc_, opt_.n_ctx, has_mtp, true, attn_slots, attn_batch_)) {
             fixed += 4 * x + 256;
         }
         fixed += small_set_bytes(has_mtp, true, attn_slots);
@@ -2632,7 +2661,7 @@ class dev_backend final : public q4::backend {
             n.fixed += (uint64_t) pipe_slots_ * (uint64_t) hop_cap_ * (uint64_t) hp.hc_dim() * sizeof(float);
         }
         const int32_t attn_slots = dev_attn_slots(pt.di);
-        for (uint64_t x : q4_dev_forward_bufs(m_, Tc_, opt_.n_ctx, pt.has_mtp, pt.has_ple, attn_slots)) {
+        for (uint64_t x : q4_dev_forward_bufs(m_, Tc_, opt_.n_ctx, pt.has_mtp, pt.has_ple, attn_slots, attn_batch_)) {
             n.fixed += 4 * x + 256;
         }
         n.fixed += small_set_bytes(pt.has_mtp, pt.has_ple, attn_slots);
@@ -2644,6 +2673,7 @@ class dev_backend final : public q4::backend {
             n.fixed += 4 * fitq_scratch_floats(hp, Tc_, (int64_t) k0, &pt.di.caps) + 256;
         }
         n.fixed += tc_need(pt.has_head, pt.has_mtp, pt.di).bytes();
+        n.fixed += small_card_ ? pair_layout(pt, rec_bytes, false) + near_bytes(pt, near_pages()) : 0;
         n.fixed += (64ull << 20);
         return n;
     }
@@ -3207,8 +3237,9 @@ class dev_backend final : public q4::backend {
     // ---- placement -----------------------------------------------------------------------------------------------
 
     // The card has no room for what must be on it, even with rows of the output head on the CPU: plan again for a small
-    // card, with short prompt steps (their scratch and logits), a small reserve and the KV pages in RAM. A chunk, a
-    // reserve or a place of the pages that was asked for stands. false: this start cannot (the refusal stands).
+    // card, with short prompt steps (their scratch and logits), the exact attention in batches of a short step's inputs
+    // (its partial sums), a small reserve and the KV pages in RAM. A chunk, a reserve or a place of the pages that was
+    // asked for stands. false: this start cannot (the refusal stands).
     bool small_card_start(const q4_step_options & so, const q4_dev_info & di) {
         q4w_options wo;
         wo.mtp = mtp_;
@@ -3217,6 +3248,7 @@ class dev_backend final : public q4::backend {
             return false;
         }
         small_card_ = true;
+        attn_batch_ = fb_->set_attn_batch(q4_sel_log_rows) ? q4_sel_log_rows : 0;
         if (opt_.n_ubatch == 512 && std::getenv("MAYA_Q4_GPU_UBATCH") == nullptr && Tc_ > k_small_chunk) {
             Tc_ = k_small_chunk;  // (win_cap_ is at most 16; the host's record buffers are only larger than needed)
             builder_.reset(new q4_step_builder(m_, Tc_, false, so, nullptr));
@@ -3820,6 +3852,7 @@ class dev_backend final : public q4::backend {
             pt.f.max_pages      = max_pg_;
             pt.f.n_slots        = n_s_;
             pt.f.attn_slots_max = dev_attn_slots(pt.di);
+            pt.f.attn_batch     = attn_batch_;
             pt.f.il0            = pt.il0;
             pt.f.il1       = pt.il1;
             pt.f.do_embed  = (d == 0);
@@ -3981,7 +4014,7 @@ class dev_backend final : public q4::backend {
                 }
             }
             const std::vector<uint64_t> b_bufs =
-                q4_dev_forward_bufs(m_, Tc_, opt_.n_ctx, pt.has_mtp, pt.has_ple, pt.f.attn_slots_max);
+                q4_dev_forward_bufs(m_, Tc_, opt_.n_ctx, pt.has_mtp, pt.has_ple, pt.f.attn_slots_max, attn_batch_);
             {
                 // (the forty-odd step buffers share allocations: one each would be rounded up to the device
                 // allocator's granule forty times over, which the plan does not count)
@@ -4005,14 +4038,14 @@ class dev_backend final : public q4::backend {
                 if (Tc_ > q4_sel_log_rows && foot > 0) {
                     // short steps get their own small scratch, so the full set is idle between prompt chunks and
                     // can hold experts meanwhile, in blocks of two experts' room
-                    const std::vector<uint64_t> s_bufs = q4_dev_forward_bufs(m_, q4_sel_log_rows, opt_.n_ctx, pt.has_mtp,
-                                                                             pt.has_ple, pt.f.attn_slots_max);
+                    const std::vector<uint64_t> s_bufs = q4_dev_forward_bufs(
+                        m_, q4_sel_log_rows, opt_.n_ctx, pt.has_mtp, pt.has_ple, pt.f.attn_slots_max, attn_batch_);
                     const std::vector<int>      kept   = q4_dev_forward_kept_bufs();
                     // (the rows a verify window writes are not lent: a window longer than a short step runs on the
                     // full set many times a second while tokens are decoded)
                     const std::vector<uint64_t> w_bufs =
                         q4_dev_forward_bufs(m_, std::max<int32_t>(win_cap_, q4_sel_log_rows), opt_.n_ctx, pt.has_mtp,
-                                            pt.has_ple, pt.f.attn_slots_max);
+                                            pt.has_ple, pt.f.attn_slots_max, attn_batch_);
                     std::vector<uint64_t> s_bytes;
                     for (size_t i = 0; i < s_bufs.size(); ++i) {
                         if (std::find(kept.begin(), kept.end(), (int) i) == kept.end()) {
@@ -4471,6 +4504,8 @@ class dev_backend final : public q4::backend {
         split_head_   = false;
         host_head_    = false;
         share_.reset();
+        release_pair();
+        release_near();
         if (tiers_) {
             try {
                 tiers_.reset();
@@ -4720,7 +4755,7 @@ class dev_backend final : public q4::backend {
         }
         const std::vector<uint64_t> need =
             q4_dev_forward_bufs(m_, (int32_t) std::min<int64_t>(T, Tc_), opt_.n_ctx, pt.has_mtp, pt.has_ple,
-                                pt.f.attn_slots_max);
+                                pt.f.attn_slots_max, attn_batch_);
         std::vector<int> ids;
         for (size_t k = 0; k < pt.scratch_blocks.size(); ++k) {
             const size_t i = (size_t) pt.scratch_at[k].first;
@@ -5724,14 +5759,14 @@ class dev_backend final : public q4::backend {
         auto * const           ops = dynamic_cast<q4_dev_moe_share_ops *>(ops_.get());
         const int32_t          k0  = hp.n_expert_used.empty() ? 0 : (int32_t) hp.n_expert_used[0];
         const int              want = share_env(k0);
-        if (!small_card_ || n_dev_ != 1 || ops == nullptr || want == 0 || k0 < 1 || k0 > 8 ||
+        if (!small_card_ || n_dev_ != 1 || ops == nullptr || k0 < 1 || k0 > 8 ||
             (fast_mask_ & q4fast_experts) == 0 ||  // (0 with --repeatable)
             !tiers_ || tiers_->n_ram() == 0 || tiers_->n_vram() + tiers_->n_file() + tiers_->n_unpinned() > 0) {
             return false;
         }
         dev_part &          pt = parts_[0];
         q4_moe_share::sizes z;
-        z.T_max   = q4_sel_log_rows;
+        z.T_max   = std::max(q4_sel_log_rows, Tc_);
         z.k0      = k0;
         z.k_il    = k0;
         z.n_embd  = (int32_t) hp.n_embd;
@@ -5776,6 +5811,10 @@ class dev_backend final : public q4::backend {
                 y.down.push_back(tiers_->expert(D.down_exps.experts, x));
             }
         }
+        pt.f.experts_by_8 = true;  // (whether or not the host helps)
+        if (want == 0) {
+            return false;
+        }
         const std::string all = std::to_string(k0);
         try {
             share_.reset(new q4_moe_share(*ops_, pt.L, z, std::move(layers)));
@@ -5791,10 +5830,163 @@ class dev_backend final : public q4::backend {
             ram_note_ = "all experts are read by the GPU" + how;
             return true;
         }
+        setup_pair();
         ram_note_ = std::to_string(share_->slots()) + " of the " + all +
                     " experts of a token are computed on the CPU, " + std::to_string(share_->pool().size()) +
-                    " threads" + (share_->slots() < k0 ? ", while the GPU reads and computes the others" : "") + how;
+                    " threads" + (share_->slots() < k0 ? ", while the GPU reads and computes the others" : "") +
+                    (share_->slots() < k0 && share_->slots_of(9) == k0 ? ", and all of a prompt's" : "") +
+                    (pair_.on ? ", of which two steps run at a time" : "") + how;
         return true;
+    }
+
+    // ---- KV pages in host memory, read by prompt steps through a copy of a few of them (q4_fwd_near)
+    static int32_t near_pages() {
+        const char * const v = std::getenv("MAYA_Q4_GPU_KV_NEAR");
+        return v == nullptr || *v == 0 ? 4 : std::max(0, std::min(1024, std::atoi(v)));
+    }
+    // of blocks of so many pages: the copy, which has one page more, and its page table; or 0
+    uint64_t near_bytes(const dev_part & pt, int32_t pages) const {
+        const q4::hparams & hp  = m_.hp();
+        uint64_t            nkv = 0;
+        for (const auto * layers : {&attn_layers_, &mtp_layers_}) {
+            for (int32_t il : *layers) {
+                nkv = std::max<uint64_t>(nkv, hp.n_head_kv[(size_t) il]);
+            }
+        }
+        const uint64_t cell = 2 * nkv * q4_kv_row_bytes(pt.kl.kv_type, (int32_t) hp.head_dim);
+        return pages == 0 ? 0 : (uint64_t) (pages + 1) * cell * (uint64_t) pt.kl.page_cells +
+                                    (uint64_t) max_pg_ * sizeof(int32_t);
+    }
+    void setup_near() {
+        dev_part &          pt  = parts_[0];
+        const q4::hparams & hp  = m_.hp();
+        auto * const        ops = dynamic_cast<q4_dev_near_ops *>(ops_.get());
+        const int32_t       n   = near_pages();
+        if (!small_card_ || n == 0 || ops == nullptr || !pt.has_attn || fast_mask_ == 0 || prefill_ == 0 ||
+            pt.kv_ram_bytes == 0 || pt.f.vram_pages != 0 || pt.f.ram_pages != nullptr) {
+            return;
+        }
+        for (const auto * layers : {&attn_layers_, &mtp_layers_}) {
+            for (int32_t il : *layers) {
+                const q4::kv_config & c = pt.kl.formats[(size_t) il];
+                if (c.k != q4::kv_format::f16 || c.v != q4::kv_format::f16 || c.tail != 0 ||
+                    !ops->attn_part_ok(pt.L, pt.kl.kv_type, (int32_t) hp.head_dim, (int32_t) hp.n_head_kv[(size_t) il],
+                                       (int32_t) hp.n_head[(size_t) il])) {
+                    return;
+                }
+            }
+        }
+        std::vector<int32_t> ids((size_t) max_pg_);
+        const uint64_t       bytes = near_bytes(pt, n), tab = bytes - ids.size() * sizeof(int32_t);
+        try {
+            near_ = static_cast<uint8_t *>(ops_->alloc(0, (size_t) bytes, q4_mem::device));
+        } catch (const q4::error &) {
+            return;  // (the attention reads the pages where they lie)
+        }
+        for (size_t i = 0; i < ids.size(); ++i) {
+            ids[i] = (int32_t) i % (n + 1);
+        }
+        ops_->copy(pt.L, near_ + tab, ids.data(), ids.size() * sizeof(int32_t));
+        pt.f.kv_near.pages = near_;
+        pt.f.kv_near.n     = n;
+        pt.f.kv_near.tab   = reinterpret_cast<const int32_t *>(near_ + tab);
+        pt.f.kv_near.host  = static_cast<const uint8_t *>(ops_->mapped_host_base(pt.f.pages));
+        pt.f.kv_near.map   = pages_.get();
+    }
+    void release_near() noexcept {
+        if (near_ != nullptr) {
+            try {
+                ops_->release(0, near_, q4_mem::device);
+            } catch (...) {
+            }
+            near_ = nullptr;
+        }
+    }
+
+    // What the first of two prompt steps at once (run_pair) has of its own on the device: its record, its routing
+    // weights and the buffers q4_dev_forward_pair_bufs() names. The bytes; at: where each of them begins.
+    uint64_t pair_layout(const dev_part & pt, uint64_t rec_bytes, bool rows,
+                         std::vector<uint64_t> * at = nullptr) const {
+        const std::vector<uint64_t> n =
+            q4_dev_forward_bufs(m_, Tc_, opt_.n_ctx, pt.has_mtp, pt.has_ple, dev_attn_slots(pt.di));
+        const uint64_t k0 = m_.hp().n_expert_used.empty() ? 1 : m_.hp().n_expert_used[0];
+        std::vector<uint64_t> bytes = {rec_bytes, (uint64_t) Tc_ * k0 * sizeof(float)};
+        for (int i : q4_dev_forward_pair_bufs(rows)) {
+            bytes.push_back(n[(size_t) i] * sizeof(float));
+        }
+        uint64_t sum = 0;
+        for (uint64_t b : bytes) {
+            if (at != nullptr) {
+                at->push_back(sum);
+            }
+            sum += align_up(b, 256);
+        }
+        return sum;
+    }
+
+    // Two steps of a prompt can run at once where the host computes experts. Without the memory for that they run one
+    // after the other.
+    void setup_pair() {
+        const dev_part & pt   = parts_[0];
+        const int32_t    m    = share_->slots_of(Tc_);
+        const bool       rows = m < share_->k_il();
+        if (Tc_ <= 8 || m == 0 || pt.f.sel_log || pt.f.ring != nullptr) {
+            return;
+        }
+        const uint64_t        rec = builder_->layout().bytes;
+        std::vector<uint64_t> at;
+        const uint64_t        bytes = pair_layout(pt, rec, rows, &at);
+        try {
+            pair_.dev = static_cast<uint8_t *>(ops_->alloc(0, (size_t) bytes, q4_mem::device));
+            pair_.pin = static_cast<uint8_t *>(ops_->alloc(0, (size_t) rec + 16, q4_mem::host_pinned));
+        } catch (const q4::error &) {
+            release_pair();
+            return;
+        }
+        size_t k  = 1;
+        pair_.wts = reinterpret_cast<float *>(pair_.dev + at[k++]);
+        pair_.buf = pt.f.buf;
+        for (int i : q4_dev_forward_pair_bufs(rows)) {
+            pair_.buf[(size_t) i] = reinterpret_cast<float *>(pair_.dev + at[k++]);
+        }
+        pair_.on = true;
+    }
+
+    void release_pair() noexcept {
+        pair_.on = false;
+        for (const auto & b : {std::make_pair(&pair_.dev, q4_mem::device),
+                               std::make_pair(&pair_.pin, q4_mem::host_pinned)}) {
+            if (*b.first != nullptr) {
+                try {
+                    ops_->release(0, *b.first, b.second);
+                } catch (...) {
+                }
+                *b.first = nullptr;
+            }
+        }
+    }
+
+    // two steps of a prompt, the inputs of `b` behind those of `a`: the card computes a layer of one while the host has
+    // the experts of the other (q4_dev_forward_pair)
+    void run_pair(const q4_step & a, const q4_step & b, bool do_argmax) {
+        dev_part & pt = parts_[0];
+        spare_scratch_out(pt, std::max(a.T, b.T));
+        q4_fwd & f   = pair_.f;
+        f            = pt.f;
+        f.rec        = pair_.dev;
+        f.before_ple = nullptr;  // (its record is complete)
+        f.dev_f32    = pair_.wts;
+        f.buf        = pair_.buf;
+        struct scope {
+            int32_t & which;
+            ~scope() { which = 0; }
+        } second{pt.f.which};
+        pt.f.which = 1;
+        share_->begin(a.T, b.T);
+        q4_dev_forward_pair(f, a, pt.f, b);
+        if (do_argmax) {
+            ops_->argmax_rows(pt.L, pt.f.logits, b.n_out, (int32_t) info_.n_vocab, argmax_scratch_, argmax_out_dev_);
+        }
     }
 
     // Sets the part of the routed experts on the host (want of them, or for want < 0 as many as are best) and the
@@ -5887,7 +6079,9 @@ class dev_backend final : public q4::backend {
         const choice best = *std::min_element(c.begin(), c.end(), faster);
         const bool   none = want < 0 && alone < best.s;
         share_->set_threads(best.threads);
-        share_->set_slots(none ? 0 : best.m);
+        // (A prompt's experts all go to the host: it computes the inputs that want the same expert together, for which
+        // the device would read it again each time.)
+        share_->set_slots(none ? 0 : best.m, none ? 0 : want < 0 ? all : best.m);
         char say[128];
         std::snprintf(say, sizeof(say), " (%smeasured: a token's MoE layers take %.1f ms, %.1f %s the CPU)",
                       want < 0 ? "" : "MAYA_Q4_GPU_RAM_EXPERTS; ", (none ? alone : best.s) * 1e3,
@@ -5946,7 +6140,7 @@ class dev_backend final : public q4::backend {
             q4_dev_window_commit(*ops_, pt.L, wc);
         };
         // The host's part of the routed experts: it waits for the step's layers from here on (append ends it).
-        const int32_t shared = pt.f.share != nullptr && st.T <= q4_sel_log_rows ? pt.f.share->slots() : 0;
+        const int32_t shared = pt.f.share != nullptr ? pt.f.share->slots_of(st.T) : 0;
         if (shared > 0) {
             pt.f.share->begin(st.T);
         }
@@ -7113,6 +7307,7 @@ class dev_backend final : public q4::backend {
     std::unique_ptr<q4::thread_pool> head_pool_;           // the CPU's rows of the output head (run_host_head)
     bool                             host_head_  = false;  // the CPU computes the head's last rows (sharded_head_ too)
     bool                             small_card_ = false;  // planned for a card without room (small_card_start)
+    int32_t                          attn_batch_ = 0;      // q4_fwd::attn_batch
     std::unique_ptr<q4_step_builder> builder_;
     std::vector<std::vector<uint8_t>> rec_h_;
     std::vector<uint8_t *>           rec_pin_;
@@ -7132,6 +7327,15 @@ class dev_backend final : public q4::backend {
     std::vector<q4_fwd_lane>         lanes_;       // one per device part (sized once: the parts keep pointers)
     std::unordered_map<const uint32_t *, std::vector<uint32_t>> lane_signs_;
     std::unique_ptr<q4_moe_share>    share_;       // GGUF experts on the host and the device (setup_moe_share)
+    struct {                                       // what two prompt steps at once need (run_pair):
+        bool                 on  = false;
+        uint8_t *            dev = nullptr;  // the first one's own on the device, its record in front
+        uint8_t *            pin = nullptr;  // ... and that on the host
+        float *              wts = nullptr;
+        std::vector<float *> buf;
+        q4_fwd               f;
+    }                                pair_;
+    uint8_t *                        near_ = nullptr;  // the copy of q4_fwd_near (setup_near)
     // experts placed by use (use_step)
     bool                             swap_on_ = false, use_paused_ = false;
     bool                             lend_on_ = false;           // spare VRAM is lent to experts (expert_lend_wanted)

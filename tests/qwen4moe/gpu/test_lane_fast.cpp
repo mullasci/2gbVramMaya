@@ -6,6 +6,7 @@
 //   silu        silu(g) u for a sample of all floats, against q4x_silu
 //   formats     every format the lane takes, as gate and up and as down, at both precisions and at the widths of the
 //               real files; 1 to 8 inputs, 1 to 8 slots, experts asked for twice
+//   largest     every format's largest weights times inputs of the same signs: the largest sums there are
 //   inputs      blocks of the input that are zero, of one size, infinite or not a number, and gates beyond +-80; on a
 //               card also blocks so small that their scale overflows, which only its conversions decide
 //   threads     pools of 1 to 20 threads and none; rows further apart than they are wide: nothing else is written
@@ -28,6 +29,7 @@
 #include "q4_dev_lane_fitq.h"
 #include "q4_exact.h"
 #include "q4_gguf.h"
+#include "q4_quant.h"
 #include "q4_test_util.h"
 
 #include <algorithm>
@@ -309,6 +311,50 @@ Q4T_CASE(formats) {
     }
 }
 
+Q4T_CASE(largest) {
+    if (!have_lane()) {
+        return;
+    }
+    q4t::rng      r(0x3a11);
+    const int32_t E = 512, ff = 256;
+    for (const format & f : formats) {
+        // row o: every byte is o, so that each codebook entry and each sign pattern fills a row
+        layer                              l(r, f, f, E, ff, 1);
+        std::vector<std::pair<float, int>> size;
+        std::vector<float>                 w((size_t) E);
+        const uint64_t                     block = q4::row_bytes(f.type, 256);
+        for (matrices * m : {&l.gate, &l.up}) {
+            for (size_t i = 0; i < m->host.size(); ++i) {
+                const size_t at     = i % (size_t) block;
+                const bool   factor = at < (f.offset ? 4u : 2u);  // 2^-10
+                m->host[i]          = (uint8_t) (!factor ? i / m->rb : at % 2 != 0 ? 0x14 : 0);
+            }
+            m->dev.reset(new q4t::dev_buf<uint8_t>(m->host));
+        }
+        for (int o = 0; o < ff; ++o) {
+            float sum = 0.0f;
+            q4::dequantize_row(f.type, l.gate.at[0] + (uint64_t) o * l.gate.rb, w.data(), E);
+            for (float v : w) {
+                sum += std::fabs(v);
+            }
+            size.push_back({sum, o});
+        }
+        std::sort(size.rbegin(), size.rend());
+        step s(r, l, 8, 1);  // the four largest rows, and the same with the other sign: codes of +-127
+        for (int t = 0; t < 8; ++t) {
+            const int o = size[(size_t) (t / 2)].second;
+            q4::dequantize_row(f.type, l.gate.at[0] + (uint64_t) o * l.gate.rb, w.data(), E);
+            for (int i = 0; i < E; ++i) {
+                s.x[(size_t) (t * s.xs + i)] = (w[(size_t) i] < 0.0f) == (t % 2 == 0) ? -0.01f : 0.01f;
+            }
+        }
+        for (int prec : {1, 2}) {
+            q4t::check_bits(std::string(f.name) + ", the largest sums, precision " + std::to_string(prec),
+                            lane(l, s, prec), card(l, s, prec));
+        }
+    }
+}
+
 Q4T_CASE(inputs) {
     if (!have_lane()) {
         return;
@@ -360,15 +406,18 @@ Q4T_CASE(threads) {
     }
     q4t::rng                 r(0x7f4a7c15);
     const layer              l(r, formats[1], formats[2], 512, 512, 6);
-    const step               s(r, l, 2, 7);
-    const std::vector<float> want = card(l, s, 1);
-    q4t::check_bits("no pool", lane(l, s, 1), want);
-    for (int n : {1, 2, 3, 10, 20}) {
-        q4_lane_pool pool(n);
-        for (int again = 0; again < 20; ++again) {
-            const std::vector<float> got = lane(l, s, 1, &pool);
-            if (again == 0 || std::memcmp(got.data(), want.data(), got.size() * sizeof(float)) != 0) {
-                q4t::check_bits(std::to_string(pool.max_size()) + " threads", got, want);
+    for (int32_t T : {2, 8}) {  // (more than two inputs are rounded by the pool as well)
+        const step               s(r, l, T, 7);
+        const std::vector<float> want = card(l, s, 1);
+        const std::string        what = std::to_string(T) + " inputs, ";
+        q4t::check_bits(what + "no pool", lane(l, s, 1), want);
+        for (int n : {1, 2, 3, 10, 20}) {
+            q4_lane_pool pool(n);
+            for (int again = 0; again < 20; ++again) {
+                const std::vector<float> got = lane(l, s, 1, &pool);
+                if (again == 0 || std::memcmp(got.data(), want.data(), got.size() * sizeof(float)) != 0) {
+                    q4t::check_bits(what + std::to_string(pool.max_size()) + " threads", got, want);
+                }
             }
         }
     }

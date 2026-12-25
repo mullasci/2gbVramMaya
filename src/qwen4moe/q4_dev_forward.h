@@ -59,6 +59,12 @@ class q4_dev_fb {
     // the weight class of the next mm calls (q4fast_*), so that a backend may pick its fast path per class (the
     // precision of the activation codes, a path a class does not have); 0: no class
     virtual void set_fast_class(uint32_t cls) { (void) cls; }
+    // The exact attention takes at most n inputs at a time from now on (n <= q4a_attn_ta), so that q4a_attn::part needs
+    // room for no more. The bits do not depend on it. false: this backend keeps to q4a_attn_ta
+    virtual bool set_attn_batch(int32_t n) {
+        (void) n;
+        return false;
+    }
     // rebuilt shared kernels (MAYA_Q4_GPU_KERNELS2: on for FITQ in auto, off for GGUF in auto, off under --repeatable)
     virtual void     set_kernels2(bool on) { (void) on; }
     virtual uint64_t kernels2_launches() const { return 0; }
@@ -177,6 +183,29 @@ struct q4_fwd_lane {
     }
 };
 
+// KV pages that lie in host memory, read by a prompt step through a copy of a few of them on the device: a block of
+// pages comes over the bus once for all tokens of the step, where the attention would otherwise read it for every four.
+struct q4_fwd_near {
+    uint8_t *           pages = nullptr;  // on the device: room for the K and V rows of one layer in n + 1 pages
+    int32_t             n     = 0;        // the pages of a block; the last page of the block before stays
+    const int32_t *     tab   = nullptr;  // on the device: the page table for them, [max_pages]: i % (n + 1)
+    const uint8_t *     host  = nullptr;  // q4_fwd::pages as the host sees them
+    const q4_kv_pages * map   = nullptr;  // the sequences' pages
+};
+
+// What a device needs for that (dynamic_cast from q4_dev_ops).
+class q4_dev_near_ops {
+  public:
+    virtual ~q4_dev_near_ops() = default;
+    // whether this device has the kernel, for KV rows of this type and width and so many heads
+    virtual bool attn_part_ok(const q4_launch & l, uint32_t kv_type, int32_t hd, int32_t nkv, int32_t nh) = 0;
+    // The attention of a's tokens over the cells [c0, c1), whole pages: one part after the other from cell 0 on, the
+    // last one reaching past every token. a.kv has these pages and the one before them, far has every page. carry:
+    // [T][nh][2] floats that wait in between, like a.out. The bits are those of the attention in one part.
+    virtual void attn_part(const q4_launch & l, const q4a_attn & a, const q4a_kv & far, int32_t c0, int32_t c1,
+                           float * carry) = 0;
+};
+
 struct q4_fwd {
     q4_dev_ops *            ops = nullptr;
     q4_dev_fb *             fb  = nullptr;
@@ -188,6 +217,7 @@ struct q4_fwd {
     q4_launch               L;
     int32_t                 T_cap = 0, n_ctx = 0, max_pages = 0, n_slots = 0;
     int32_t                 attn_slots_max = 0;  // per-device decode attention slots_max (0: default 64; fixed at init)
+    int32_t                 attn_batch = 0;  // the inputs of B_PART (q4_dev_fb::set_attn_batch; 0: q4a_attn_ta)
     int32_t                 il0 = 0, il1 = -1;  // trunk layers [il0, il1) on this device (-1: hp.n_layer)
     bool                    do_embed = true;    // run q4fb_embed from rec into B_RES
     bool                    do_head  = true;    // update last_h, run head logits, run MTP alongside
@@ -219,6 +249,10 @@ struct q4_fwd {
     q4_fwd_lane *           lane  = nullptr;  // RAM-held FITQ experts on the host (or none)
     q4_moe_share *          share = nullptr;  // GGUF experts in RAM computed by the host and the device at the same
                                               // time, in a step the backend opened for it (or none)
+    // A prompt step's routed experts take the fast passes as a decode step's do, eight inputs at a time on the device:
+    // the arithmetic the host has as well, so that no bit depends on `share` there either.
+    bool                    experts_by_8 = false;
+    int32_t                 which = 0;  // which of two steps at once this is (q4_dev_forward_pair), for `share`
     // Placement by use (q4_dev_tiers.h): with sel_log, every MoE layer of a step of at most q4_sel_log_rows inputs
     // copies its expert selection [T][k0] into the device log q4_dev_forward_sel_log() at its planned layer (a copy
     // on the device: the step stays captured and nothing waits). The backend reads the log after the step.
@@ -229,6 +263,7 @@ struct q4_fwd {
     uint8_t *       win = nullptr;        // verify-window snapshots [win_cap - 1] blocks of sl->slot_bytes
     uint8_t *       snap_prev = nullptr;  // optional fused restore-point snapshot at token T-2 (1 block of slot_bytes)
     uint8_t *       pages = nullptr;
+    q4_fwd_near     kv_near;              // prompt steps read `pages`, in host memory, through this copy (or none)
     uint8_t *       dma_host = nullptr;
     const q4_kv_pages * dma_pages = nullptr;
     uint8_t *       clock_base = nullptr;
@@ -259,9 +294,9 @@ struct q4_fwd {
 
 // The scratch the forward needs, in floats per buffer, for a step of up to T_cap inputs (q4_dev_backend.cpp
 // allocates it, in this order, into q4_fwd::buf); mtp: with the MTP block's buffers; with_ple: with PLE buffers;
-// attn_slots: per-device fast decode attention slots_max (0: default 64).
+// attn_slots: per-device fast decode attention slots_max (0: default 64); attn_batch: q4_fwd::attn_batch.
 std::vector<uint64_t> q4_dev_forward_bufs(const q4::model & m, int32_t T_cap, int64_t n_ctx, bool mtp,
-                                          bool with_ple = true, int32_t attn_slots = 0);
+                                          bool with_ple = true, int32_t attn_slots = 0, int32_t attn_batch = 0);
 
 // The selection log of placement by use: [n_layer_all][q4_sel_log_rows][k0] expert ids at the end of dev_i32 (its
 // ints are part of q4_dev_forward_ints). A row a step did not write keeps what the backend filled it with.
@@ -312,6 +347,17 @@ int64_t q4_dev_forward_ints(const q4::model & m, int32_t T_cap, int64_t n_ctx);
 // i paired with the trunk's residual of input i - 1, the first with the slot's last_h before the step). The host
 // header st must be the record's. Throws q4::error.
 void q4_dev_forward_step(q4_fwd & f, const q4_step & st);
+
+// Two steps of a prompt at once, the inputs of `a` and then those of `b`: where one waits for the host's part of a
+// layer's experts (q4_fwd::share), the device runs a layer of the other. The results are those of the two steps one
+// after the other. Both views are of one device and one slot, with more than 8 inputs each; `a` has no output rows.
+// They share their scratch but for the buffers q4_dev_forward_pair_bufs() names and dev_f32: what the others hold is
+// used up before the other step runs.
+void q4_dev_forward_pair(q4_fwd & a, const q4_step & sa, q4_fwd & b, const q4_step & sb);
+
+// The buffers of q4_dev_forward_bufs() that each of the two needs for itself. rows: also where the device computes some
+// of an input's experts itself (q4_moe_share::slots_of() is less than all of them).
+std::vector<int> q4_dev_forward_pair_bufs(bool rows);
 
 // The MoE part of every trunk layer of f, one after the other, each over the same T input rows x (host, [T][n_embd]):
 // nothing but its time is of use. The backend measures with it how to share the routed experts (q4_fwd::share).

@@ -13,6 +13,7 @@
 #include <condition_variable>
 #include <cstring>
 #include <exception>
+#include <functional>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -64,14 +65,15 @@ struct q4_moe_share::impl {
     uint64_t                step = 0;       // under mu: steps begun ...
     bool                    idle = true;    // under mu: ... and the last one is served
     bool                    stop = false;   // under mu
-    int32_t                 T = 0, m = 0;   // under mu: that step's inputs and the host's slots of each
+    int32_t                 T[2] = {0, 0};  // under mu: the inputs of that step, or of two at once ...
+    int32_t                 m[2] = {0, 0};  // ... and the host's slots of each input
     std::exception_ptr      err;            // under mu
     std::atomic<bool>       cancel{false};  // leave the step
 };
 
 q4_moe_share::q4_moe_share(q4_dev_ops & ops, const q4_launch & l, const sizes & z, std::vector<layer> layers) :
     ops_(ops), l_(l), z_(z), layers_(std::move(layers)), p_(new impl) {
-    if (z.T_max < 1 || z.T_max > 8 || z.k_il < 1 || z.k_il > 8 || z.k0 < z.k_il || layers_.empty()) {
+    if (z.T_max < 1 || z.T_max > q4a_moe_share_most || z.k_il < 1 || z.k_il > 8 || z.k0 < z.k_il || layers_.empty()) {
         throw q4::error("q4_dev_moe_share: steps of " + std::to_string(z.T_max) + " inputs of " +
                         std::to_string(z.k_il) + " slots over " + std::to_string(layers_.size()) + " layers");
     }
@@ -97,18 +99,19 @@ q4_moe_share::q4_moe_share(q4_dev_ops & ops, const q4_launch & l, const sizes & 
         }
         index_[(size_t) y.il] = (int32_t) i;
     }
-    seen_.assign(layers_.size(), 0u);
+    seen_.assign(2 * layers_.size(), 0u);
     lane_.reset(new q4_lane_fast(z.n_embd, z.n_ff, z.T_max * z.k_il));
     pool_.reset(new q4_lane_pool(z.threads));
 
     const auto   lines = [](size_t bytes) { return (bytes + k_line - 1) & ~(k_line - 1); };
-    const size_t flags = 2 * layers_.size() * k_line, words = lines((size_t) (z.T_max * z.k0) * 4);
+    const size_t words = lines((size_t) (z.T_max * z.k0) * 4);
     const size_t rows  = lines((size_t) z.T_max * (size_t) z.n_embd * sizeof(float));
-    at_sel_            = flags;
-    at_wts_            = at_sel_ + words;
+    at_bufs_           = 2 * 2 * layers_.size() * k_line;
+    at_wts_            = words;
     at_x_              = at_wts_ + words;
     at_sum_            = at_x_ + rows;
-    const size_t n_host = at_sum_ + rows, at_ones = lines(layers_.size() * sizeof(uint32_t));
+    buf_bytes_        = at_sum_ + rows;
+    const size_t n_host = at_bufs_ + 2 * buf_bytes_, at_ones = lines(2 * layers_.size() * sizeof(uint32_t));
     float        ones[8];
     std::fill(ones, ones + 8, 1.0f);
     try {
@@ -143,8 +146,9 @@ q4_moe_share::~q4_moe_share() {
     }
 }
 
-void q4_moe_share::set_slots(int32_t m) {
-    m_ = std::max(0, std::min(m, z_.k_il));
+void q4_moe_share::set_slots(int32_t decode, int32_t prompt) {
+    m_        = std::max(0, std::min(decode, z_.k_il));
+    m_prompt_ = std::max(0, std::min(prompt, z_.k_il));
 }
 
 void q4_moe_share::set_threads(int32_t n) {
@@ -152,27 +156,80 @@ void q4_moe_share::set_threads(int32_t n) {
     pool_.reset(new q4_lane_pool(n));
 }
 
-int32_t q4_moe_share::slots(int32_t il, int64_t T) const {
-    return il >= 0 && (size_t) il < index_.size() && index_[(size_t) il] >= 0 && T == open_ ? m_ : 0;
+int32_t q4_moe_share::slots(int32_t il, int64_t T, int32_t which) const {
+    return il >= 0 && (size_t) il < index_.size() && index_[(size_t) il] >= 0 && T == open_[which] ? slots_of(T) : 0;
 }
 
-void q4_moe_share::memory(int32_t il, q4a_moe_share & a) const {
-    const size_t i = (size_t) index_.at((size_t) il);
-    a.count        = reinterpret_cast<uint32_t *>(dev_) + i;
-    a.h_ready      = reinterpret_cast<uint32_t *>(host_ + 2 * i * k_line);
-    a.h_done       = reinterpret_cast<const uint32_t *>(host_ + (2 * i + 1) * k_line);
-    a.h_sel        = reinterpret_cast<int32_t *>(host_ + at_sel_);
-    a.h_wts        = reinterpret_cast<float *>(host_ + at_wts_);
-    a.h_x          = reinterpret_cast<float *>(host_ + at_x_);
-    a.h_sum        = reinterpret_cast<const float *>(host_ + at_sum_);
+uint8_t * q4_moe_share::flag(size_t i, int which) const {
+    return host_ + 2 * ((size_t) which * layers_.size() + i) * k_line;
 }
 
-// One buffer serves every layer: the card sends a layer's rows only after it has taken the sums of the layer before.
+void q4_moe_share::memory(int32_t il, int32_t which, q4a_moe_share & a) const {
+    const size_t    i = (size_t) index_.at((size_t) il);
+    uint8_t * const b = buffers(which);
+    a.count           = reinterpret_cast<uint32_t *>(dev_) + (size_t) which * layers_.size() + i;
+    a.h_ready         = reinterpret_cast<uint32_t *>(flag(i, which));
+    a.h_done          = reinterpret_cast<const uint32_t *>(flag(i, which) + k_line);
+    a.h_sel           = reinterpret_cast<int32_t *>(b);
+    a.h_wts           = reinterpret_cast<float *>(b + at_wts_);
+    a.h_x             = reinterpret_cast<float *>(b + at_x_);
+    a.h_sum           = reinterpret_cast<const float *>(b + at_sum_);
+}
+
+// Layer i of a step: waits for the card's rows, computes, answers. One buffer serves every layer of a step: the card
+// sends a layer's rows only after it has taken the sums of the layer before.
+void q4_moe_share::serve_layer(size_t i, int which, int32_t T, int32_t m) {
+    impl &                p     = *p_;
+    const uint8_t * const ready = flag(i, which);
+    uint32_t &            seen  = seen_[(size_t) which * layers_.size() + i];
+    uint32_t              n     = flag_load(ready);
+    while (n == seen && !p.cancel.load(std::memory_order_relaxed)) {
+        relax();
+        n = flag_load(ready);
+    }
+    if (n == seen) {
+        return;  // (cancelled)
+    }
+    const auto            t0 = std::chrono::steady_clock::now();
+    const layer &         y  = layers_[i];
+    const uint8_t * const b  = buffers(which);
+    q4_lane_fast_layer    h;
+    h.gu_type   = y.gu_type;
+    h.down_type = y.down_type;
+    h.n_embd    = z_.n_embd;
+    h.n_ff      = z_.n_ff;
+    h.n_expert  = (int32_t) y.gate.size();
+    h.gate      = y.gate.data();
+    h.up        = y.up.data();
+    h.down      = y.down.data();
+    q4_lane_fast_step s;
+    s.T   = T;
+    s.k   = m;
+    s.x   = reinterpret_cast<const float *>(b + at_x_);
+    s.xs  = z_.n_embd;
+    s.sel = reinterpret_cast<const int32_t *>(b);
+    s.ls  = z_.k0;
+    s.wts = reinterpret_cast<const float *>(b + at_wts_);
+    s.lw  = z_.k0;
+    s.y   = reinterpret_cast<float *>(buffers(which) + at_sum_);
+    s.ys  = z_.n_embd;
+    try {
+        lane_->run(h, z_.prec, s, pool_.get());
+    } catch (...) {  // the card is answered all the same: it waits, and the step's rows are given up (end)
+        std::lock_guard<std::mutex> lk(p.mu);
+        p.err = p.err ? p.err : std::current_exception();
+    }
+    seen = n;
+    flag_store(flag(i, which) + k_line, n);
+    seconds_ += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    ++served_;
+}
+
 void q4_moe_share::serve() {
     impl &   p    = *p_;
     uint64_t done = 0;
     for (;;) {
-        int32_t T, m;
+        int32_t T[2], m[2];
         {
             std::unique_lock<std::mutex> lk(p.mu);
             p.cv.wait(lk, [&] { return p.stop || p.step != done; });
@@ -180,55 +237,18 @@ void q4_moe_share::serve() {
                 return;
             }
             done = p.step;
-            T    = p.T;
-            m    = p.m;
+            std::copy(p.T, p.T + 2, T);
+            std::copy(p.m, p.m + 2, m);
         }
-        std::exception_ptr err;
-        for (size_t i = 0; i < layers_.size() && !p.cancel.load(std::memory_order_relaxed); ++i) {
-            const uint8_t * const ready = host_ + 2 * i * k_line;
-            uint32_t              n     = flag_load(ready);
-            while (n == seen_[i] && !p.cancel.load(std::memory_order_relaxed)) {
-                relax();
-                n = flag_load(ready);
+        for (size_t i = 0; i < layers_.size(); ++i) {
+            for (int which = 0; which < 2; ++which) {
+                if (T[which] > 0 && !p.cancel.load(std::memory_order_relaxed)) {
+                    serve_layer(i, which, T[which], m[which]);
+                }
             }
-            if (n == seen_[i]) {
-                break;  // (cancelled)
-            }
-            const auto         t0 = std::chrono::steady_clock::now();
-            const layer &      y  = layers_[i];
-            q4_lane_fast_layer h;
-            h.gu_type   = y.gu_type;
-            h.down_type = y.down_type;
-            h.n_embd    = z_.n_embd;
-            h.n_ff      = z_.n_ff;
-            h.n_expert  = (int32_t) y.gate.size();
-            h.gate      = y.gate.data();
-            h.up        = y.up.data();
-            h.down      = y.down.data();
-            q4_lane_fast_step s;
-            s.T   = T;
-            s.k   = m;
-            s.x   = reinterpret_cast<const float *>(host_ + at_x_);
-            s.xs  = z_.n_embd;
-            s.sel = reinterpret_cast<const int32_t *>(host_ + at_sel_);
-            s.ls  = z_.k0;
-            s.wts = reinterpret_cast<const float *>(host_ + at_wts_);
-            s.lw  = z_.k0;
-            s.y   = reinterpret_cast<float *>(host_ + at_sum_);
-            s.ys  = z_.n_embd;
-            try {
-                lane_->run(h, z_.prec, s, pool_.get());
-            } catch (...) {  // the card is answered all the same: it waits, and the step's rows are given up (end)
-                err = err ? err : std::current_exception();
-            }
-            seen_[i] = n;
-            flag_store(host_ + (2 * i + 1) * k_line, n);
-            seconds_ += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-            ++served_;
         }
         {
             std::lock_guard<std::mutex> lk(p.mu);
-            p.err  = err;
             p.idle = true;
         }
         p.cv.notify_all();
@@ -260,19 +280,21 @@ void q4_moe_share::wait_idle() {
     ops_.event_free(ev);
 }
 
-void q4_moe_share::begin(int32_t T) {
+void q4_moe_share::begin(int32_t T, int32_t T2) {
     end();
-    if (m_ == 0) {
+    const int32_t t[2] = {T, T2}, m[2] = {slots_of(T), T2 > 0 ? slots_of(T2) : 0};
+    if (m[0] == 0 && m[1] == 0) {
         return;
     }
-    if (T < 1 || T > z_.T_max) {
-        throw q4::error("q4_dev_moe_share: a step of " + std::to_string(T) + " inputs");
+    if (T < 1 || T > z_.T_max || T2 < 0 || T2 > z_.T_max || m[0] == 0 || (T2 > 0 && m[1] == 0)) {
+        throw q4::error("q4_dev_moe_share: a step of " + std::to_string(T) + " and " + std::to_string(T2) + " inputs");
     }
-    open_ = T;
+    std::copy(t, t + 2, open_);
     {
         std::lock_guard<std::mutex> lk(p_->mu);
-        p_->T    = T;
-        p_->m    = m_;
+        std::copy(t, t + 2, p_->T);
+        std::copy(m, m + 2, p_->m);
+        p_->err  = nullptr;
         p_->idle = false;
         ++p_->step;
     }
@@ -281,7 +303,7 @@ void q4_moe_share::begin(int32_t T) {
 
 void q4_moe_share::end() {
     wait_idle();
-    open_ = 0;
+    open_[0] = open_[1] = 0;
     std::exception_ptr e;
     {
         std::lock_guard<std::mutex> lk(p_->mu);
@@ -293,7 +315,7 @@ void q4_moe_share::end() {
 }
 
 void q4_moe_share::abort() noexcept {
-    open_ = 0;
+    open_[0] = open_[1] = 0;
     {
         std::lock_guard<std::mutex> lk(p_->mu);
         if (p_->idle) {
@@ -306,19 +328,24 @@ void q4_moe_share::abort() noexcept {
         std::unique_lock<std::mutex> lk(p_->mu);
         p_->cv.wait(lk, [&] { return p_->idle; });
     }
+    const auto every = [&](const std::function<void(uint8_t *, uint32_t &)> & fn) {  // (the card's flag, the count)
+        for (int which = 0; which < 2; ++which) {
+            for (size_t i = 0; i < layers_.size(); ++i) {
+                fn(flag(i, which), seen_[(size_t) which * layers_.size() + i]);
+            }
+        }
+    };
     // A layer sent after the host left is one count ahead: with that number there its join does not wait. (Nor does the
     // join of a layer the host has answered, which may not have read that yet: any number from its own on will do.)
-    for (size_t i = 0; i < layers_.size(); ++i) {
-        flag_store(host_ + (2 * i + 1) * k_line, seen_[i] + 1);
-    }
+    every([](uint8_t * f, uint32_t & seen) { flag_store(f + k_line, seen + 1); });
     try {
         ops_.sync(l_);
     } catch (...) {
     }
-    for (size_t i = 0; i < layers_.size(); ++i) {
-        seen_[i] = flag_load(host_ + 2 * i * k_line);
-        flag_store(host_ + (2 * i + 1) * k_line, seen_[i]);
-    }
+    every([](uint8_t * f, uint32_t & seen) {
+        seen = flag_load(f);
+        flag_store(f + k_line, seen);
+    });
     std::lock_guard<std::mutex> lk(p_->mu);
     p_->err = nullptr;
     p_->cancel.store(false);

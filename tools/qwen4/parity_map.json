@@ -304,7 +304,8 @@
     "key:kv_streaming",
     "key:kv_host_gb",
     "setting:HY4_KV_MORE",
-    "setting:HY4_KV_GROW"
+    "setting:HY4_KV_GROW",
+    "setting:MAYA_Q4_GPU_KV_NEAR"
    ],
    "status": "planned: GPU backend (G12), 3A (KV streaming for long context); --kv-streaming and --kv-resident are accepted and ignored on the CPU path (q4_main.cpp)",
    "cuda": "shared code; the CUDA backend is not built yet (4.1-4.6)",

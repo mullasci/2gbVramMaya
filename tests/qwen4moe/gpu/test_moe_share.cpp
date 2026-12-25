@@ -2,15 +2,16 @@
 //
 // test_moe_share.cpp - a layer's routed experts computed by the host and the card at the same time
 // (q4_dev_moe_share.h, gpu/q4k_moe_share.h):
-//   kernels    send and join against the sum written out here, for 1 to 8 inputs and every share of the host; the
+//   kernels    send and join against the sum written out here, for 1 to 33 inputs and every share of the host; the
 //              card waits as long as the host takes; nothing beside the rows is written; what the launchers refuse
 //   shared     q4_moe_share over three layers: whatever the host's share, the output is the one of all slots summed on
-//              one side (q4_lane_fast, which test_lane_fast holds to the card's passes), step after step
+//              one side (q4_lane_fast, which test_lane_fast holds to the card's passes), step after step, and for two
+//              steps at once
 //   failures   an expert id out of range, a device that fails and a layer that is missing are thrown at the end of
 //              their step, and a step given up half-way lets go the kernel that waits; the next step is right each time
 //   models     small models on a card without room for the usual start: the same rows, tokens and drafts with none, a
-//              part and all of a token's experts on the host, in steps of 1 to 8 inputs; which starts share and which
-//              do not
+//              part and all of a token's experts on the host, in prompt steps of up to 32 inputs, two at a time where
+//              the host helps, and steps of 1 to 8; which starts share and which do not
 //
 // Emulation only: gpu_real/q4_real_moe_share.cu runs the kernels on a card. Run from the repository root.
 
@@ -56,7 +57,7 @@ Q4T_CASE(kernels) {
     };
     flag_line ready, done;
     uint32_t  count = 0;
-    for (int32_t T : {1, 3, 8}) {
+    for (int32_t T : {1, 3, 8, 33}) {
         for (int32_t m : {1, 5, 8}) {
             const int32_t       k0 = 9, k = 8, ldx = E + 4, ldh = E + 8, ldo = E + 12;
             q4t::dev_buf<float> cur(q4t::normal_vec(r, (size_t) (T * ldx))), wts(q4t::normal_vec(r, (size_t) (T * k0)));
@@ -157,7 +158,7 @@ Q4T_CASE(kernels) {
     Q4T_CHECK(q4a_moe_share_why(good).empty(), "good arguments refused: %s", q4a_moe_share_why(good).c_str());
     const std::pair<const char *, void (*)(q4a_moe_share &)> bad[] = {
         {"no inputs", [](q4a_moe_share & a) { a.T = 0; }},
-        {"9 inputs", [](q4a_moe_share & a) { a.T = 9; }},
+        {"too many inputs", [](q4a_moe_share & a) { a.T = q4a_moe_share_most + 1; }},
         {"rows of 18 values", [](q4a_moe_share & a) { a.n_embd = 18; }},
         {"nothing for the host", [](q4a_moe_share & a) { a.m = 0; }},
         {"more than all", [](q4a_moe_share & a) { a.m = 9; }},
@@ -185,15 +186,20 @@ Q4T_CASE(kernels) {
 
 // Three layers of six experts, and what a step over them gives: `out` per layer.
 struct world {
-    static constexpr int32_t E = 256, ff = 256, ne = 6, k = 8, k0 = 8, n_layer = 3;
+    static constexpr int32_t E = 256, ff = 256, ne = 6, k = 8, k0 = 8, n_layer = 3, most = 21;  // (inputs of a step)
     std::unique_ptr<q4_dev_ops>             ops;
     std::vector<std::vector<uint8_t>>       store;
     std::vector<q4_moe_share::layer>        layers;
     std::vector<q4t::dev_buf<float>>        cur, wts, rows, sh, out;
     std::vector<q4t::dev_buf<int32_t>>      sel;
 
-    explicit world(q4t::rng & r) : ops(q4::make_gpu_dev_ops(q4::gpu_backend_options())) {
-        for (int32_t i = 0; i < n_layer; ++i) {
+    // `same`: the layers of another one, with inputs and outputs of its own
+    explicit world(q4t::rng & r, const world * same = nullptr) :
+        ops(q4::make_gpu_dev_ops(q4::gpu_backend_options())) {
+        if (same != nullptr) {
+            layers = same->layers;
+        }
+        for (int32_t i = 0; i < (same == nullptr ? n_layer : 0); ++i) {
             q4_moe_share::layer y;
             y.il        = 2 * i + 1;  // (planned layers need not follow each other)
             y.gu_type   = i == 1 ? q4::T_IQ2_S : q4::T_IQ2_XS;
@@ -218,9 +224,9 @@ struct world {
         }
         for (int32_t i = 0; i < n_layer; ++i) {
             for (auto * v : {&cur, &wts, &rows, &sh, &out}) {
-                v->emplace_back((size_t) (8 * k * E));
+                v->emplace_back((size_t) (most * k * E));
             }
-            sel.emplace_back((size_t) (8 * k0));
+            sel.emplace_back((size_t) (most * k0));
         }
     }
     void inputs(q4t::rng & r) {
@@ -235,7 +241,7 @@ struct world {
     }
     q4_moe_share::sizes sizes() const {
         q4_moe_share::sizes z;
-        z.T_max = 8, z.k0 = k0, z.k_il = k, z.n_embd = E, z.n_ff = ff, z.prec = 1, z.threads = 3;
+        z.T_max = most, z.k0 = k0, z.k_il = k, z.n_embd = E, z.n_ff = ff, z.prec = 1, z.threads = 3;
         return z;
     }
     // one slot after the other, or all of them, with the lane alone
@@ -251,22 +257,26 @@ struct world {
         s.wts = weighted ? wts[(size_t) i].p + j0 : one.data(), s.lw = k0, s.y = y, s.ys = ys;
         f.run(h, 1, s, nullptr);
     }
-    q4a_moe_share args(const q4_moe_share & s, int32_t i, int32_t T) const {
+    q4a_moe_share args(const q4_moe_share & s, int32_t i, int32_t T, int32_t which = 0) const {
         q4a_moe_share a{};
-        s.memory(layers[(size_t) i].il, a);
-        a.T = T, a.n_embd = E, a.k0 = k0, a.k_il = k, a.m = s.slots(layers[(size_t) i].il, T);
+        s.memory(layers[(size_t) i].il, which, a);
+        a.T = T, a.n_embd = E, a.k0 = k0, a.k_il = k, a.m = s.slots(layers[(size_t) i].il, T, which);
         a.sel = sel[(size_t) i].p, a.wts = wts[(size_t) i].p, a.cur = cur[(size_t) i].p, a.ldx = E;
         a.rows = rows[(size_t) i].p, a.sh = sh[(size_t) i].p, a.ldh = E, a.out = out[(size_t) i].p, a.ldo = E;
         return a;
     }
-    void card(const q4_moe_share & s, int32_t i, int32_t T) const {  // what the forward queues for a layer
-        const q4a_moe_share a = args(s, i, T);
+    // what the forward queues for a layer: up to where the card waits for the host, and that
+    void card_first(const q4_moe_share & s, int32_t i, int32_t T, int32_t which) const {
+        const q4a_moe_share a = args(s, i, T, which);
         q4g_moe_share_send((q4g_stream_t) 0, a);
         const int32_t own = k - a.m;
         for (int32_t j = 0; j < own; ++j) {
             lane(i, T, a.m + j, 1, false, const_cast<float *>(a.rows) + j * E, own * E);
         }
-        q4g_moe_share_join((q4g_stream_t) 0, a);
+    }
+    void card(const q4_moe_share & s, int32_t i, int32_t T) const {
+        card_first(s, i, T, 0);
+        q4g_moe_share_join((q4g_stream_t) 0, args(s, i, T));
     }
     bool right(int32_t T, const std::string & what) const {
         bool ok = true;
@@ -324,9 +334,10 @@ Q4T_CASE(shared) {
     world &      w = const_cast<world &>(w0);
     q4_moe_share s(*w.ops, L, w.sizes(), w.layers);
     Q4T_CHECK(s.slots(1, 1) == 0, "slots of a layer without an open step");
-    for (int32_t m : {0, 1, 4, 7, 8, 3}) {
-        s.set_slots(m);
-        for (int32_t T : {1, 2, 8}) {
+    for (int32_t m0 : {0, 1, 4, 7, 8, 3}) {
+        s.set_slots(m0, 8 - m0);  // (a prompt's steps have a share of their own)
+        for (int32_t T : {1, 2, 8, 9, world::most}) {
+            const int32_t m = T > 8 ? 8 - m0 : m0;
             w.inputs(r);
             s.begin(T);
             Q4T_CHECK(s.slots(1, T) == m && s.slots(2, T) == 0 && s.slots(99, T) == 0 && s.slots(-1, T) == 0 &&
@@ -343,8 +354,51 @@ Q4T_CASE(shared) {
             }
         }
     }
-    Q4T_CHECK(s.served() == 5 * 3 * world::n_layer && s.seconds() > 0.0, "%llu layers served",
+    Q4T_CHECK(s.served() == 5 * 5 * world::n_layer && s.seconds() > 0.0, "%llu layers served",
               (unsigned long long) s.served());
+    // two steps at once: the card is in the next layer of one before the other's is joined, as in q4_dev_forward_pair
+    world               w1(r, &w);
+    const world * const h[2] = {&w, &w1};
+    uint64_t            n    = 0;
+    for (int32_t m0 : {8, 3, 8}) {
+        s.set_slots(m0);
+        for (const auto & t : {std::make_pair(9, 9), std::make_pair(world::most, 10), std::make_pair(1, 2)}) {
+            const int32_t T[2] = {t.first, t.second};
+            w.inputs(r);
+            w1.inputs(r);
+            s.begin(T[0], T[1]);
+            Q4T_CHECK(s.slots(1, T[0], 0) == m0 && s.slots(1, T[1], 1) == m0 && s.slots(1, T[1] + 1, 1) == 0,
+                      "m %d, T %d and %d: the layers' slots", m0, T[0], T[1]);
+            for (int32_t i = 0; i <= world::n_layer; ++i) {
+                for (int32_t which = 0; which < 2; ++which) {
+                    if (i > 0) {
+                        q4g_moe_share_join((q4g_stream_t) 0, h[which]->args(s, i - 1, T[which], which));
+                    }
+                    if (i < world::n_layer) {
+                        h[which]->card_first(s, i, T[which], which);
+                    }
+                }
+            }
+            s.end();
+            Q4T_CHECK(s.slots(1, T[0], 0) == 0 && s.slots(1, T[1], 1) == 0, "steps of %d and %d: open after their end",
+                      T[0], T[1]);
+            for (int32_t which = 0; which < 2; ++which) {
+                const std::string what = std::to_string(m0) + " of 8 slots on the host, step " + std::to_string(which);
+                h[which]->right(T[which], what + " of " + std::to_string(T[0]) + " + " + std::to_string(T[1]) + " inputs");
+            }
+            ++n;
+        }
+    }
+    Q4T_CHECK(s.served() == (5 * 5 + 2 * n) * world::n_layer, "%llu layers served, %llu steps two at a time",
+              (unsigned long long) s.served(), (unsigned long long) n);
+    w.inputs(r);  // (one step after them)
+    s.begin(2);
+    Q4T_CHECK(s.slots(1, 2, 1) == 0, "a second step where there is one");
+    for (int32_t i = 0; i < world::n_layer; ++i) {
+        w.card(s, i, 2);
+    }
+    s.end();
+    w.right(2, "a step after two at once");
 }
 
 Q4T_CASE(failures) {
@@ -410,6 +464,57 @@ Q4T_CASE(failures) {
     good_step("after the card was let go");
     s.abort();  // (no step is open)
     good_step("after an abort of nothing");
+    // two steps at once, given up after the first one's first layer (the host waits for the second's) and in the second
+    // layer of both, sent but not joined
+    world               w1(r, &w);
+    const world * const h[2] = {&w, &w1};
+    for (int sent : {1, 4}) {
+        w.inputs(r);
+        w1.inputs(r);
+        s.begin(2, 1);
+        for (int i = 0; i < sent; ++i) {
+            const int32_t which = i % 2, layer = i / 2;
+            if (layer > 0) {
+                q4g_moe_share_join((q4g_stream_t) 0, h[which]->args(s, layer - 1, 2 - which, which));
+            }
+            h[which]->card_first(s, layer, 2 - which, which);
+        }
+        s.abort();
+        Q4T_CHECK(s.slots(1, 2, 0) == 0 && s.slots(1, 1, 1) == 0, "two steps given up: still open");
+        good_step("after two steps given up");
+    }
+    // ... and while the card waits for a layer of the second one, which the host does not reach
+    w.inputs(r);
+    w1.inputs(r);
+    s.begin(2, 1);
+    w.card_first(s, 0, 2, 0);
+    const q4a_moe_share c2 = w1.args(s, 2, 1, 1);
+    through                = false;
+    std::thread card2([&] {
+        q4g_moe_share_send((q4g_stream_t) 0, c2);
+        q4g_moe_share_join((q4g_stream_t) 0, c2);
+        through = true;
+    });
+    while (__atomic_load_n(c2.h_ready, __ATOMIC_ACQUIRE) == __atomic_load_n(c2.h_done, __ATOMIC_ACQUIRE)) {
+        std::this_thread::yield();
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    Q4T_CHECK(!through.load(), "the card did not wait for the host in the second step");
+    s.abort();
+    card2.join();
+    good_step("after the card was let go in the second step");
+    for (const auto & t : {std::make_pair(0, 1), std::make_pair(world::most + 1, 1), std::make_pair(1, world::most + 1),
+                           std::make_pair(1, -1)}) {
+        bool threw = false;
+        try {
+            s.begin(t.first, t.second);
+        } catch (const q4::error &) {
+            threw = true;
+        }
+        Q4T_CHECK(threw, "a step of %d and %d inputs: accepted", t.first, t.second);
+        s.abort();
+    }
+    good_step("after steps that were refused");
     // the device fails after the first layer: it will never send the second, for which the host waits
     {
         failing_ops  ops;
@@ -463,8 +568,8 @@ Q4T_CASE(failures) {
         Q4T_CHECK(threw, "%s: accepted", what);
     };
     refused("no layers", z, {});
-    z.T_max = 9;
-    refused("steps of 9 inputs", z, w.layers);
+    z.T_max = q4a_moe_share_most + 1;
+    refused("steps of too many inputs", z, w.layers);
     z      = w.sizes();
     z.prec = 0;
     refused("no precision", z, w.layers);
@@ -488,11 +593,13 @@ int32_t top(const float * r, int64_t V) {
     return (int32_t) (std::max_element(r, r + V) - r);
 }
 
-// a prompt longer than a shared step, single tokens, then windows of 3 and 8 inputs, then single tokens again
+// a prompt of which every row is asked for, single tokens, windows of 3 and 8 inputs, single tokens again, then prompts
+// of which only the last row is: steps of 64 and 26 at once, and, up to a restore point and after it, 64 and then 6 (too
+// few for two at once) and 11
 text talk(q4::backend & b, int64_t V) {
     text          o;
     const int32_t s = b.seq_new();
-    auto append = [&](const std::vector<int32_t> & t, bool all) {
+    auto append = [&](const std::vector<int32_t> & t, bool all, int64_t snap = 0) {
         q4::seq_input in;
         in.n      = (int64_t) t.size();
         in.tokens = t.data();
@@ -500,12 +607,17 @@ text talk(q4::backend & b, int64_t V) {
         std::vector<float> r;
         ao.logits     = all ? q4::logits_mode::all : q4::logits_mode::last;
         ao.logits_out = &r;
-        b.append(s, in, ao);
+        if (snap > 0) {
+            ao.snap_at = {b.seq_len(s) + snap};
+        }
+        for (const q4::restore_point & x : b.append(s, in, ao).snaps) {
+            b.rp_free(x.id);
+        }
         o.rows.insert(o.rows.end(), r.begin(), r.end());
         return top(r.data() + r.size() - (size_t) V, V);
     };
     std::vector<int32_t> p;
-    for (int i = 0; i < 9; ++i) {
+    for (int i = 0; i < 41; ++i) {
         p.push_back((int32_t) ((i * 7919 + 13) % V));
     }
     int32_t t = append(p, true);
@@ -521,6 +633,19 @@ text talk(q4::backend & b, int64_t V) {
     for (int k = 0; k < 2; ++k) {
         o.toks.push_back(t);
         t = append({t}, false);
+    }
+    p.resize(11, t);
+    o.toks.push_back(append(p, true));
+    for (const std::pair<int, int> & n : {std::make_pair(90, 0), {81, 70}}) {
+        p.clear();
+        for (int i = 0; i < n.first; ++i) {
+            p.push_back((int32_t) ((i * 104729 + 5 * n.first + t) % V));
+        }
+        t = append(p, false, n.second);
+        for (int k = 0; k < 2; ++k) {
+            o.toks.push_back(t);
+            t = append({t}, false);
+        }
     }
     b.seq_free(s);
     return o;

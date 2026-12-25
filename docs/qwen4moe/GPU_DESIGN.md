@@ -298,7 +298,8 @@ trunk without logits, 0.22 GFLOP and 46 MB per input.
   and `h` (34 KB). A restore point costs the same 66.2 MB.
 - Scratch, per device, fixed at creation (3.2): 0.21 GB at `n_ubatch` 512 and `n_ctx` 128K: activations 109 MB (the
   widest layer's temporaries, 208 KiB per input for a GDN layer), attention partials 34 MB and indexer scores 4.2 MB
-  (both for 32-token sub-batches, 4.8.7), logits 64 MB (at most 64 rows of V floats per step, 3.9).
+  (both for 32-token sub-batches, 4.8.7), logits 64 MB (at most 64 rows of V floats per step, 3.9). The start of a
+  small card (6.2) takes the exact attention in sub-batches of 8 (`q4_dev_fb::set_attn_batch`): 8.5 MB of partials.
 - Not on the device: the PLE table (4.10), read through the host row cache (512 MiB by default).
 - So: V100 32 GB holds everything (MTP included) plus about 6 sequences of 64K with MTP (1.52 GB of KV, the state and
   one restore point each); B580 12 GB holds the 1.36 GB of non-expert weights (the embedding on the host), one 32K
@@ -903,7 +904,7 @@ Routed experts, decode (T ≤ 8):
     (`q4_lane_matrix_rows`) while the card computes its own (`run_host_head`). Both sides use the canonical arithmetic
     of 5.3, with and without `--repeatable`, so the logits do not depend on the split. Automatic: only where
     `q4_mem_plan` would refuse the start, and as few rows as that takes; when that is not enough (`q4_no_room`) the
-    start is planned once more for a small card (`small_card_start`: steps of 32 inputs, 64 MiB left free, KV pages in
+    start is planned once more for a small card (`small_card_start`: steps of 64 inputs, 64 MiB left free, KV pages in
     RAM; what was asked for stands). A start that had room before is planned as before.
     The full list of switches: `docs/qwen4moe/SWITCHES.md`.
 
@@ -1026,6 +1027,11 @@ entries per token, one per slot.
   (`gpu/q4k_attn_near.h`), with the same bits. That one can take the cells in parts, one after the other, with the
   running sums in `out` and a small array in between. The tiles of 16 are the same as in one go, also where a token has
   picked its cells (a context of more than `top_k`): a tile that reaches into the next part is left to that.
+  - With the KV pages in host memory (the small card's start, 6.2) every work-group of `q4k_attn_p4_pf` fetches them over
+    the bus again. So a step copies the pages of a layer to the device, a block of four at a time (`q4_fwd_near`,
+    `MAYA_Q4_GPU_KV_NEAR`), and `q4k_attn_near` takes each block as a part. For the first cells of a tile that begins in
+    the block before, the copy keeps the last page of that block; those that lie further back are read from the pages
+    themselves.
   - `q4k_attn_near` has a work-group of 64 threads for a token and KV head. Where tokens have picked their cells there
     is no tile for four of them to share, and the 256 threads of `q4k_attn_p4_pf` then have one head a warp. Here a warp
     has four heads, so a value loaded from LDS serves four products; the rows stay FP16 in LDS, which makes room for
@@ -1512,8 +1518,8 @@ Q4X_HD float q4x_roundf(float x);    // C roundf (half away from zero): t = trun
   layer).
 - On an integrated GPU (sun) everything is device-visible: one tier.
 - **Shared with the host** (`q4_dev_moe_share.h`; GGUF, the start of a card without room for the usual one, which holds
-  no routed expert). In a step of up to 8 inputs the host computes every input's first m slots from where they lie,
-  while the device computes the others and the shared expert. The host uses the arithmetic of the fast passes
+  no routed expert). In a decode step the host computes every input's first m slots from where they lie, while the
+  device computes the others and the shared expert. The host uses the arithmetic of the fast passes
   (`q4_dev_lane_fast.h`: the codes of `q4k_quantf` and the integer products of `q4k_moevf_body`, with AVX2), and the
   slots are added in slot order: the host's partial sum first, then the device's down rows, each with its fma. So the
   bits do not depend on m, and are those of the device alone.
@@ -1529,6 +1535,17 @@ Q4X_HD float q4x_roundf(float x);    // C roundf (half away from zero): t = trun
   - m and the number of the host's threads (one a physical core, or all the CPU has but one) are measured at every
     start, in about a second: the MoE part of all layers with 0 to all of an input's slots on the host.
     `MAYA_Q4_GPU_RAM_EXPERTS` sets m.
+  - **Prompt steps** (T > 8) of such a start take the fast passes as well, eight inputs a launch
+    (`q4_fwd::experts_by_8`), whether or not the host helps. If it does, it computes all their slots: it multiplies up
+    to eight inputs that want the same expert at once and unpacks the weights once for them, where the device would read
+    the expert over the bus again for each.
+  - **Two steps at once** (`q4_dev_forward_pair`): with the host's help, two prompt steps run at the same time. A layer
+    is queued in two parts, up to the launches of its experts and from the join on, and the second part of one step comes
+    behind the first part of the other. So the device computes a layer of one step while the host has the experts of the
+    other. The queue still runs in order, the first step is ahead in every layer, and the bits are those of the two steps
+    one after the other. Both use the same scratch but for what lives from the first part of a layer to the second: the
+    streams, the injection and the shared expert's rows (`q4_dev_forward_pair_bufs`; 41 KB a token), a step record and
+    the routing weights.
 
 ### 6.3 Graphs
 

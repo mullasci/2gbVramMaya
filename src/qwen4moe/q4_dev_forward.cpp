@@ -747,7 +747,8 @@ struct runner {
             const uint64_t bytes = (stride(false) + stride(true)) * (end - first);
             // Only the live step's prefix is ours. Unused scratch may hold lent experts.
             const uint64_t att = uint64_t(st.T) * d.nq_max * sizeof(float);
-            const uint64_t part = uint64_t(std::min(st.T, q4a_attn_ta)) * (d.nq_max / hd) *
+            const uint64_t part = uint64_t(std::min(st.T, f.attn_batch > 0 ? f.attn_batch : q4a_attn_ta)) *
+                                  (d.nq_max / hd) *
                                   std::max(f.attn_slots_max, q4a_attn_slots) * (hd + 2) * sizeof(float);
             if (bytes > std::max(att, part)) throw error("KV DMA: insufficient attention scratch");
             p.dma_k = reinterpret_cast<uint8_t *>(B(bytes <= att ? B_ATT : B_PART));
@@ -828,7 +829,11 @@ struct runner {
         a.part       = B(B_PART);
         a.out     = B(B_ATT);
         a.pregate = nullptr;
-        f.ops->attn(f.L, a);
+        if (f.kv_near.pages != nullptr && L.qsa && T > 8 && prefill_on(f) && f.fast != 0) {
+            attn_near(a);
+        } else {
+            f.ops->attn(f.L, a);
+        }
         if (fuse_hc_comb && L.wo.type == q4::T_FITQ && L.wo.fitq_rot_out == 128) {
             q4a_mm a    = mka(L.wo, B(B_ATT), nq, T, B(B_RES), d.D);
             a.epi       = q4_epi_hc_combine;
@@ -841,6 +846,40 @@ struct runner {
         }
         mmc(q4fast_attn, L.wo, B(B_ATT), nq, T, B(B_BLK), d.E);
         return false;
+    }
+
+    // attention over KV pages in host memory: block by block, each copied to the device and added to the running sums
+    void attn_near(const q4a_attn & a) {
+        const q4_fwd_near & w     = f.kv_near;
+        const q4a_kv &      kv    = a.kv;
+        const int32_t       pc    = kv.page_cells, cells = st.n0 + (int32_t) T, pages = (cells + pc - 1) / pc;
+        const uint64_t      row   = (uint64_t) kv.nkv * q4a_kv_row_bytes(kv.kv_type, kv.hd);  // a cell's K, or its V
+        const uint64_t      plane = row * (uint64_t) pc;
+        q4_dev_near_ops &   ops   = dynamic_cast<q4_dev_near_ops &>(*f.ops);
+        q4a_attn            p     = a;
+        p.kv.pages                = w.pages;
+        p.kv.page_tab             = w.tab - (int64_t) st.slot * kv.max_pages;
+        p.kv.page_bytes           = 2 * plane;
+        p.kv.k_off                = 0;
+        p.kv.v_off                = plane;
+        for (int32_t p0 = 0; p0 < pages; p0 += w.n) {
+            for (int32_t i = p0; i < std::min(p0 + w.n, pages); ++i) {
+                const int32_t page = w.map->page(st.slot, (int64_t) i * pc);
+                if (page < 0) {
+                    throw error("GPU backend: a cell without a KV page");
+                }
+                const uint64_t        used = row * (uint64_t) std::min(pc, cells - i * pc);
+                uint8_t * const       to   = w.pages + (uint64_t) (i % (w.n + 1)) * p.kv.page_bytes;
+                const uint8_t * const from = w.host + (uint64_t) page * kv.page_bytes;
+                if (used == plane && kv.v_off == kv.k_off + plane) {
+                    f.ops->copy(f.L, to, from + kv.k_off, (size_t) (2 * plane));
+                } else {
+                    f.ops->copy(f.L, to, from + kv.k_off, (size_t) used);
+                    f.ops->copy(f.L, to + plane, from + kv.v_off, (size_t) used);
+                }
+            }
+            ops.attn_part(f.L, p, kv, p0 * pc, (p0 + w.n) * pc, B(B_PART));
+        }
     }
 
     // ---- MoE (q4_ref.cpp ffn_layer), on the device (G7): the router (softmax, groups, top-k, renormalisation, the
@@ -922,9 +961,13 @@ struct runner {
         e.k_il     = (int32_t) k_il;
         e.wts      = f.dev_f32;
         e.lwt      = (int32_t) k0;
+        const bool has_drive = f.tiers != nullptr && f.tiers->has_drive();
+        const bool pf        = q4_dev_forward_moe_batched(T, prefill_on(f), has_drive, e.down);
+        // a prompt step whose experts take the fast passes, eight inputs at a time
+        const bool by8 = !pf && T > 8 && f.experts_by_8 && (f.fast & q4fast_experts) != 0;
         // the routed experts: the fast passes keep the gate and the up rows in act side by side (2 * n_ff), then
         // q4_elem_swiglu folds them (q4g_backend.cu); the canonical kernels use the same stride
-        const bool fexp = (f.fast & q4fast_experts) != 0 && T <= 8;
+        const bool fexp = (f.fast & q4fast_experts) != 0 && (T <= 8 || by8);
         e.act      = fexp ? B(B_GU) : B(B_ACT);
         e.lda      = (int32_t) (fexp ? 2 * nff : nff);
         e.lane     = B(B_DOWN);  // (read only for an expert outside VRAM; every expert is resident here)
@@ -936,8 +979,6 @@ struct runner {
         e.n_ff     = (int32_t) nff;
         e.n_embd   = (int32_t) d.E;
         e.n_expert = (int32_t) ne;
-        const bool has_drive = f.tiers != nullptr && f.tiers->has_drive();
-        const bool pf        = q4_dev_forward_moe_batched(T, prefill_on(f), has_drive, e.down);
         const bool will_lane = !pf && f.lane != nullptr && f.lane->on && T <= f.lane->t_max && f.tiers != nullptr &&
                                !f.tiers->has_drive() && (f.tiers->profile_out.empty() || f.sel_log) &&
                                (f.fast & q4fast_experts) != 0 && e.gate_up.type == q4::T_FITQ &&
@@ -983,7 +1024,7 @@ struct runner {
         const int32_t ntile = pf ? q4a_moe_tile_cap((int32_t) T, (int32_t) k_il, (int32_t) ne) : 0;
         int32_t       n_lane = 0;  // slots of this layer the host computes (q4_fwd_lane)
         // ... or the first of every input's slots, while the device computes the others (q4_moe_share)
-        const int32_t n_host = pf || f.share == nullptr ? 0 : f.share->slots(il, T);
+        const int32_t n_host = pf || (T > 8 && !by8) || f.share == nullptr ? 0 : f.share->slots(il, T, f.which);
         bool          pf_gu_bf16 = false;
         int32_t * const counts     = f.dev_i32 + (int64_t) f.T_cap * (k0 + d.n_top_max + 1);
         int32_t * const tiles      = counts + ne;
@@ -1047,7 +1088,9 @@ struct runner {
             if (n_host > 0) {
                 share_begin(il, e, n_host);
             } else {
-                f.ops->moe_up(f.L, e);
+                for (int64_t t = 0, n = by8 ? 8 : T; t < T; t += n) {
+                    f.ops->moe_up(f.L, inputs_of(e, t, std::min(n, T - t)));
+                }
             }
         }
         if (sh) {
@@ -1098,7 +1141,12 @@ struct runner {
             a.ldh           = (int32_t) d.E;
             a.out           = B(B_BLK);
             a.ldo           = (int32_t) d.E;
-            share_ops()->moe_share_join(f.L, a);
+            if (paired) {
+                join    = a;
+                joining = true;
+            } else {
+                share_ops()->moe_share_join(f.L, a);
+            }
             return false;
         }
         if (pf) {
@@ -1177,9 +1225,25 @@ struct runner {
                     return true;
                 }
             }
-            f.ops->moe_down(f.L, e);
+            for (int64_t t = 0, n = by8 ? 8 : T; t < T; t += n) {
+                f.ops->moe_down(f.L, inputs_of(e, t, std::min(n, T - t)));
+            }
         }
         return false;
+    }
+
+    // inputs t .. t + n - 1 of a step's routed experts, as a launch of their own
+    static q4a_moe inputs_of(const q4a_moe & e, int64_t t, int64_t n) {
+        q4a_moe u = e;
+        u.T       = (int32_t) n;
+        u.cur += t * e.ldx;
+        u.sel += t * e.lsel;
+        u.wts += t * e.lwt;
+        u.act += t * e.k0 * e.lda;
+        u.lane += t * e.k0 * e.ldlane;
+        u.sh += t * e.ldh;
+        u.out += t * e.ldo;
+        return u;
     }
 
     // ---- a layer's experts shared with the host (q4_dev_moe_share.h)
@@ -1187,7 +1251,7 @@ struct runner {
 
     q4a_moe_share share_args(int il, const q4a_moe & e, int32_t m) const {
         q4a_moe_share a{};
-        f.share->memory(il, a);
+        f.share->memory(il, f.which, a);
         a.T      = e.T;
         a.n_embd = e.n_embd;
         a.k0     = e.k0;
@@ -1206,7 +1270,8 @@ struct runner {
     void share_begin(int il, const q4a_moe & e, int32_t m) {
         q4_dev_moe_share_ops * const ops = share_ops();
         const int32_t                own = e.k_il - m;
-        if (ops == nullptr || e.lsel != e.k0 || e.lwt != e.k0 || ops->moe_codes(f.L, e) != f.share->prec()) {
+        if (ops == nullptr || e.lsel != e.k0 || e.lwt != e.k0 ||
+            ops->moe_codes(f.L, inputs_of(e, 0, 1)) != f.share->prec()) {
             throw error("GPU backend: layer " + std::to_string(il) + "'s experts cannot be shared with the host");
         }
         q4a_moe_share a = share_args(il, e, m);
@@ -1217,11 +1282,13 @@ struct runner {
         if (own == 0) {
             return;
         }
-        q4a_moe u = e;
-        u.sel     = e.sel + m;
-        u.act     = e.act + (int64_t) m * e.lda;
-        u.k_il    = own;
-        f.ops->moe_up(f.L, u);
+        for (int64_t t = 0; t < T; t += 8) {  // (the fast passes take up to eight inputs)
+            q4a_moe u = inputs_of(e, t, std::min<int64_t>(8, T - t));
+            u.sel += m;
+            u.act += (int64_t) m * e.lda;
+            u.k_il = own;
+            f.ops->moe_up(f.L, u);
+        }
         for (int64_t t = 0; t < T; ++t) {
             q4a_moe w = e;
             w.T       = own;
@@ -1346,35 +1413,62 @@ struct runner {
         ln->s_up += std::chrono::duration<double>(std::chrono::steady_clock::now() - t1).count();
     }
 
+    // ---- the step: start(), every layer in two parts, finish(). The second part of a layer begins with the sum of its
+    // experts, for which the device may wait for the host: of two steps at once, the other one runs in between
+    // (q4_dev_forward_pair).
+    uint32_t      l0 = 0, l1 = 0;       // the layers
+    bool          hip_fuse_hc   = false;
+    bool          pre_normed    = false;  // the next mixer's norm is done
+    bool          moe_comb      = false;  // ... of the layer between its two parts: what moe() said
+    bool          did_next_norm = false;
+    bool          paired        = false;  // moe() leaves the sum with the host's part to layer_rest()
+    bool          joining       = false;  // ... which is to queue `join`
+    q4a_moe_share join{};
+
+    // what a step sets for all its launches
+    struct modes {
+        q4_dev_fb * fb;
+        explicit modes(const q4_fwd & f, const q4_step & st) : fb(f.fb) {
+            // the prompt-sized GEMMs' fast bodies (4.3): the batched prompt switch, like the MoE's (4.7), and never in
+            // a repeatable run (--repeatable keeps the canonical path), so MAYA_Q4_GPU_PREFILL=0 restores the
+            // canonical arithmetic at a prompt and --repeatable cannot be turned non-canonical by that switch
+            fb->set_prompt_fast(prefill_on(f) && f.fast != 0);
+            // Verify-window norms run the same fast norm as T = 1 decode in one launch (never under --repeatable).
+            fb->set_verify_window((st.flags & q4_step_window) != 0 && f.fast != 0);
+            fb->set_kernels2(f.kernels2 && f.fast != 0);
+        }
+        ~modes() {
+            fb->set_verify_window(false);
+            fb->set_kernels2(false);
+        }
+        modes(const modes &)             = delete;
+        modes & operator=(const modes &) = delete;
+    };
+
     void run() {
-        const q4w_views & V = f.plan->dev;
-        // the prompt-sized GEMMs' fast bodies (4.3): the batched prompt switch, like the MoE's (4.7), and never in a
-        // repeatable run (--repeatable keeps the canonical path), so MAYA_Q4_GPU_PREFILL=0 restores the canonical
-        // arithmetic at a prompt and --repeatable cannot be turned non-canonical by that switch
-        f.fb->set_prompt_fast(prefill_on(f) && f.fast != 0);
-        // Verify-window norms run the same fast norm as T = 1 decode in one launch (never under --repeatable).
-        struct win_guard {
-            q4_dev_fb * fb;
-            explicit win_guard(q4_dev_fb * p, bool on, bool k2) : fb(p) {
-                fb->set_verify_window(on);
-                fb->set_kernels2(k2);
-            }
-            ~win_guard() {
-                fb->set_verify_window(false);
-                fb->set_kernels2(false);
-            }
-        } wg(f.fb, (st.flags & q4_step_window) != 0 && f.fast != 0, f.kernels2 && f.fast != 0);
-        capturing         = f.ablate && q4::ablate_capture_on();
-        cap_res           = capturing && q4::ablate_capture_res();
-        const uint32_t l0 = (uint32_t) std::max<int32_t>(0, f.il0);
-        const uint32_t l1 = f.il1 < 0 ? hp.n_layer : (uint32_t) std::min<int32_t>((int32_t) hp.n_layer, f.il1);
-        const bool hip_fuse_hc =
-            (f.kernels2 && T <= 8 && d.hc == 4 && d.E == 2048 &&
-             (f.fast & q4fast_hc) != 0 && (f.fast & q4fast_attn) != 0 &&
-             (f.fast & q4fast_experts) != 0 && !f.ablate && !capturing && f.tap_layers.empty() &&
-             q4_dev_hc_dec_fused_ok(*f.ops, f.L));
-        if (try_run_lane_graphs(V, l0, l1, hip_fuse_hc)) {
+        const modes m(f, st);
+        if (!start()) {
             return;
+        }
+        for (uint32_t il = l0; il < l1; ++il) {
+            layer_first(il);
+            layer_rest(il);
+        }
+        finish();
+    }
+
+    // Up to the first layer. false: the whole step was run by the lane's graphs.
+    bool start() {
+        const q4w_views & V = f.plan->dev;
+        capturing           = f.ablate && q4::ablate_capture_on();
+        cap_res             = capturing && q4::ablate_capture_res();
+        l0                  = (uint32_t) std::max<int32_t>(0, f.il0);
+        l1          = f.il1 < 0 ? hp.n_layer : (uint32_t) std::min<int32_t>((int32_t) hp.n_layer, f.il1);
+        hip_fuse_hc = (f.kernels2 && T <= 8 && d.hc == 4 && d.E == 2048 && (f.fast & q4fast_hc) != 0 &&
+                       (f.fast & q4fast_attn) != 0 && (f.fast & q4fast_experts) != 0 && !f.ablate && !capturing &&
+                       f.tap_layers.empty() && q4_dev_hc_dec_fused_ok(*f.ops, f.L));
+        if (try_run_lane_graphs(V, l0, l1, hip_fuse_hc)) {
+            return false;
         }
         if (f.do_embed) {
             if ((st.flags & (q4_step_embd | q4_step_tok_rows)) == 0) {
@@ -1398,77 +1492,93 @@ struct runner {
         if (f.cell_pos != nullptr) {
             cell_pos();
         }
-        bool pre_normed = false;
-        for (uint32_t il = l0; il < l1; ++il) {
-            const q4w_layer & L = V.layers[il];
+        return true;
+    }
+
+    // Layer il up to the launches of its experts.
+    void layer_first(uint32_t il) {
+        const q4w_views & V = f.plan->dev;
+        const q4w_layer & L = V.layers[il];
+        for (size_t k = 0; k < f.tap_layers.size(); ++k) {
+            if (!f.tap_mixed && f.tap_layers[k] == (int32_t) il) {
+                q4a_fb tp = fb0(q4fb_tap);
+                tp.n      = (int32_t) d.E;
+                tp.a      = B(B_RES);
+                tp.y      = f.tap_rows[k];
+                tp.alpha  = 1.0f / (float) d.hc;
+                f.fb->fb(f.L, tp);
+            }
+        }
+        if (L.ple) {
+            if (f.before_ple) {
+                f.before_ple();
+            }
+            ple(L);
+        }
+        ablate_res();  // (capture, res mode: the residual the attention mixer reads)
+        hc_mix(B(B_RES), T, L.hc_attn_norm, L.hc_attn_down, L.hc_attn_up, L.hc_attn_inj, L.hc_attn_di,
+               L.hc_attn_n_lo, B(B_CUR), B(B_INJ), pre_normed);
+        if (f.tap_mixed) {
             for (size_t k = 0; k < f.tap_layers.size(); ++k) {
-                if (!f.tap_mixed && f.tap_layers[k] == (int32_t) il) {
-                    q4a_fb tp = fb0(q4fb_tap);
-                    tp.n      = (int32_t) d.E;
-                    tp.a      = B(B_RES);
-                    tp.y      = f.tap_rows[k];
-                    tp.alpha  = 1.0f / (float) d.hc;
-                    f.fb->fb(f.L, tp);
-                }
-            }
-            if (L.ple) {
-                if (f.before_ple) {
-                    f.before_ple();
-                }
-                ple(L);
-            }
-            ablate_res();  // (capture, res mode: the residual the attention mixer reads)
-            hc_mix(B(B_RES), T, L.hc_attn_norm, L.hc_attn_down, L.hc_attn_up, L.hc_attn_inj, L.hc_attn_di,
-                   L.hc_attn_n_lo, B(B_CUR), B(B_INJ), pre_normed);
-            if (f.tap_mixed) {
-                for (size_t k = 0; k < f.tap_layers.size(); ++k) {
-                    if (f.tap_layers[k] == (int32_t) il) {
-                        f.ops->copy(f.L, f.tap_rows[k], B(B_CUR), (size_t) (T * d.E) * sizeof(float));
-                    }
-                }
-            }
-            pre_normed = false;
-            const bool attn_comb = L.recr ? gdn((int) il, L, hip_fuse_hc) : attn((int) il, L, false, hip_fuse_hc);
-            ablate_write(il);  // the attention / GDN write, before it joins the streams
-            if (!attn_comb) {
-                hc_combine_norm(L.hc_ffn_norm);
-            }
-            ablate_res();      // (capture, res mode: the residual the FFN mixer reads)
-            hc_mix(B(B_RES), T, L.hc_ffn_norm, L.hc_ffn_down, L.hc_ffn_up, L.hc_ffn_inj, L.hc_ffn_di,
-                   L.hc_ffn_n_lo, B(B_CUR), B(B_INJ), !attn_comb);
-            bool can_fuse_next_norm = (!hip_fuse_hc && !f.ablate && !capturing && (il + 1 < l1) &&
-                                       !V.layers[il + 1].ple && T <= 8 && d.hc == 4 && d.E == 2048);
-            if (can_fuse_next_norm) {
-                for (size_t k = 0; k < f.tap_layers.size(); ++k) {
-                    if (f.tap_layers[k] == (int32_t) (il + 1)) {
-                        can_fuse_next_norm = false;
-                    }
-                }
-            }
-            bool       did_next_norm = false;
-            const bool moe_comb      = moe((int) il, L, hip_fuse_hc,
-                                           can_fuse_next_norm ? &V.layers[il + 1].hc_attn_norm : nullptr,
-                                           &did_next_norm);
-            ablate_write(il);  // the MoE write
-            if (did_next_norm) {
-                pre_normed = true;
-            } else if (!moe_comb) {
-                bool fuse_next = (il + 1 < l1) && !V.layers[il + 1].ple;
-                if (fuse_next) {
-                    for (size_t k = 0; k < f.tap_layers.size(); ++k) {
-                        if (f.tap_layers[k] == (int32_t) (il + 1)) {
-                            fuse_next = false;
-                        }
-                    }
-                }
-                if (fuse_next) {
-                    hc_combine_norm(V.layers[il + 1].hc_attn_norm);
-                    pre_normed = true;
-                } else {
-                    hc_combine();
+                if (f.tap_layers[k] == (int32_t) il) {
+                    f.ops->copy(f.L, f.tap_rows[k], B(B_CUR), (size_t) (T * d.E) * sizeof(float));
                 }
             }
         }
+        pre_normed = false;
+        const bool attn_comb = L.recr ? gdn((int) il, L, hip_fuse_hc) : attn((int) il, L, false, hip_fuse_hc);
+        ablate_write(il);  // the attention / GDN write, before it joins the streams
+        if (!attn_comb) {
+            hc_combine_norm(L.hc_ffn_norm);
+        }
+        ablate_res();      // (capture, res mode: the residual the FFN mixer reads)
+        hc_mix(B(B_RES), T, L.hc_ffn_norm, L.hc_ffn_down, L.hc_ffn_up, L.hc_ffn_inj, L.hc_ffn_di,
+               L.hc_ffn_n_lo, B(B_CUR), B(B_INJ), !attn_comb);
+        bool can_fuse_next_norm = (!hip_fuse_hc && !f.ablate && !capturing && (il + 1 < l1) &&
+                                   !V.layers[il + 1].ple && T <= 8 && d.hc == 4 && d.E == 2048);
+        if (can_fuse_next_norm) {
+            for (size_t k = 0; k < f.tap_layers.size(); ++k) {
+                if (f.tap_layers[k] == (int32_t) (il + 1)) {
+                    can_fuse_next_norm = false;
+                }
+            }
+        }
+        did_next_norm = false;
+        moe_comb      = moe((int) il, L, hip_fuse_hc, can_fuse_next_norm ? &V.layers[il + 1].hc_attn_norm : nullptr,
+                            &did_next_norm);
+    }
+
+    // The rest of layer il: the sum of its experts, and that into the streams.
+    void layer_rest(uint32_t il) {
+        const q4w_views & V = f.plan->dev;
+        if (joining) {
+            joining = false;
+            share_ops()->moe_share_join(f.L, join);
+        }
+        ablate_write(il);  // the MoE write
+        if (did_next_norm) {
+            pre_normed = true;
+        } else if (!moe_comb) {
+            bool fuse_next = (il + 1 < l1) && !V.layers[il + 1].ple;
+            if (fuse_next) {
+                for (size_t k = 0; k < f.tap_layers.size(); ++k) {
+                    if (f.tap_layers[k] == (int32_t) (il + 1)) {
+                        fuse_next = false;
+                    }
+                }
+            }
+            if (fuse_next) {
+                hc_combine_norm(V.layers[il + 1].hc_attn_norm);
+                pre_normed = true;
+            } else {
+                hc_combine();
+            }
+        }
+    }
+
+    // After the last layer: the slot's last row, the output head and the MTP block.
+    void finish() {
+        const q4w_views & V = f.plan->dev;
         if (!f.do_head) {
             return;
         }
@@ -2001,7 +2111,7 @@ bool q4_dev_forward_tables_batched(const q4::model & m) {
 }
 
 std::vector<uint64_t> q4_dev_forward_bufs(const q4::model & m, int32_t T_cap, int64_t n_ctx, bool mtp,
-                                          bool with_ple, int32_t attn_slots) {
+                                          bool with_ple, int32_t attn_slots, int32_t attn_batch) {
     const dims    d = dims_of(m, T_cap, n_ctx);
     const int64_t T = T_cap, S = T * std::max<int64_t>(d.k0, 1);
     std::vector<uint64_t> n((size_t) B_N, 1);
@@ -2021,9 +2131,10 @@ std::vector<uint64_t> q4_dev_forward_bufs(const q4::model & m, int32_t T_cap, in
     set(B_QI, T * d.ih * d.idim);
     set(B_GATE, T * d.nq_max);
     const int64_t Ta    = std::min<int64_t>(T, q4a_attn_ta);  // the attention's sub-batch
+    const int64_t Tp    = attn_batch > 0 ? std::min<int64_t>(T, attn_batch) : Ta;
     const int64_t slots = std::max<int64_t>(q4a_attn_slots, attn_slots);
     set(B_SCORE, Ta * d.npad);
-    set(B_PART, Ta * (d.nq_max / std::max<int64_t>(d.hd, 1)) * slots * (d.hd + 2));
+    set(B_PART, Tp * (d.nq_max / std::max<int64_t>(d.hd, 1)) * slots * (d.hd + 2));
     set(B_QKVZ, T * (d.cd + d.vd));
     set(B_BA, T * 2 * d.Hv);
     set(B_X, T * d.cd);
@@ -2192,6 +2303,47 @@ void q4_dev_forward_moe_probe(q4_fwd & f, const q4_step & st, const float * x) {
     const int32_t l1 = f.il1 < 0 ? (int32_t) f.m->hp().n_layer : f.il1;
     for (int32_t il = f.il0; il < l1; ++il) {
         r.moe(il, f.plan->dev.layers[(size_t) il]);
+    }
+}
+
+std::vector<int> q4_dev_forward_pair_bufs(bool rows) {
+    // The streams; and from the first part of a layer to the second, how the block's output joins them, the shared
+    // expert's rows and those of the device's own slots.
+    std::vector<int> own = {B_RES, B_INJ, B_SH};
+    if (rows) {
+        own.push_back(B_DOWN);
+    }
+    return own;
+}
+
+void q4_dev_forward_pair(q4_fwd & a, const q4_step & sa, q4_fwd & b, const q4_step & sb) {
+    runner r[2] = {{a, sa, a.m->hp(), dims_of(*a.m, a.T_cap, a.n_ctx), sa.T, false, false, {}},
+                   {b, sb, b.m->hp(), dims_of(*b.m, b.T_cap, b.n_ctx), sb.T, false, false, {}}};
+    for (runner & x : r) {
+        if ((int) x.f.buf.size() != B_N || x.T <= 8 || x.T > x.f.T_cap || x.f.share == nullptr || x.f.ablate ||
+            x.f.sel_log || x.f.ring != nullptr || !x.f.tap_layers.empty() || (&x == r && x.st.n_out > 0)) {
+            throw q4::error("GPU backend: two steps that cannot run at once");
+        }
+        x.paired = true;
+    }
+    const runner::modes m(a, sa);
+    for (runner & x : r) {
+        if (!x.start()) {
+            throw q4::error("GPU backend: two steps that cannot run at once");
+        }
+    }
+    // a layer of one step, up to where it waits for the host, then the same of the other
+    for (uint32_t il = r[0].l0; il < r[0].l1; ++il) {
+        for (runner & x : r) {
+            if (il > x.l0) {
+                x.layer_rest(il - 1);
+            }
+            x.layer_first(il);
+        }
+    }
+    for (runner & x : r) {
+        x.layer_rest(x.l1 - 1);
+        x.finish();
     }
 }
 
