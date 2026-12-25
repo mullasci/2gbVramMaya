@@ -45,6 +45,8 @@
 #include "q4k_hc.h"
 #include "q4k_head.h"
 #include "q4k_hc_tile.h"
+#include "q4k_gemm_wide.h"
+#include "q4k_hc_wide.h"
 #include "q4k_hcfast.h"
 #include "q4k_moe.h"
 #include "q4k_moe_ram.h"
@@ -525,6 +527,7 @@ class q4g_ops final : public q4g_ops_base,
             q4g_moevf_check();
             q4g_moef_check();
             q4g_moe_share_check();
+            q4g_gemm_wide_check();
             q4g_norm_check();
             q4g_elem_check();
             q4g_gdn_check();
@@ -948,7 +951,7 @@ class q4g_ops final : public q4g_ops_base,
                 }
             } else
             if (!ok || (gemm_k == 0 && a.T < gemm_mma_min_)) {
-                q4g_gemm(s, a);
+                canonical_gemm(l, a);
             } else if (gemm_k == 2) {
                 q4g_gemm_f16(s, a);
             } else {
@@ -2057,7 +2060,12 @@ class q4g_ops final : public q4g_ops_base,
             return;
         }
 #endif
-        if (is_pascal(l.dev) && q4g_hc_up_mix_tile_supported(a.mix)) {  // the canonical bits, faster
+        // the canonical bits, faster: for a prompt, then for any number of tokens
+        if (is_pascal(l.dev) && a.mix.T > 8 && q4g_hc_up_mix_wide_supported(a.mix)) {
+            q4g_hc_up_mix_wide(s, a.mix);
+            return;
+        }
+        if (is_pascal(l.dev) && q4g_hc_up_mix_tile_supported(a.mix)) {
             q4g_hc_up_mix_tile(s, a.mix);
             return;
         }
@@ -3225,6 +3233,15 @@ class q4g_ops final : public q4g_ops_base,
     bool is_pascal(int dev) const {
         const int cc = gpu_caps(dev).cc;  // (0 off CUDA)
         return cc >= 60 && cc < 70;
+    }
+    // The canonical GEMM: on Pascal the kernel with 8-byte loads where it takes the launch (gpu/q4k_gemm_wide.h). The
+    // bits are the same; the choice rests on tests/qwen4moe/gpu_real/q4_real_gemm_wide.cu.
+    void canonical_gemm(const q4_launch & l, const q4a_mm & a) const {
+        if (is_pascal(l.dev) && q4g_gemm_wide_supported(a)) {
+            q4g_gemm_wide(st(l), a);
+        } else {
+            q4g_gemm(st(l), a);
+        }
     }
     // The tiled body of the exact GEMV (gpu/q4g_gemvx.cu), which gives the generic body's bits. Pascal's
     // multiprocessors have the shared memory for it as well (compute capability 6.1 and 6.2; 6.0 has 64 KB).

@@ -77,6 +77,7 @@
 #    include "gpu/q4g_pf_tc.cu"
 #    include "gpu/q4g_attn_pf.cu"
 #    include "gpu/q4g_gemm.cu"
+#    include "gpu/q4g_gemm_wide.cu"
 #    include "gpu/q4g_gemvf.cu"
 #    include "gpu/q4g_gemvp.cu"
 #    include "gpu/q4g_gemv.cu"

@@ -693,6 +693,13 @@ struct q4a_mm {
   segments (the chain order does not change). About 25 % of FP32 peak (LDS-bound).
 - Class B against `q4k_gemv` column by column (a token's result does not depend on T or on its place in the batch),
   so P(1e-6) against `matmul` follows.
+- `q4k_gemm_wide<NT = 128, TYPE>` (`gpu/q4k_gemm_wide.h`): the same bits for Q5_K, Q6_K, Q8_0, BF16 and F32 rows of
+  whole rounds of 512 values, for a device that is held up by loads of single bytes and by conversions (Pascal;
+  `q4g_backend.cu`, `canonical_gemm`). Tile 24 rows × 8 columns, grid `(⌈n_out/24⌉, ⌈T/8⌉)`; a thread has one lane of
+  three rows. It reads the weights eight bytes at a time, makes a code a float with one operation on bits and an exact
+  subtraction, and stages a round of the 8 columns in 16 KB of LDS, laid out so that the 16 lanes read neighbouring
+  places. Four or five work-groups share a multiprocessor, so that one works while another waits for its loads: that
+  leaves a thread 128 or 96 registers, and what does not fit them costs more than anything else here.
 - Fast paths (repeatable off), F(2e-3) with F16 inputs, F(1e-2) with BF16 or int8:
   - NVIDIA: sm_70 WMMA 16×16×16 F16 → F32 (the V100s, the only NVIDIA cards on hand); sm_80+ `mma.sync` m16n8k16
     F16/BF16; sm_89/sm_120 FP8 later. `gpu/q4k_mma_nv.h`.
@@ -769,6 +776,10 @@ hc_mix (`q4_ref.cpp:748`), per sub-block (attention, FFN, head):
    it lies, a byte or two at a time; the tiled one stages the rows and the low-rank inputs in LDS, decodes a row once for
    its 8 tokens and computes one sigmoid a thread. B against `q4c_hc_up_mix` (`gpu/test_hc.cpp` `mix_tile`) and, on a
    device, against the canonical body (`gpu_real/q4_real_hc_tile.cu`, which prints the time of both).
+   For a prompt (T > 8) of Q6_K, Q8_0 or BF16 rows: `q4k_hc_up_mix_wide<NT = 128>` (`gpu/q4k_hc_wide.h`), 32 elements of 8
+   tokens, grid `(E/32, ⌈T/8⌉)`, with the 8-byte loads of 4.3's `q4k_gemm_wide`. Eight threads have an element and two
+   lanes each, the two that `q4_sum16` adds first; the exchanges after that also deal out the tokens, so each halves the
+   work of the next, and every thread ends with one token's gate. The same bars (`mix_wide`) and the same device test.
 - `q4k_hc_combine`: `w = sigmoid(inject[t][s])·2`, `res = blk·w + res`, mul then add (`hc_combine`, `:827-837`).
   Grid over `T·D/256`. Elementwise: B against the reference except the sigmoid, U(2).
 - Bars: `hc_mixed`, `hc_inject`, `hc_combine` dumps N(1e-6) against the reference and against the oracle; B only
@@ -1010,6 +1021,18 @@ entries per token, one per slot.
   `q4c_attn` for every NS (tests with 1, 33, 64, 65, 200 and 2048 chunks). Then `mm(wo)` (`:1451`).
 - Fast prefill: query tiles of 16 tokens sharing the union of their pools, MMA for `QKᵀ` and `PV`, online softmax;
   F(2e-3).
+- Prefill on Pascal: `q4k_attn_p4_pf` (`gpu/q4k_attn_p4.h`), work-groups of four tokens that stream the K and V rows, 16
+  cells at a time, through LDS; for FP16 rows of a QSA layer in the device's memory `q4k_attn_near`
+  (`gpu/q4k_attn_near.h`), with the same bits. That one can take the cells in parts, one after the other, with the
+  running sums in `out` and a small array in between. The tiles of 16 are the same as in one go, also where a token has
+  picked its cells (a context of more than `top_k`): a tile that reaches into the next part is left to that.
+  - `q4k_attn_near` has a work-group of 64 threads for a token and KV head. Where tokens have picked their cells there
+    is no tile for four of them to share, and the 256 threads of `q4k_attn_p4_pf` then have one head a warp. Here a warp
+    has four heads, so a value loaded from LDS serves four products; the rows stay FP16 in LDS, which makes room for
+    seven work-groups a core; and 32 sums over a warp take 31 shuffles. 64 inputs, 7,064 cells: 6.0 ms with the copies,
+    where `q4k_attn_p4_pf` takes 50.2 ms over the bus, and took 18.3 ms by blocks.
+  - `gpu_real/q4_real_attn_near.cu` holds the blocks to `q4k_attn_p4_pf`'s bits on a card, and both to the attention
+    written out for the host; the emulation has no Pascal kernels.
 - Spec: `build_attn_qsa` (`qwen4exp.cpp:959-1016`) gives `build_attn_mha` (`graph.cpp:3197`) the selection in
   place of the causal mask and `n_sel` kept entries; `kq_scale = 1/sqrt(hd)` unless the file sets
   `attention.scale` (`qwen4exp.cpp:1072`); `softmax(kq·scale + mask)` (`graph.cpp:3339`, `ops.cpp:6003-6039`:
@@ -1622,11 +1645,11 @@ on random A35-shaped layers before freezing them (4.0). Order: G0 → G1, G2
 | G1 Context and step | `q4_dev.h`, `q4_dev_step.h/.cpp`, `q4_dev_ple.h/.cpp` (PLE row cache), `gpu/q4a_common.h`, `gpu/q4g_ctx.h/.cu`, `sycl/q4s_ctx.h/.cpp` | `test_dev_step.cpp`, `test_dev_ple.cpp` (host); `gpu/test_ctx.cpp`, `sycl/test_ctx_sycl.cpp` | RoPE rows, applied on the CPU, give `Qcur` and `Kcur` (the layer's second `Kcur`) from `Qcur_normed` and `Kcur_normed`, and `indexer_q` and `indexer_pool_k_new` from the `norm` dumps before them times the norm weights, bit for bit; PLE rows and gather give `ple_embd` bit for bit with the row cache at 0, 1, 3 and all rows and prefetch on and off; the cache against a `std::unordered_map` model; positions of embedding rows and "zyxt"; memory, copies, events under the emulation |
 | G2 Weights and decoders | `q4_dev_weights.h/.cpp`, `gpu/q4a_mm.h`, `gpu/q4k_decode.h`, `gpu/q4g_decode.cu`, `sycl/q4s_decode.cpp` | `gpu/test_decode.cpp`, `sycl/test_decode_sycl.cpp` | B against `q4::dequantize_row` for every type of 3.4 on `quant_goldens.bin`, random blocks and the 15 tiny copies; the plan of every tiny model matches the reference's views |
 | G3 GEMV | `gpu/q4k_gemv.h`, `gpu/q4g_gemv.cu`, `sycl/q4s_gemv.cpp` | `gpu/test_gemv.cpp` (+ SYCL) | B against `q4c_gemv_row` (types × sizes × T 1..8 × epilogues); P(1e-6) against the reference's matmul dumps; the dp4a path within its bar |
-| G4 GEMM | `gpu/q4k_gemm.h`, `gpu/q4k_mma_nv.h`, `gpu/q4k_mma_amd.h`, `sycl/q4s_xmx.h`, `gpu/q4g_gemm.cu`, `sycl/q4s_gemm.cpp` | `gpu/test_gemm.cpp` (+ SYCL) | B equal to the GEMV column by column for T up to 600 and odd shapes; fast paths compile on every target; F on hardware (Step 9) |
+| G4 GEMM | `gpu/q4k_gemm.h`, `gpu/q4k_gemm_wide.h`, `gpu/q4k_mma_nv.h`, `gpu/q4k_mma_amd.h`, `sycl/q4s_xmx.h`, `gpu/q4g_gemm.cu`, `gpu/q4g_gemm_wide.cu`, `sycl/q4s_gemm.cpp` | `gpu/test_gemm.cpp` (+ SYCL) | B equal to the GEMV column by column for T up to 600 and odd shapes; fast paths compile on every target; F on hardware (Step 9) |
 | G5 Norms, RoPE, elementwise | `gpu/q4a_norm.h`, `gpu/q4k_norm.h`, `gpu/q4k_elem.h`, `gpu/q4g_norm.cu`, `gpu/q4g_elem.cu`, SYCL twins | `gpu/test_norm.cpp`, `gpu/test_elem.cpp` | B against `q4_canon.h`; U(4) against `hc_norm`, `Qcur_normed`, `Kcur_normed`, the GDN output `norm`, and `q_conv_predelta`/`k_conv_predelta` (from `q_conv`/`k_conv`) |
-| G6 HC | `gpu/q4a_hc.h`, `gpu/q4k_hc.h`, `gpu/q4g_hc.cu`, `sycl/q4s_hc.cpp` | `gpu/test_hc.cpp` | `hc_mixed`, `hc_inject`, `hc_combine`, `l_last` N(1e-6) on all tiny models (merged and separate, 1-D and 2-D norms); B against `q4_canon.h` |
+| G6 HC | `gpu/q4a_hc.h`, `gpu/q4k_hc.h`, `gpu/q4k_hc_wide.h`, `gpu/q4g_hc.cu`, `sycl/q4s_hc.cpp` | `gpu/test_hc.cpp` | `hc_mixed`, `hc_inject`, `hc_combine`, `l_last` N(1e-6) on all tiny models (merged and separate, 1-D and 2-D norms); B against `q4_canon.h` |
 | G7 MoE | `gpu/q4a_moe.h`, `gpu/q4k_moe.h`, `gpu/q4g_moe.cu`, `gpu/q4k_moe_ram.h`, `gpu/q4g_moe_ram.cu`, `sycl/q4s_moe.cpp` | `gpu/test_moe.cpp` | selections S (with planted ties), weights U(8), `ffn_out` N(1e-6); prefill = decode per token (B); lane parity (B) |
-| G8 QSA | `gpu/q4a_attn.h`, `gpu/q4k_qsa.h`, `gpu/q4k_attn.h`, `gpu/q4g_qsa.cu`, `gpu/q4g_attn.cu`, SYCL twins | `gpu/test_qsa.cpp`, `gpu/test_attn.cpp` | F32 KV against the reference: every step of q4tiny-sparse: selection S; indexer dumps U(4) / P(1e-6); attention N(2e-6) for 1 to 600 inputs, across step boundaries, after a restore inside a pool. F16 and Q8_0 KV: stored K, V and raw and pooled indexer keys B against the rounding CPU twins; selection S and attention against the oracle runs of 4.0 (same cache type, flash attention off, no rotation), bars and the S tie band measured from those runs. Every KV type: attention fold and merge B for 1 to 2048 chunks; a step cut into 32-token sub-batches = the same tokens in one sub-batch (B) |
+| G8 QSA | `gpu/q4a_attn.h`, `gpu/q4k_qsa.h`, `gpu/q4k_attn.h`, `gpu/q4k_attn_near.h`, `gpu/q4g_qsa.cu`, `gpu/q4g_attn.cu`, SYCL twins | `gpu/test_qsa.cpp`, `gpu/test_attn.cpp` | F32 KV against the reference: every step of q4tiny-sparse: selection S; indexer dumps U(4) / P(1e-6); attention N(2e-6) for 1 to 600 inputs, across step boundaries, after a restore inside a pool. F16 and Q8_0 KV: stored K, V and raw and pooled indexer keys B against the rounding CPU twins; selection S and attention against the oracle runs of 4.0 (same cache type, flash attention off, no rotation), bars and the S tie band measured from those runs. Every KV type: attention fold and merge B for 1 to 2048 chunks; a step cut into 32-token sub-batches = the same tokens in one sub-batch (B) |
 | G9 GDN | `gpu/q4a_gdn.h`, `gpu/q4k_gdn.h`, `gpu/q4g_gdn.cu`, `sycl/q4s_gdn.cpp` | `gpu/test_gdn.cpp` | one step = token by token (B); dumps N(1e-5) after 600 inputs; WY against the scan with realistic decays (g ~ U(−5, 0)) over 4096 tokens: the FP32 bar set from that run (start N(2e-6)), the MMA path F(2e-3) after 4096 tokens |
 | G10 PLE | `gpu/q4a_ple.h`, `gpu/q4k_ple.h`, `gpu/q4g_ple.cu`, `sycl/q4s_ple.cpp` | `gpu/test_ple.cpp` | `ple_gate` U(8), `ple_conv_out` N(1e-6) on q4tiny-full and q4tiny-wide; history across steps; EOS cut; embedding rows |
 | G11 Head and MTP | `gpu/q4a_head.h`, `gpu/q4k_head.h` (embed, mtp_in, draft_pick), `gpu/q4g_head.cu`, `sycl/q4s_head.cpp` | `gpu/test_head.cpp` | logits N(1e-5) with F32 KV; F16 and Q8_0 KV the targets of 4.0; draft tokens S against `ref_engine::mtp_draft` |

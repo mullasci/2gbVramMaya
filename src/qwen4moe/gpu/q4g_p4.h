@@ -15,6 +15,7 @@ struct q4a_attn;
 struct q4a_fitq_p4_gemm;
 struct q4a_i8g128_imma_gemm;
 struct q4a_i8g128_imma_hc_mix4;
+struct q4a_kv;
 struct q4a_mm;
 struct q4a_qsa_sel;
 
@@ -32,6 +33,7 @@ inline bool q4g_p4_i8g128_hc_mix4(void *, const q4a_i8g128_imma_hc_mix4 &) { ret
 inline bool q4g_p4_i8g128_f32x_mm(void *, const q4a_mm &) { return false; }
 
 inline bool q4g_p4_attn_pf(void *, const q4a_attn &) { return false; }
+inline bool q4g_p4_attn_part(void *, const q4a_attn &, const q4a_kv &, int32_t, int32_t, float *) { return false; }
 inline bool q4g_p4_attn_dec(void *, const q4a_attn &) { return false; }
 inline bool q4g_p4_qsa_score(void *, const q4a_qsa_sel &, unsigned, unsigned) { return false; }
 inline bool q4g_p4_qsa_score_dec(void *, const q4a_qsa_sel &, int32_t) { return false; }
@@ -52,6 +54,8 @@ bool q4g_p4_i8g128_hc_mix4(void * s, const q4a_i8g128_imma_hc_mix4 & ma);
 bool q4g_p4_i8g128_f32x_mm(void * s, const q4a_mm & a);
 
 bool q4g_p4_attn_pf(void * s, const q4a_attn & a);
+// the cells [c0, c1) of it: a.kv has their pages and the page before, far every page
+bool q4g_p4_attn_part(void * s, const q4a_attn & a, const q4a_kv & far, int32_t c0, int32_t c1, float * carry);
 bool q4g_p4_attn_dec(void * s, const q4a_attn & a);
 bool q4g_p4_qsa_score(void * s, const q4a_qsa_sel & a, unsigned gx, unsigned gy);
 bool q4g_p4_qsa_score_dec(void * s, const q4a_qsa_sel & a, int32_t max_pools);

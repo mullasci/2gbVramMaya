@@ -6,9 +6,10 @@
 //     random block where it cannot: both sides decode the same bytes), every canonical segment length (ranks 1, 7, 33,
 //     32, 96, 512 and 256: Lr 1, 2, 4, 16 and 32), both stream counts, a stream width whose last 16-group of the grid is
 //     half past the end, and a weight that does not start at an aligned address; the combine at T 1, 2, 3, 8 and 9;
-//   - the mixer by tiles (gpu/q4k_hc_tile.h; not under SYCL and Metal, which have no launcher for it) against the same
+//   - the mixer by tiles (gpu/q4k_hc_tile.h; not under SYCL and Metal, which have no launcher for it) against that
 //     twin: every type it takes, 1 to 22 tokens, a last tile that is half full, a weight at every even offset modulo
-//     16, inputs and outputs with room after each row; and what it refuses;
+//     16, inputs and outputs with room after each row; and what it refuses. The same for the prompts' mixer with 8-byte
+//     loads (gpu/q4k_hc_wide.h);
 //   - the mixer and the combine of every tiny model the reference loads (q4tiny-full, -split, -sparse, -wide at T 1,
 //     2, 3, 5 and 8, the mixer's grid over tokens; at T 5 the 15 quantised copies of q4tiny-wide, q4tiny-conv and its 5
 //     copies, and q4tiny-fp8: the copies need make_tiny_gguf.py --quantize, and a missing model fails unless
@@ -38,6 +39,7 @@
 #    include "metal/q4t_metal.h"
 #else
 #    include "../../../src/qwen4moe/gpu/q4g_hc.cu"
+#    include "../../../src/qwen4moe/gpu/q4g_gemm_wide.cu"
 #    define Q4T_HC_TILE 1
 #endif
 
@@ -331,6 +333,101 @@ Q4T_CASE(mix_tile) {
         q4t::note("  %s\n", ex.what());
     }
     Q4T_CHECK(check_ok, "the context check of every instance failed");
+}
+#endif
+
+#if defined(Q4T_HC_TILE)
+Q4T_CASE(mix_wide) {
+    const int hc = 4, R = 256;
+#define Q4_CASE(T) q4::T_##T,
+    const uint32_t types[] = { Q4H_TYPES(Q4_CASE) };
+#undef Q4_CASE
+    for (uint32_t type : types) {
+        q4t::rng r(0x71e7ull + (uint64_t) type * 977ull);
+        for (int T : { 1, 7, 8, 9, 22 }) {
+            const int   E  = T == 9 ? 32 : 96, ldx = hc * E + 3, ldl = R + 4, ldm = E + 5;
+            host_weight hw = make_weight(type, hc * E, R, r, T == 8 ? 0.75f : 1.0f);
+            // (a token past the end is computed as the first of its work-group: rows of numbers that are never stored)
+            std::vector<float> xn((size_t) T * ldx, NAN), lo((size_t) T * ldl, NAN), want((size_t) T * ldm);
+            for (int t = 0; t < T; ++t) {
+                for (int i = 0; i < hc * E; ++i) {
+                    xn[(size_t) t * ldx + i] = r.normal();
+                }
+                for (int i = 0; i < R; ++i) {
+                    lo[(size_t) t * ldl + i] = r.normal();
+                }
+            }
+            std::memset(want.data(), 0x5a, want.size() * sizeof(float));
+            q4c_hc_up_mix(hw.w, xn.data(), ldx, lo.data(), ldl, want.data(), ldm, T, hc, E);
+            for (int lead : { 0, 8 }) {
+                dev_weight          dw(hw.w, (size_t) lead);
+                q4t::dev_buf<float> dxn(xn), dlo(lo), dout(want.size());
+                dout.fill_bytes(0x5a);
+                q4a_hc_mix a;
+                a.w_up = dw.w;
+                a.xn = dxn.p; a.ldx = ldx; a.lo = dlo.p; a.ldl = ldl; a.mixed = dout.p; a.ldm = ldm;
+                a.T = T; a.hc = hc; a.n_embd = E;
+                Q4T_CHECK(q4g_hc_up_mix_wide_supported(a), "%s, T %d: refused", q4::type_name(type), T);
+                q4g_hc_up_mix_wide((q4g_stream_t) 0, a);
+                Q4G_CHECK(Q4G(DeviceSynchronize)());
+                q4t::check_bits("mix with 8-byte loads " + std::string(q4::type_name(type)) + " T " +
+                                    std::to_string(T) + " at +" + std::to_string(lead),
+                                dout.download(), want);
+            }
+        }
+        // one value of the low-rank row at a time, so that every value of a gate row shows on its own
+        const int          E = 32, T = 16;
+        host_weight        hw = make_weight(type, hc * E, R, r);
+        std::vector<float> xn((size_t) T * hc * E, 1.0f), want((size_t) T * E);
+        for (int from = 0; from < R; from += T) {
+            std::vector<float> lo((size_t) T * R, 0.0f);
+            for (int t = 0; t < T; ++t) {
+                lo[(size_t) t * R + from + t] = 0.5f + (float) t / 8.0f;
+            }
+            q4c_hc_up_mix(hw.w, xn.data(), hc * E, lo.data(), R, want.data(), E, T, hc, E);
+            dev_weight          dw(hw.w);
+            q4t::dev_buf<float> dxn(xn), dlo(lo), dout(want.size());
+            q4a_hc_mix          a;
+            a.w_up = dw.w;
+            a.xn = dxn.p; a.ldx = hc * E; a.lo = dlo.p; a.ldl = R; a.mixed = dout.p; a.ldm = E;
+            a.T = T; a.hc = hc; a.n_embd = E;
+            q4g_hc_up_mix_wide((q4g_stream_t) 0, a);
+            Q4G_CHECK(Q4G(DeviceSynchronize)());
+            q4t::check_bits("mix with 8-byte loads " + std::string(q4::type_name(type)) + ", values from " +
+                                std::to_string(from),
+                            dout.download(), want);
+        }
+    }
+
+    // what it leaves to the others
+    q4t::rng            r(0x71e8ull);
+    host_weight         hw = make_weight(q4::T_Q8_0, hc * 64, R, r), q5 = make_weight(q4::T_Q5_K, hc * 64, R, r);
+    host_weight         rank512 = make_weight(q4::T_Q8_0, hc * 64, 2 * R, r);
+    dev_weight          dw(hw.w), d512(rank512.w), d5(q5.w);
+    q4t::dev_buf<float> xn((size_t) hc * 64), lo((size_t) 2 * R + 8), out((size_t) 64);
+    q4a_hc_mix          ok;
+    ok.w_up = dw.w;
+    ok.xn = xn.p; ok.ldx = hc * 64; ok.lo = lo.p; ok.ldl = R; ok.mixed = out.p; ok.ldm = 64;
+    ok.T = 1; ok.hc = hc; ok.n_embd = 64;
+    Q4T_CHECK(q4g_hc_up_mix_wide_supported(ok), "the plain shape must be taken");
+    auto refused = [&](const char * what, const std::function<void(q4a_hc_mix &)> & edit) {
+        q4a_hc_mix a = ok;
+        edit(a);
+        bool threw = false;
+        try {
+            q4g_hc_up_mix_wide((q4g_stream_t) 0, a);
+        } catch (const q4::error &) {
+            threw = true;
+        }
+        Q4T_CHECK(threw && !q4g_hc_up_mix_wide_supported(a), "mix with 8-byte loads, %s: not refused", what);
+    };
+    refused("two streams", [](q4a_hc_mix & a) { a.hc = 2; a.n_embd = 128; });
+    refused("rank 512", [&](q4a_hc_mix & a) { a.w_up = d512.w; a.ldl = 2 * R; });
+    refused("a type without a lane", [&](q4a_hc_mix & a) { a.w_up = d5.w; });
+    refused("half a work-group of elements", [](q4a_hc_mix & a) { a.n_embd = 48; a.w_up.n_out = 4 * 48; });
+    refused("a weight off an 8-byte boundary", [](q4a_hc_mix & a) { a.w_up.data += 2; });
+    refused("low-rank rows off a 16-byte boundary", [](q4a_hc_mix & a) { a.lo += 1; });
+    refused("low-rank rows with an odd stride", [](q4a_hc_mix & a) { a.ldl += 1; });
 }
 #endif
 

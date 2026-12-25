@@ -5,6 +5,10 @@
 //               and 600: bit for bit q4c_gemv_row (q4_canon.h), class B, and bit for bit the GEMV kernel's own column
 //               for the same token (q4g_gemv / q4s_gemv run with T = 1); nothing outside the T columns and the n_out
 //               rows written
+//   wide        q4g_gemm_wide (gpu/q4k_gemm_wide.h) against the canonical path for every launch it takes: its types,
+//               one round of values and more, n_out and T across its tiles of 24 rows and 8 columns, every epilogue,
+//               every code of a block, factors and inputs that are zero, very small, infinite or not a number; what
+//               q4g_gemm_wide_supported refuses. B
 //   epilogues   scale, col (per launch column), scale_silu_lo with and without y2, the cols gather / scatter and the
 //               F8_E4M3 tensor scale: B against the CPU twin of the epilogue (q4x_silu) on q4c_gemv_row
 //   reference   the reference's matmul dumps (q4_ref.cpp:739) on the tiny models: attn_gated -> attn_output,
@@ -34,6 +38,7 @@
 #    include "metal/q4t_metal.h"
 #else
 #    include "../../../src/qwen4moe/gpu/q4g_gemm.cu"
+#    include "../../../src/qwen4moe/gpu/q4g_gemm_wide.cu"
 #    include "../../../src/qwen4moe/gpu/q4g_gemv.cu"  // the canonical GEMV's column, for the cross-check
 #endif
 
@@ -419,6 +424,190 @@ Q4T_CASE(canonical) {
                     "B", (double) bad_g, 0.0, bad_g == 0, ex);
     }
 }
+
+// ----------------------------------------------------------------------------------------------------------------
+// the 8-byte form of the canonical path (gpu/q4k_gemm_wide.h)
+
+#if !defined(Q4_GPU_SYCL) && !defined(Q4_TEST_METAL)
+void gemm_wide(const q4a_mm & a) {
+    q4g_gemm_wide((q4g_stream_t) 0, a);
+    sync_dev();
+}
+
+Q4T_CASE(wide) {
+    q4t::rng r(0x6e3e0009);
+    // both paths over the same buffers: every float of y and y2 has to be the same, those nobody writes included
+    auto same = [&](const std::string & what, const q4a_mm & a, size_t ny, size_t ny2) {
+        std::vector<float> got[2], got2[2];
+        for (int wide = 0; wide < 2; ++wide) {
+            q4t::dev_buf<float> y(std::vector<float>(ny, k_sentinel)), y2(std::vector<float>(ny2 + 1, k_sentinel));
+            q4a_mm              k = a;
+            k.y                   = y.p;
+            k.y2                  = a.y2 != nullptr ? y2.p : nullptr;
+            wide != 0 ? gemm_wide(k) : gemm(k);
+            got[wide]  = y.download();
+            got2[wide] = y2.download();
+        }
+        q4t::check_bits(what, got[1], got[0]);
+        if (a.y2 != nullptr) {
+            q4t::check_bits(what + ", y2", got2[1], got2[0]);
+        }
+    };
+    auto launch = [&](const dev_weight & W, const float * x, int64_t ldx, int T) {
+        q4a_mm a{};
+        a.w   = W.w;
+        a.x   = x;
+        a.ldx = (int32_t) ldx;
+        a.ldy = W.w.n_out + 3;
+        a.T   = T;
+        return a;
+    };
+    std::vector<uint32_t> types;
+#define Q4_CASE(T) types.push_back(q4::T_##T);
+    Q4M_TYPES(Q4_CASE)
+#undef Q4_CASE
+    const std::pair<int, int> shapes[] = {{65, 9}, {4, 1}, {130, 22}, {24, 8}, {1, 33}, {47, 7}};
+    for (uint32_t t : types) {
+        const int least = t == q4::T_Q6_K ? 1024 : 512;  // (a round of a Q6_K row is no whole number of 8-byte words)
+        size_t    k     = 0;
+        for (int64_t n_in : light() ? std::vector<int64_t>{0} : std::vector<int64_t>{0, 1024, 2048, 4096}) {
+            n_in = std::max<int64_t>(n_in, least);
+            for (int again = 0; again < (n_in <= 1024 ? 2 : 1); ++again) {
+                const int           n_out = shapes[k % 6].first, T = shapes[k % 6].second;
+                const int64_t       ldx = n_in + 4;
+                dev_weight          W(t, n_in, n_out, sane_weight(r, t, n_in, n_out));
+                q4t::dev_buf<float> x(q4t::normal_vec(r, (size_t) (T * ldx)));
+                const q4a_mm        a = launch(W, x.p, ldx, T);
+                Q4T_CHECK(q4g_gemm_wide_supported(a), "%s, %d values: refused", tname(t), (int) n_in);
+                same(std::string("wide ") + tname(t) + ", " + std::to_string(n_in) + " x " + std::to_string(n_out) +
+                         ", T " + std::to_string(T),
+                     a, (size_t) (T * a.ldy), 0);
+                ++k;
+            }
+        }
+        // the epilogues
+        {
+            const int           n_out = 67, T = 11;
+            dev_weight          W(t, least, n_out, sane_weight(r, t, least, n_out));
+            q4t::dev_buf<float> x(q4t::normal_vec(r, (size_t) (T * least))), some(1);
+            q4t::dev_buf<float> cs(q4t::uniform_vec(r, (size_t) T, 0.0f, 1.0f));
+            for (int epi = 1; epi <= 4; ++epi) {  // 4: scale_silu_lo with y2
+                q4a_mm a    = launch(W, x.p, least, T);
+                a.epi       = epi >= 3 ? q4_epi_scale_silu_lo : epi == 2 ? q4_epi_col : q4_epi_scale;
+                a.alpha     = -1.75f;
+                a.col_scale = cs.p;
+                a.n_lo      = 60;
+                a.y2        = epi == 4 ? some.p : nullptr;
+                a.ldy2      = 9;
+                same(std::string("wide ") + tname(t) + ", epilogue " + std::to_string(epi), a, (size_t) (T * a.ldy),
+                     (size_t) (T * 9));
+            }
+        }
+        // odd factors and inputs: block factors of every size, zeros, infinities and values that are no numbers
+        {
+            const int            n_out = 40, T = 8, n_in = 1024;
+            std::vector<uint8_t> b(sane_weight(r, t, n_in, n_out));
+            if (block_of(t) > 1) {
+                int bytes = 0;
+                q4d_block_of(t, bytes, bytes);
+                for (size_t i = 0; i < b.size(); i += (size_t) bytes) {
+                    for (int off : f16_fields(t)) {  // every exponent but that of infinity, zero and its sign included
+                        put16(b.data() + i + (size_t) off,
+                              (uint16_t) ((r.u32() & 0x83ffu) | ((uint32_t) r.range(0, 30) << 10)));
+                    }
+                }
+            } else {
+                for (size_t i = 0; i < b.size(); i += 64) {
+                    b[i] = b[i + 1] = b[i + 2] = b[i + 3] = 0;
+                }
+            }
+            dev_weight         W(t, n_in, n_out, b);
+            std::vector<float> xh = q4t::normal_vec(r, (size_t) (T * n_in));
+            for (int i = 0; i < n_in; ++i) {
+                xh[(size_t) i] = i % 3 == 0 ? 0.0f : i % 3 == 1 ? -0.0f : xh[(size_t) i];
+                xh[(size_t) (n_in + i)] *= 1e-41f;
+                xh[(size_t) (2 * n_in + i)] *= 1e30f;
+                xh[(size_t) (5 * n_in + i)] = 0.0f;
+            }
+            xh[(size_t) (3 * n_in + 77)]  = INFINITY;
+            xh[(size_t) (4 * n_in + 900)] = NAN;
+            q4t::dev_buf<float> x(xh);
+            const q4a_mm        a = launch(W, x.p, n_in, T);
+            // (which value that is no number comes out of an operation is the device's: any of them is right)
+            std::vector<float> got[2];
+            for (int wide = 0; wide < 2; ++wide) {
+                q4t::dev_buf<float> y(std::vector<float>((size_t) (T * a.ldy), k_sentinel));
+                q4a_mm              k = a;
+                k.y                   = y.p;
+                wide != 0 ? gemm_wide(k) : gemm(k);
+                got[wide] = y.download();
+                for (float & v : got[wide]) {
+                    v = std::isnan(v) ? NAN : v;
+                }
+            }
+            q4t::check_bits(std::string("wide ") + tname(t) + ", odd factors and inputs", got[1], got[0]);
+        }
+        // every code at every place of a word, one value of x at a time
+        if (block_of(t) > 1) {
+            const int            n_in = least, n_out = 256, T = 16;
+            std::vector<uint8_t> b(sane_weight(r, t, n_in, n_out));
+            const uint64_t       rb = q4::row_bytes(t, n_in);
+            int                  bytes = 0;
+            q4d_block_of(t, bytes, bytes);
+            for (int o = 0; o < n_out; ++o) {
+                for (uint64_t i = 0; i < rb; ++i) {
+                    bool factor = false;
+                    for (int off : f16_fields(t)) {
+                        factor = factor || (int) (i % (uint64_t) bytes) / 2 == off / 2;
+                    }
+                    if (!factor) {
+                        b[(size_t) ((uint64_t) o * rb + i)] = (uint8_t) (o + (int) i);
+                    }
+                }
+            }
+            dev_weight         W(t, n_in, n_out, b);
+            std::vector<float> xh((size_t) (T * n_in), 0.0f);
+            for (int c = 0; c < T; ++c) {
+                for (int i = c; i < n_in; i += 32) {  // one value of every segment and so of every lane
+                    xh[(size_t) (c * n_in + i)] = 1.0f + (float) (i / 32);
+                }
+            }
+            q4t::dev_buf<float> x(xh);
+            const q4a_mm        a = launch(W, x.p, n_in, T);
+            same(std::string("wide ") + tname(t) + ", every code", a, (size_t) (T * a.ldy), 0);
+        }
+    }
+    // what it does not take
+    dev_weight          W(q4::T_Q8_0, 1024, 8, sane_weight(r, q4::T_Q8_0, 1024, 8));
+    q4t::dev_buf<float> x((size_t) (9 * 1024)), y((size_t) (9 * 11));
+    q4a_mm              good = launch(W, x.p, 1024, 9);
+    good.y                   = y.p;
+    Q4T_CHECK(q4g_gemm_wide_supported(good), "a good launch refused");
+    const std::pair<const char *, void (*)(q4a_mm &)> bad[] = {
+        {"a type without a segment", [](q4a_mm & a) { a.w.type = q4::T_IQ4_XS; }},
+        {"half a round", [](q4a_mm & a) { a.w.n_in = 256; }},
+        {"a grouped launch", [](q4a_mm & a) { a.tiles = reinterpret_cast<const int32_t *>(a.x); }},
+        {"gathered columns", [](q4a_mm & a) { a.cols = reinterpret_cast<const int32_t *>(a.x); }},
+        {"inputs off a 16-byte boundary", [](q4a_mm & a) { a.x += 1; }},
+        {"input rows an odd distance apart", [](q4a_mm & a) { a.ldx = 1026; }},
+        {"a weight off an 8-byte boundary", [](q4a_mm & a) { a.w.data += 2; }},
+        {"rows of 420 bytes", [](q4a_mm & a) { a.w.type = q4::T_Q6_K, a.w.n_in = 512, a.w.row_bytes = 420; }},
+        {"no weight", [](q4a_mm & a) { a.w.data = nullptr; }},
+    };
+    for (const auto & b : bad) {
+        q4a_mm a = good;
+        b.second(a);
+        Q4T_CHECK(!q4g_gemm_wide_supported(a), "%s: taken", b.first);
+        bool threw = false;
+        try {
+            q4g_gemm_wide((q4g_stream_t) 0, a);
+        } catch (const q4::error &) {
+            threw = true;
+        }
+        Q4T_CHECK(threw, "%s: launched", b.first);
+    }
+}
+#endif
 
 // ----------------------------------------------------------------------------------------------------------------
 // the grouped launch of 4.7 (the MoE prefill): tiles (expert, first packed column, columns) through the canonical body

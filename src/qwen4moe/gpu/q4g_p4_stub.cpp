@@ -38,6 +38,10 @@ bool q4g_p4_attn_pf(void *, const q4a_attn &) {
     return false;
 }
 
+bool q4g_p4_attn_part(void *, const q4a_attn &, const q4a_kv &, int32_t, int32_t, float *) {
+    return false;
+}
+
 bool q4g_p4_attn_dec(void *, const q4a_attn &) {
     return false;
 }

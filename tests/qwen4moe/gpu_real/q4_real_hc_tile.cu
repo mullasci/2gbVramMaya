@@ -2,10 +2,12 @@
 //
 // The hyper-connection mixer by tiles (gpu/q4k_hc_tile.h) against the canonical one (gpu/q4k_hc.h) on the device, bit
 // for bit: every type it takes at the model's size (four streams of 2048, a low rank of 256), for a decode step, a
-// verify window and prompt chunks. It prints the time of both, which is what the backend's choice rests on
-// (q4g_backend.cu hc_up_mix): the results are the same.
+// verify window and prompt chunks. And the prompts' mixer with 8-byte loads (gpu/q4k_hc_wide.h) against the canonical
+// one, for prompt steps. It prints the times, which is what the backend's choice rests on (q4g_backend.cu hc_up_mix):
+// the results are the same.
 #include "q4k_hc.h"
 #include "q4k_hc_tile.h"
+#include "q4k_hc_wide.h"
 
 #include <chrono>
 #include <cmath>
@@ -45,39 +47,44 @@ std::vector<float> values(size_t n) {
     return v;
 }
 
-void launch(const q4a_hc_mix & a, bool tiled) {
-    if (tiled) {
+enum mixer { canonical, by_tiles, wide };
+
+void launch(const q4a_hc_mix & a, mixer m) {
+    if (m == by_tiles) {
         q4g_hc_up_mix_tile(nullptr, a);
+    } else if (m == wide) {
+        q4g_hc_up_mix_wide(nullptr, a);
     } else {
         q4g_hc_up_mix(nullptr, a);
     }
 }
 
-double microseconds(const q4a_hc_mix & a, bool tiled) {
+double microseconds(const q4a_hc_mix & a, mixer m) {
     constexpr int n = 24;
-    launch(a, tiled);
+    launch(a, m);
     Q4G_CHECK(cudaDeviceSynchronize());
     const auto t0 = std::chrono::steady_clock::now();
     for (int i = 0; i < n; ++i) {
-        launch(a, tiled);
+        launch(a, m);
     }
     Q4G_CHECK(cudaDeviceSynchronize());
     return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() * 1e6 / n;
 }
 
-bool check_type(uint32_t type, const device_buffer<float> & xn, const device_buffer<float> & lo,
+bool check_type(uint32_t type, mixer m, const device_buffer<float> & xn, const device_buffer<float> & lo,
                 const device_buffer<float> & out) {
     const uint64_t       rb = q4::row_bytes(type, R);
-    std::vector<uint8_t> weights((size_t) (rb * hc * E) + 2);  // from 2 bytes in: no 16-byte aligned start
+    const size_t         at = m == wide ? 8 : 2;                // no 16-byte aligned start
+    std::vector<uint8_t> weights((size_t) (rb * hc * E) + at);
     for (size_t i = 0; i + 2 <= weights.size(); i += 2) {      // the 16-bit scales are finite wherever they lie
         const uint16_t v = (uint16_t) (next() & 0xbbffu);
         std::memcpy(&weights[i], &v, 2);
     }
     const device_buffer<uint8_t> w(weights);
-    std::printf("%-8s us canonical / by tiles:", q4::type_name(type));
-    for (const int T : {1, 4, 22, T_max}) {
+    std::printf("%-8s us canonical / by tiles%s:", q4::type_name(type), m == wide ? " / with 8-byte loads" : "");
+    for (const int T : {m == wide ? 9 : 1, m == wide ? 16 : 4, 22, T_max}) {
         q4a_hc_mix a{};
-        a.w_up.data      = w.ptr + 2;
+        a.w_up.data      = w.ptr + at;
         a.w_up.type      = type;
         a.w_up.n_in      = R;
         a.w_up.n_out     = hc * E;
@@ -88,23 +95,26 @@ bool check_type(uint32_t type, const device_buffer<float> & xn, const device_buf
         a.mixed = out.ptr; a.ldm = E;
         a.T = T; a.hc = hc; a.n_embd = E;
         std::vector<float> got[2];
-        for (const bool tiled : {false, true}) {
+        for (int i = 0; i < 2; ++i) {
             Q4G_CHECK(cudaMemset(out.ptr, 0x5a, (size_t) T_max * E * sizeof(float)));
-            launch(a, tiled);
-            got[tiled].resize((size_t) T_max * E);
-            Q4G_CHECK(cudaMemcpy(got[tiled].data(), out.ptr, got[tiled].size() * sizeof(float),
-                                 cudaMemcpyDeviceToHost));
+            launch(a, i == 0 ? canonical : m);
+            got[i].resize((size_t) T_max * E);
+            Q4G_CHECK(cudaMemcpy(got[i].data(), out.ptr, got[i].size() * sizeof(float), cudaMemcpyDeviceToHost));
         }
         for (size_t i = 0; i < got[0].size(); ++i) {
             if (std::memcmp(&got[0][i], &got[1][i], sizeof(float)) != 0 &&
                 !(std::isnan(got[0][i]) && std::isnan(got[1][i]))) {
                 std::printf("\n");
-                std::fprintf(stderr, "%s, T %d: token %zu element %zu: canonical %a, by tiles %a\n",
-                             q4::type_name(type), T, i / E, i % E, (double) got[0][i], (double) got[1][i]);
+                std::fprintf(stderr, "%s, T %d: token %zu element %zu: canonical %a, %s %a\n", q4::type_name(type), T,
+                             i / E, i % E, (double) got[0][i], m == wide ? "with 8-byte loads" : "by tiles",
+                             (double) got[1][i]);
                 return false;
             }
         }
-        std::printf("  T%d %.0f / %.0f", T, microseconds(a, false), microseconds(a, true));
+        std::printf("  T%d %.0f / %.0f", T, microseconds(a, canonical), microseconds(a, by_tiles));
+        if (m == wide) {
+            std::printf(" / %.0f", microseconds(a, wide));
+        }
     }
     std::printf("\n");
     return true;
@@ -128,8 +138,11 @@ int main() {
 #undef Q4_CASE
         bool ok = true;
         for (const uint32_t type : types) {
-            ok = check_type(type, xn, lo, out) && ok;
+            ok = check_type(type, by_tiles, xn, lo, out) && ok;
         }
+#define Q4_CASE(T) ok = check_type(q4::T_##T, wide, xn, lo, out) && ok;
+        Q4H_TYPES(Q4_CASE)
+#undef Q4_CASE
         std::printf(ok ? "the same bits for every type\n" : "FAILED\n");
         return ok ? 0 : 1;
     } catch (const std::exception & e) {

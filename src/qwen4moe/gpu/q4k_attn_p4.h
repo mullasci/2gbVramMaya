@@ -87,7 +87,18 @@ static __device__ __forceinline__ void q4k_attnp4_load_tile(
         }
         return;
     }
-    if (kt == q4a_kv_f16) {
+    if (kt == q4a_kv_f16 && ((uintptr_t) src & 15u) == 0u) {
+        // 16 bytes at a time: the pages may lie in host memory, where every load is a trip over the bus
+        const uint4 * const w4 = reinterpret_cast<const uint4 *>(src) + seg * 2;
+        const uint4         v[2] = {w4[0], w4[1]};
+        Q4_UNROLL for (int i = 0; i < 2; ++i) {
+            const uint32_t w[4] = {v[i].x, v[i].y, v[i].z, v[i].w};
+            Q4_UNROLL for (int k = 0; k < 4; ++k) {
+                dst[8 * i + 2 * k + 0] = q4_f16_to_f32((uint16_t) (w[k] & 0xffffu));
+                dst[8 * i + 2 * k + 1] = q4_f16_to_f32((uint16_t) (w[k] >> 16));
+            }
+        }
+    } else if (kt == q4a_kv_f16) {
         const uint16_t * hp = reinterpret_cast<const uint16_t *>(src) + d0;
         Q4_UNROLL for (int i = 0; i < 16; ++i) {
             dst[i] = q4_f16_to_f32(hp[i]);

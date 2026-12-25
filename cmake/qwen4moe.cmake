@@ -366,8 +366,9 @@ if(MAYA_QWEN4MOE)
     endforeach()
     # Pascal loads global memory past its L1 cache unless the build opts in (ptxas -dlcm=ca). From 7.0 on such loads are
     # cached by default, and the kernels count on it: they load x again for every row of a weight. The bits are the
-    # same. Only the files whose kernels were measured to gain (GTX 1050; the exact GEMV, q4g_gemvx.cu, loses), and only
-    # in a build for Pascal alone, which is how Pascal is built unless the architectures are named (see above).
+    # same. Only the files whose kernels were measured to gain (GTX 1050; the exact GEMV, q4g_gemvx.cu, and the prompt
+    # kernels of q4g_gemm_wide.cu lose, these up to a third of their speed), and only in a build for Pascal alone, which
+    # is how Pascal is built unless the architectures are named (see above).
     if(_q4_cuda_p4_archs AND _q4_cuda_p4_archs STREQUAL Q4_CUDA_ARCHITECTURES)
       foreach(_q4_f attn gemm gemv gemvf gemvp hc moe_ram)
         set_property(SOURCE "${_q4_src}/gpu/q4g_${_q4_f}.cu" APPEND PROPERTY COMPILE_OPTIONS "-Xptxas=-dlcm=ca")
@@ -914,9 +915,10 @@ if(MAYA_QWEN4MOE)
       add_test(NAME q4_gpu_test_hc_tile_device COMMAND q4_real_hc_tile)
       set_tests_properties(q4_gpu_test_hc_tile_device PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
     endif()
-    # the CPU's part of the routed experts: its bits against the card's own passes, and the two together
+    # the CPU's part of the routed experts: its bits against the card's own passes, and the two together; the prompt's
+    # products with 8-byte loads against the canonical ones; its attention over KV pages in host memory, block by block
     if(MAYA_ENABLE_CUDA AND TARGET q4_gpu)
-      foreach(_name lane_fast moe_share)
+      foreach(_name lane_fast moe_share gemm_wide attn_near)
         if(EXISTS "${_q4_root}/tests/qwen4moe/gpu_real/q4_real_${_name}.cu")
           add_executable(q4_real_${_name} "${_q4_root}/tests/qwen4moe/gpu_real/q4_real_${_name}.cu")
           set_target_properties(q4_real_${_name} PROPERTIES CUDA_ARCHITECTURES "${Q4_CUDA_ARCHITECTURES}" CUDA_STANDARD 17)

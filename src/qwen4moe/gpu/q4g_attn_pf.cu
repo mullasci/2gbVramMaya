@@ -172,7 +172,9 @@ bool q4g_attn_pf_packed(q4g_stream_t s, const q4a_attn & in, uint16_t * scratch,
 
 bool q4g_attn_pf_supported(const q4a_attn & a, bool kernels2) {
 #if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
-    if (a.kv.hd != Q4_ATTNPF_HD || a.kv.nkv <= 0 || a.nh != a.kv.nkv * Q4_ATTNPF_GRP || a.seq.T_cap < 16) {
+    // (the Pascal kernel takes four tokens at a time: a prompt's last step of 9 to 15 too)
+    const int32_t least = q4g_p4_compiled() && q4g_p4_cur_dev() ? 9 : 16;
+    if (a.kv.hd != Q4_ATTNPF_HD || a.kv.nkv <= 0 || a.nh != a.kv.nkv * Q4_ATTNPF_GRP || a.seq.T_cap < least) {
         return false;
     }
     if (a.kv.kv_type != q4a_kv_q8_0 && a.kv.kv_type != q4a_kv_f16 && a.kv.kv_type != q4a_kv_f32) {

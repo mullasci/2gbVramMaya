@@ -407,14 +407,15 @@ for f in "${FILES[@]+"${FILES[@]}"}"; do
     case "$(basename "$f")" in q4_gpu_emu.h) continue ;; esac  # the CPU emulation header is not a GPU file
     case "$f" in
         # Pascal sm_6x CUDA-only files (excluded from HIP/SYCL in cmake/qwen4moe.cmake)
-        */q4g_p4.cu | */q4g_p4.h | */q4k_attn_p4.h | */q4k_f32_p4.h | */q4k_fitq_p4_gemm.h | \
-            */q4k_head_p4.h | */q4k_i8g128_p4.h | */q4k_qsa_p4.h)
+        */q4g_p4.cu | */q4g_p4.h | */q4k_attn_near.h | */q4k_attn_p4.h | */q4k_f32_p4.h | \
+            */q4k_fitq_p4_gemm.h | */q4k_head_p4.h | */q4k_i8g128_p4.h | */q4k_qsa_p4.h)
             add_jobs "$f" cuda ;;
         # headers that declare CUDA/HIP launchers (q4g_stream_t) do not compile on their own under SYCL: they reach a
         # SYCL build only through the sycl/*.cpp that include them (compiled below), or never
         */q4k_attn_fast.h | */q4k_attn_pf.h | */q4k_dec_mm.h | */q4k_dec_q8_wide.h | */q4k_gdn_fast.h | \
-            */q4k_gemvp.h | */q4k_gemvx.h | */q4k_gemvx_wide.h | */q4k_hcfast.h | */q4k_i8g128_imma.h | \
-            */q4k_i8g128_imma_check.h | */q4k_moe_share.h | */q4k_moefast.h | */q4k_pfil_amd.h)
+            */q4k_gemm_wide.h | */q4k_gemvp.h | */q4k_gemvx.h | */q4k_gemvx_wide.h | */q4k_hc_wide.h | \
+            */q4k_hcfast.h | */q4k_i8g128_imma.h | */q4k_i8g128_imma_check.h | */q4k_moe_share.h | \
+            */q4k_moefast.h | */q4k_pfil_amd.h)
             add_jobs "$f" cuda hip ;;
         *.h) add_jobs "$f" cuda hip sycl ;;  # headers compile under SYCL too (q4_gpu.h's SYCL half)
         *) add_jobs "$f" cuda hip ;;          # kernel files reach SYCL through the sycl/*.cpp that include them

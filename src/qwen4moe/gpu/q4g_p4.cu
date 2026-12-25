@@ -8,6 +8,7 @@
 
 #include "../q4_fitq_scratch.h"
 #include "q4_gpu.h"
+#include "q4k_attn_near.h"
 #include "q4k_attn_p4.h"
 #include "q4k_attn_p4_dec.h"
 #include "q4k_f32_p4.h"
@@ -43,6 +44,13 @@ __global__ void Q4_LAUNCH_BOUNDS(q4k_i8_p4_nt, 2) q4g_p4_i8g128_hc_mix4_entry(co
 __global__ void Q4_LAUNCH_BOUNDS(q4k_attn_p4_nt, 2) q4g_p4_attn_pf_entry(const q4a_attn a) {
     Q4_DYNAMIC_SMEM(unsigned char, lds);
     q4k_attn_p4_pf<q4k_attn_p4_nt>(q4_item(), lds, a);
+}
+
+__global__ void Q4_LAUNCH_BOUNDS(q4n_nt, 7)
+    q4g_p4_attn_part_entry(const q4a_attn a, const q4a_kv far, const int32_t c0, const int32_t c1,
+                           float * const carry) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_attn_near<q4n_nt>(q4_item(), lds, a, far, c0, c1, carry);
 }
 
 __global__ void Q4_LAUNCH_BOUNDS(q4k_qsa_p4_nt, 2) q4g_p4_qsa_score_entry(const q4a_qsa_sel a) {
@@ -673,14 +681,43 @@ bool q4g_p4_i8g128_f32x_mm(void * stream_vp, const q4a_mm & a) {
     return true;
 }
 
+// KV rows that q4k_attn_near takes: FP16, of a QSA layer, eight heads to a KV head.
+static bool q4g_p4_attn_near_ok(const q4a_attn & a) {
+    return a.kp >= 1 && a.kv.page_cells % a.kp == 0 && a.kv.kv_type == q4a_kv_f16 && a.kv.hd == 256 &&
+           a.nh == 8 * a.kv.nkv;
+}
+
 bool q4g_p4_attn_pf(void * stream_vp, const q4a_attn & a) {
     const q4g_stream_t s = static_cast<q4g_stream_t>(stream_vp);
     if (!q4g_p4_cur_dev()) {
         return false;
     }
+    // pages in the card's own memory, not in host memory it maps: the same bits in less time, all cells in one part
+    cudaPointerAttributes at{};
+    if (q4g_p4_attn_near_ok(a) && cudaPointerGetAttributes(&at, a.kv.pages) == cudaSuccess &&
+        at.type == cudaMemoryTypeDevice) {
+        return q4g_p4_attn_part(s, a, a.kv, 0, a.kv.max_pages * a.kv.page_cells, a.part);
+    }
     const unsigned n_qblk = (unsigned) ((a.seq.T_cap + q4k_attn_p4_bq - 1) / q4k_attn_p4_bq);
     Q4_LAUNCH(q4g_p4_attn_pf_entry, dim3(n_qblk, (unsigned) a.kv.nkv, 1u), dim3((unsigned) q4k_attn_p4_nt),
               q4k_attn_p4_lds(), s, a);
+    Q4G_CHECK(cudaGetLastError());
+    return true;
+}
+
+bool q4g_p4_attn_part(void * stream_vp, const q4a_attn & a, const q4a_kv & far, int32_t c0, int32_t c1,
+                      float * carry) {
+    const q4g_stream_t s = static_cast<q4g_stream_t>(stream_vp);
+    if (!q4g_p4_cur_dev()) {
+        return false;
+    }
+    if (!q4g_p4_attn_near_ok(a) || c0 < 0 || c0 >= c1 || c0 % a.kv.page_cells != 0 || c1 % a.kv.page_cells != 0 ||
+        (carry == nullptr && (c0 > 0 || c1 < a.kv.max_pages * a.kv.page_cells))) {
+        throw q4::error("attn_part: cells " + std::to_string(c0) + " to " + std::to_string(c1) + " of pools of " +
+                        std::to_string(a.kp));
+    }
+    Q4_LAUNCH(q4g_p4_attn_part_entry, dim3((unsigned) a.seq.T_cap, (unsigned) a.kv.nkv, 1u), dim3((unsigned) q4n_nt),
+              q4k_attn_near_lds(), s, a, far, c0, c1, carry);
     Q4G_CHECK(cudaGetLastError());
     return true;
 }
