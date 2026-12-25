@@ -29,6 +29,7 @@
 #include "q4k_decode.h"
 #include "q4k_attn.h"
 #include "q4k_attn_fast.h"
+#include "q4k_attn_rows.h"
 #include "q4k_attn_pf.h"
 #include "q4k_elem.h"
 #include "q4k_fb.h"
@@ -56,6 +57,7 @@
 #include "q4k_pfil.h"
 #include "q4k_ple.h"
 #include "q4k_qsa.h"
+#include "q4k_qsa_rows.h"
 #include "q4k_selftest.h"
 #include "q4k_sm75_tc_check.h"
 
@@ -1330,7 +1332,7 @@ class q4g_ops final : public q4g_ops_base,
             } else if (fast) {
                 q4g_gemv_q8(s, k);
             } else {
-                q4g_gemv(s, k);
+                canonical_gemv(l, k);
             }
         }
     }
@@ -2944,6 +2946,10 @@ class q4g_ops final : public q4g_ops_base,
             return;
         }
 #endif
+        if (is_pascal(l.dev) && q4g_qsa_rows_supported(a.sel)) {
+            q4g_qsa_select_rows(st(l), a.sel, a.max_pools);
+            return;
+        }
         q4g_qsa_select(st(l), a.sel, a.max_pools);
     }
     void attn(const q4_launch & l, const q4a_attn & a) override {
@@ -2968,6 +2974,10 @@ class q4g_ops final : public q4g_ops_base,
                 return;
             }
 #endif
+            if (is_pascal(l.dev) && q4g_attn_rows_supported(a)) {
+                q4g_attn_rows(st(l), a);
+                return;
+            }
             q4g_attn_fast(st(l), a);
             return;
         }
@@ -3246,7 +3256,8 @@ class q4g_ops final : public q4g_ops_base,
     }
     // Pascal: by default the kernels that read the weights in blocks take the place of those whose bits they give
     // (experts in RAM; the exact GEMV by tiles or with 8-byte loads; the decode GEMV of Q8_0 with 8-byte loads; the
-    // hyper-connection mixer by tiles), as measured on a GTX 1050.
+    // hyper-connection mixer by tiles), and so do those that read FP16 KV rows 16 bytes at a time (the indexer's
+    // scores, the attention of up to 8 tokens), as measured on a GTX 1050.
     bool is_pascal(int dev) const {
         const int cc = gpu_caps(dev).cc;  // (0 off CUDA)
         return cc >= 60 && cc < 70;
@@ -3258,6 +3269,15 @@ class q4g_ops final : public q4g_ops_base,
             q4g_gemm_wide(st(l), a);
         } else {
             q4g_gemm(st(l), a);
+        }
+    }
+    // The canonical GEMV: a column of the canonical GEMM has its bits, so Pascal takes the same kernel here. For 61,952
+    // rows of the output head on a small card (Q6_K, 2,048 inputs, one token) it needs 3.3 ms, and q4k_gemv 9.8.
+    void canonical_gemv(const q4_launch & l, const q4a_mm & a) const {
+        if (is_pascal(l.dev) && q4g_gemm_wide_supported(a)) {
+            q4g_gemm_wide(st(l), a);
+        } else {
+            q4g_gemv(st(l), a);
         }
     }
     // The tiled body of the exact GEMV (gpu/q4g_gemvx.cu), which gives the generic body's bits. Pascal's

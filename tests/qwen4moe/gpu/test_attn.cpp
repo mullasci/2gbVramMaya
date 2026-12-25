@@ -10,6 +10,9 @@
 //     partly masked one, an image of one t in raster y, x cut across steps, cells masked through y and through x);
 //   - the fold and merge B for 1, 33, 64, 65, 200 and 2048 chunks (a dense layer of up to 131072 cells);
 //   - a step cut into sub-batches of 32, 7 and 1 tokens gives the same bits; an ns_max below a token's NS is refused;
+//   - rows: the decode attention with 16-byte loads (gpu/q4k_attn_rows.h) against q4k_attn_fast, whose bits it gives:
+//     the partial results and the output, 1 to 8 tokens, contexts shorter and longer than the picks, few and many
+//     chunks to a slot, every finite FP16 in the rows; which launches it refuses (B);
 //   - F32 KV against the reference on q4tiny-sparse (every step of 600 inputs, across steps, after a restore inside a
 //     pool): Qcur and the stored K U(4), V and the gate B, kqv/attn_pregate and attn_gated N(2e-6), kq_soft_max U(16)
 //     (rebuilt from the partials' m and l) from the dumped inputs (the reference's selection where a near-tie flags
@@ -29,6 +32,7 @@
 #    include "metal/q4t_metal.h"
 #elif !defined(Q4T_LINKED_LAUNCHERS)
 #    include "../../../src/qwen4moe/gpu/q4g_attn.cu"
+#    include "../../../src/qwen4moe/gpu/q4g_attn_fast.cu"
 #    include "../../../src/qwen4moe/gpu/q4g_qsa.cu"
 #endif
 
@@ -302,6 +306,92 @@ Q4T_CASE(attn_subbatch) {
         q4t::check_bits(std::string("attn sub-batches 1 = 32, ") + kv_name(kt), outs[2], outs[0]);
     }
 }
+
+#if !defined(Q4_GPU_SYCL) && !defined(Q4_TEST_METAL)
+Q4T_CASE(attn_rows) {
+    q4t::attn_dims d;
+    d.kt = q4a_kv_f16, d.nh = 16, d.nkv = 2, d.hd = 256, d.ih = 1, d.top_k = 512, d.n_ctx = 1280, d.T_cap = 8;
+    q4t::attn_env e(d);
+    q4t::rng      r(700);
+    for (size_t i = 0; i + 1 < e.pages.h.size(); i += 2) {  // every finite FP16, subnormals and zeros among them
+        uint32_t u = r.u32();
+        u          = (u & 0x7c00u) == 0x7c00u ? u & 0x83ffu : u;
+        e.pages.h[i] = (uint8_t) u, e.pages.h[i + 1] = (uint8_t) (u >> 8);
+    }
+    e.pages.up();
+    struct step {
+        int n0, T, slots;
+    };
+    const step steps[] = {{0, 1, 64}, {2, 1, 64},   {3, 2, 64},    {14, 5, 64},  {29, 8, 64},   {63, 1, 3},
+                          {200, 1, 64}, {255, 3, 5}, {511, 1, 64}, {513, 4, 7}, {1000, 1, 64}, {1271, 8, 64},
+                          {1111, 1, 1}, {1030, 2, 2}};
+    for (const step & s : steps) {
+        for (float & x : e.q.h) {  // (some heads: scores so far apart that weights vanish)
+            x = r.normal() * (r.u32() % 7 == 0 ? 0.25f : 1e-4f);
+        }
+        for (float & x : e.gate.h) {
+            x = 3.0f * r.normal();
+        }
+        e.q.up(), e.gate.up();
+        e.n0 = s.n0;
+        e.begin_step(s.T, std::vector<int32_t>((size_t) s.T * 3), nullptr, nullptr);
+        for (int t = 0; t < s.T; ++t) {  // the picks: any, ascending
+            const int            all = (s.n0 + t + 1) / d.kp, n = std::min(all, d.top_k / d.kp);
+            std::vector<int32_t> p((size_t) all);
+            std::iota(p.begin(), p.end(), 0);
+            for (int i = 0; all > n && i < n; ++i) {
+                std::swap(p[(size_t) i], p[(size_t) (i + (int) (r.u32() % (uint32_t) (all - i)))]);
+            }
+            std::sort(p.begin(), p.begin() + n);
+            std::copy(p.begin(), p.begin() + n, e.pools.h.begin() + (size_t) t * e.ld_pools);
+            e.n_sel.h[(size_t) t] = n;
+        }
+        e.pools.up(), e.n_sel.up();
+        q4a_attn a  = e.attn_args(true, s.T);
+        a.fast_slots = s.slots;
+        std::vector<float> part[2], out[2], pre[2];
+        for (int rows = 0; rows < 2; ++rows) {
+            for (auto * m : {&e.part, &e.out, &e.pregate}) {
+                std::fill(m->h.begin(), m->h.end(), -7.5f), m->up();
+            }
+            rows != 0 ? q4g_attn_rows((q4g_stream_t) 0, a) : q4g_attn_fast((q4g_stream_t) 0, a);
+            q4t::dev_sync();
+            part[rows] = e.part.down(), out[rows] = e.out.down(), pre[rows] = e.pregate.down();
+        }
+        const std::string name = "attn rows, " + std::to_string(s.T) + " tokens behind " + std::to_string(s.n0) + ", " +
+                                 std::to_string(s.slots) + " slots";
+        q4t::check_bits(name + ": partial results", part[1], part[0]);
+        q4t::check_bits(name + ": output", out[1], out[0]);
+        q4t::check_bits(name + ": before the gate", pre[1], pre[0]);
+    }
+    // what it does not take
+    const q4a_attn good = e.attn_args(true, 1);
+    Q4T_CHECK(q4g_attn_rows_supported(good), "a good launch refused");
+    const std::pair<const char *, void (*)(q4a_attn &)> bad[] = {
+        {"FP32 rows", [](q4a_attn & a) { a.kv.kv_type = q4a_kv_f32; }},
+        {"Q8_0 rows", [](q4a_attn & a) { a.kv.kv_type = q4a_kv_q8_0; }},
+        {"a dense layer", [](q4a_attn & a) { a.kp = 0; }},
+        {"four heads to a KV head", [](q4a_attn & a) { a.nh = 8; }},
+        {"rows of 128 values", [](q4a_attn & a) { a.kv.hd = 128; }},
+        {"nine tokens", [](q4a_attn & a) { a.seq.T_cap = 9; }},
+        {"packed rows", [](q4a_attn & a) { a.kv.k_q4 = true; }},
+        {"pages off a 16-byte boundary", [](q4a_attn & a) { a.kv.pages += 8; }},
+        {"V rows off a 16-byte boundary in a page", [](q4a_attn & a) { a.kv.v_off += 2; }},
+    };
+    for (const auto & b : bad) {
+        q4a_attn a = good;
+        b.second(a);
+        Q4T_CHECK(!q4g_attn_rows_supported(a), "%s: taken", b.first);
+        bool threw = false;
+        try {
+            q4g_attn_rows((q4g_stream_t) 0, a);
+        } catch (const q4::error &) {
+            threw = true;
+        }
+        Q4T_CHECK(threw, "%s: launched", b.first);
+    }
+}
+#endif
 
 #if defined(Q4T_HAVE_REF)
 

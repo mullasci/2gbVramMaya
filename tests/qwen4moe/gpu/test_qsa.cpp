@@ -7,6 +7,8 @@
 //     same rounded keys;
 //   - planted ties (two key directions, so most scores tie at the cut): the picks by ascending pool index, B;
 //   - one step of T inputs = T steps of one (pools, state); a restore inside a pool = a fresh run (B);
+//   - rows: the scores with 16-byte loads (gpu/q4k_qsa_rows.h) and the picks from them against the kernel above, for
+//     steps that begin and end anywhere in a pool, a page and a work-group; which launches it refuses (B);
 //   - F32 KV against the reference on q4tiny-sparse, every step of 600 inputs across steps and after a restore
 //     inside a pool: indexer_q, indexer_pool_k_new, indexer_k U(4), indexer_score P(1e-6) from the dumped inputs,
 //     the selection S (a pick that differs only where the reference's k-th and (k+1)-th scores are within 1e-5
@@ -30,7 +32,12 @@
 
 #include "q4t_attn.h"
 
+#if !defined(Q4_GPU_SYCL) && !defined(Q4_TEST_METAL)
+#    include "gpu/q4k_qsa_rows.h"
+#endif
+
 #include <cmath>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -263,6 +270,86 @@ Q4T_CASE(qsa_snap_prev_multiturn) {
     q4t::record("qsa multi-turn snap_prev preserves leading pool cells, every KV type", "B", 0, 0,
                 q4t::failures() == 0);
 }
+
+#if !defined(Q4_GPU_SYCL) && !defined(Q4_TEST_METAL)
+// The scores and picks of a step through one of the two launchers. The buffers are filled before, so that what a
+// kernel leaves alone or writes too much shows as well.
+struct picked {
+    std::vector<float>   score;
+    std::vector<int32_t> pools, n_sel;
+};
+picked pick(q4t::attn_env & e, const q4a_qsa_sel & a, bool rows) {
+    std::fill(e.score.h.begin(), e.score.h.end(), -7.5f), e.score.up();
+    std::fill(e.pools.h.begin(), e.pools.h.end(), -3), e.pools.up();
+    std::fill(e.n_sel.h.begin(), e.n_sel.h.end(), -3), e.n_sel.up();
+    if (rows) {
+        q4g_qsa_select_rows((q4g_stream_t) 0, a, e.d.n_ctx / e.d.kp);
+    } else {
+        q4g_qsa_select((q4g_stream_t) 0, a, e.d.n_ctx / e.d.kp);
+    }
+    q4t::dev_sync();
+    return {e.score.down(), e.pools.down(), e.n_sel.down()};
+}
+
+Q4T_CASE(qsa_rows) {
+    for (const int ih : {4, 1, 7}) {
+        q4t::attn_dims d;
+        d.kt = q4a_kv_f16, d.ih = ih, d.idim = 128, d.top_k = 32, d.n_ctx = 1536, d.hd = 32;
+        q4t::attn_env e(d);
+        q4t::rng      r(600 + (uint64_t) ih);
+        for (size_t i = 0; i + 1 < e.pages.h.size(); i += 2) {  // every finite FP16, subnormals and zeros among them
+            uint32_t u = r.u32();
+            u          = (u & 0x7c00u) == 0x7c00u ? u & 0x83ffu : u;
+            e.pages.h[i] = (uint8_t) u, e.pages.h[i + 1] = (uint8_t) (u >> 8);
+        }
+        e.pages.up();
+        const std::vector<std::pair<int, int>> steps =
+            ih != 4 ? std::vector<std::pair<int, int>>{{700, 5}, {258, 33}}
+                    : std::vector<std::pair<int, int>>{{0, 1}, {0, 3}, {2, 1}, {3, 8}, {251, 1}, {252, 7}, {255, 9},
+                                                       {1000, 1}, {1021, 8}, {777, 33}, {513, 40}, {1532, 4}, {60, 64}};
+        for (const auto & [n0, T] : steps) {
+            for (float & x : e.iq_out.h) {
+                x = r.normal() * (r.u32() % 5 == 0 ? 1e-3f : 1.0f);
+            }
+            e.iq_out.up();
+            e.n0 = n0;
+            std::vector<int32_t> pos((size_t) T * 3);
+            e.begin_step(T, pos, nullptr, nullptr);
+            const q4a_qsa_sel a    = e.sel_args(true, T);
+            const picked      want = pick(e, a, false), got = pick(e, a, true);
+            const std::string name = "qsa rows, " + std::to_string(ih) + " heads, " + std::to_string(T) +
+                                     " tokens behind " + std::to_string(n0);
+            q4t::check_bits(name + ": scores", got.score, want.score);
+            q4t::check_ints(name + ": picks", got.pools.data(), want.pools.data(), want.pools.size());
+            q4t::check_ints(name + ": picked", got.n_sel.data(), want.n_sel.data(), want.n_sel.size());
+        }
+        // what it does not take
+        const q4a_qsa_sel good = e.sel_args(true, 1);
+        Q4T_CHECK(q4g_qsa_rows_supported(good), "a good launch refused");
+        const std::pair<const char *, void (*)(q4a_qsa_sel &)> bad[] = {
+            {"FP32 keys", [](q4a_qsa_sel & a) { a.kv.kv_type = q4a_kv_f32; }},
+            {"Q8_0 keys", [](q4a_qsa_sel & a) { a.kv.kv_type = q4a_kv_q8_0; }},
+            {"keys of 64 values", [](q4a_qsa_sel & a) { a.idim = 64; }},
+            {"queries that do not fit", [](q4a_qsa_sel & a) { a.ih = 13; }},
+            {"pages off a 16-byte boundary", [](q4a_qsa_sel & a) { a.kv.pages += 8; }},
+            {"pages of an odd size", [](q4a_qsa_sel & a) { a.kv.page_bytes += 2; }},
+            {"keys off a 16-byte boundary in a page", [](q4a_qsa_sel & a) { a.kv.kp_off += 4; }},
+        };
+        for (const auto & b : bad) {
+            q4a_qsa_sel a = good;
+            b.second(a);
+            Q4T_CHECK(!q4g_qsa_rows_supported(a), "%s: taken", b.first);
+            bool threw = false;
+            try {
+                q4g_qsa_select_rows((q4g_stream_t) 0, a, d.n_ctx / d.kp);
+            } catch (const q4::error &) {
+                threw = true;
+            }
+            Q4T_CHECK(threw, "%s: launched", b.first);
+        }
+    }
+}
+#endif
 
 #if defined(Q4T_HAVE_REF)
 

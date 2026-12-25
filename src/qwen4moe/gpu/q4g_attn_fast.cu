@@ -4,12 +4,18 @@
 // (gpu/q4k_attn_fast.h).
 //
 #include "q4k_attn_fast.h"
+#include "q4k_attn_rows.h"
 #include "q4k_qsa.h"
 
 template <int NT, int GRP_C = 0, uint32_t KT_C = 0xffffffffu>
 __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_attn_fast_entry(const q4a_attn a) {
     Q4_DYNAMIC_SMEM(unsigned char, lds);
     q4k_attn_fast<NT, GRP_C, KT_C>(q4_item(), lds, a);
+}
+
+template <int NT> __global__ void Q4_LAUNCH_BOUNDS(NT, 2) q4k_attn_rows_entry(const q4a_attn a) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_attn_rows<NT>(q4_item(), lds, a);
 }
 
 template <int NT> __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_attn_fast_merge_entry(const q4a_attn a) {
@@ -444,7 +450,8 @@ void q4g_qsa_score_fast(q4g_stream_t s, const q4a_qsa_sel & a0, int32_t max_pool
 }
 #endif
 
-void q4g_attn_fast(q4g_stream_t s, const q4a_attn & a0) {
+// rows: the partial results by gpu/q4k_attn_rows.h, the same bits
+static void q4g_attn_fast_launch(q4g_stream_t s, const q4a_attn & a0, bool rows) {
     (void) q4k_attn_args_check(a0, a0.seq.T_cap);
     q4a_attn       a     = a0;
     a.t0                 = 0;
@@ -470,6 +477,11 @@ void q4g_attn_fast(q4g_stream_t s, const q4a_attn & a0) {
                 k = &q4k_attn_fast_entry<q4k_attn_fast_nt, 8, q4a_kv_f32>;
             }
         }
+        static_assert(q4v_nt == q4k_attn_fast_nt, "both kernels are launched the same way");
+        if (rows) {
+            k   = &q4k_attn_rows_entry<q4v_nt>;
+            lds = q4k_attn_rows_lds();
+        }
         Q4_LAUNCH(k, dim3((unsigned) slots, (unsigned) a.kv.nkv, (unsigned) a.seq.T_cap),
                   dim3((unsigned) q4k_attn_fast_nt), (size_t) lds, s, a);
         Q4G_CHECK(Q4G(GetLastError)());
@@ -480,6 +492,18 @@ void q4g_attn_fast(q4g_stream_t s, const q4a_attn & a0) {
                   (size_t) (slots * 4), s, a);
         Q4G_CHECK(Q4G(GetLastError)());
     }
+}
+
+void q4g_attn_fast(q4g_stream_t s, const q4a_attn & a) {
+    q4g_attn_fast_launch(s, a, false);
+}
+
+void q4g_attn_rows(q4g_stream_t s, const q4a_attn & a) {
+    if (!q4g_attn_rows_supported(a)) {
+        throw q4::error("q4g_attn_rows: it takes 1 to 8 tokens of a layer with an indexer and FP16 rows of 256 values, "
+                        "8 heads to a KV head");
+    }
+    q4g_attn_fast_launch(s, a, true);
 }
 
 #if defined(Q4_GPU_CUDA)
@@ -629,6 +653,7 @@ void q4g_attn_fast_check() {
     q4g_check_kernel(&q4k_attn_fast_entry<q4k_attn_fast_nt, 8, q4a_kv_q8_0>, q4k_attn_fast_nt, "q4k_attn_fast<256, 8, q8_0>");
     q4g_check_kernel(&q4k_attn_fast_entry<q4k_attn_fast_nt, 8, q4a_kv_f16>, q4k_attn_fast_nt, "q4k_attn_fast<256, 8, f16>");
     q4g_check_kernel(&q4k_attn_fast_entry<q4k_attn_fast_nt, 8, q4a_kv_f32>, q4k_attn_fast_nt, "q4k_attn_fast<256, 8, f32>");
+    q4g_check_kernel(&q4k_attn_rows_entry<q4v_nt>, q4v_nt, "q4k_attn_rows<256>");
     q4g_check_kernel(&q4k_attn_fast_merge_entry<q4k_attn_fast_nt>, q4k_attn_fast_nt, "q4k_attn_fast_merge<256>");
     q4g_check_kernel(&q4k_router_fast_entry<q4k_attn_fast_nt>, q4k_attn_fast_nt, "q4k_router_fast<256>");
     q4g_check_kernel(&q4k_router_v2_entry<q4k_attn_fast_nt>, q4k_attn_fast_nt, "q4k_router_v2<256>");

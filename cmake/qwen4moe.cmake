@@ -916,9 +916,10 @@ if(MAYA_QWEN4MOE)
       set_tests_properties(q4_gpu_test_hc_tile_device PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
     endif()
     # the CPU's part of the routed experts: its bits against the card's own passes, and the two together; the prompt's
-    # products with 8-byte loads against the canonical ones; its attention over KV pages in host memory, block by block
+    # products with 8-byte loads against the canonical ones; its attention over KV pages in host memory, block by block;
+    # the attention of up to 8 tokens and the picks of any step over them, with 16-byte loads
     if(MAYA_ENABLE_CUDA AND TARGET q4_gpu)
-      foreach(_name lane_fast moe_share gemm_wide attn_near)
+      foreach(_name lane_fast moe_share gemm_wide attn_near kv_rows)
         if(EXISTS "${_q4_root}/tests/qwen4moe/gpu_real/q4_real_${_name}.cu")
           add_executable(q4_real_${_name} "${_q4_root}/tests/qwen4moe/gpu_real/q4_real_${_name}.cu")
           set_target_properties(q4_real_${_name} PROPERTIES CUDA_ARCHITECTURES "${Q4_CUDA_ARCHITECTURES}" CUDA_STANDARD 17)
