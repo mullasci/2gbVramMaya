@@ -942,6 +942,20 @@ def openai_to_messages(req: dict, deepseek: bool = False, glm_dsa: bool = False,
     return (messages if qwen4 else _late_system_to_user(messages)), tools, kwargs
 
 
+# Claude Code's system prompt begins with a line for Anthropic's billing: `x-anthropic-billing-header: cc_version=...;
+# cc_entrypoint=...;`.  The last part of the version is a checksum of the conversation, and so is `cch`, where it is
+# there.  A prompt goes on from what an engine still holds only as far as the two are the same, so with them every new
+# conversation would read all that follows the tools again.  To a local model they say nothing: here they never change.
+_BILLING_LINE = re.compile(r"x-anthropic-billing-header:(?: ?[a-z_]+=[^;\s]*;)+")
+_BILLING_SUMS = re.compile(r"(?<= cc_version=)(\d+\.\d+\.\d+\.)[0-9a-f]+|(?<= cch=)[0-9a-f]+")
+
+
+def steady_billing_line(system: str) -> str:
+    line = _BILLING_LINE.match(system)
+    return system if line is None else \
+        _BILLING_SUMS.sub(lambda m: (m[1] or "") + "0", line[0]) + system[line.end():]
+
+
 def anthropic_to_messages(req: dict, deepseek: bool = False, glm_dsa: bool = False, inkling: bool = False,
                           qwen4: bool = False, nemochonk: bool = False) -> tuple[list[dict], list[dict] | None, dict]:
     """Anthropic Messages -> (template messages, template tools, template kwargs).  glm_dsa, inkling: as
@@ -951,7 +965,7 @@ def anthropic_to_messages(req: dict, deepseek: bool = False, glm_dsa: bool = Fal
     system = req.get("system")
     if system:
         text = "\n\n".join(_text_of([part]) for part in system) if deepseek and isinstance(system, list) else _text_of(system)
-        messages.append({"role": "system", "content": text})
+        messages.append({"role": "system", "content": steady_billing_line(text)})
     for m in req.get("messages", []):
         content = m.get("content")
         if isinstance(content, str):

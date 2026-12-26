@@ -330,6 +330,33 @@ class RenderGoldens(unittest.TestCase):
 
 
 # ------------------------------------------------------------------------------------------------ efforts
+class BillingLine(unittest.TestCase):
+    """Claude Code's line for Anthropic's billing: its checksums differ from one conversation to the next, and the
+    prompt must not (what an engine holds of the last one would be of no use past them)."""
+
+    @staticmethod
+    def system(line: str, **flags) -> str:
+        req = {"system": [{"type": "text", "text": line}, {"type": "text", "text": "You are an agent. cch=12; stays."}],
+               "messages": [{"role": "user", "content": "Hello"}]}
+        return anthropic_to_messages(req, **flags)[0][0]["content"]
+
+    def test_the_checksums_do_not_change(self):
+        for flags in ({}, {"qwen4": True}, {"deepseek": True}):
+            for form in ("cc_version=2.1.261.{}; cc_entrypoint=cli;",
+                         "cc_version=2.1.170.{0}; cc_entrypoint=sdk-cli; cch={0};",
+                         "cc_version=2.1.261; cc_entrypoint=cli; cch={};"):
+                a, b = (self.system("x-anthropic-billing-header: " + form.format(x), **flags) for x in ("bf4", "00c3a"))
+                self.assertEqual(a, b)
+                self.assertTrue(a.endswith("You are an agent. cch=12; stays."), a)
+                self.assertIn(form.split(";")[0].split("{")[0], a)
+
+    def test_everything_else_stays(self):
+        for line in ("x-anthropic-billing-header: cc_version=2.1.261; cc_entrypoint=cli;",
+                     "x-anthropic-billing-header: something new", "You are an agent.",
+                     "Look at `x-anthropic-billing-header: cc_version=2.1.261.bf4; cch=00c3a;`"):
+            self.assertTrue(self.system(line).startswith(line), line)
+
+
 class EffortMap(unittest.TestCase):
     def prompt(self, **req):
         svc, tok = service()
