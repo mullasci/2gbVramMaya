@@ -85,6 +85,8 @@ inline std::vector<int32_t> fake_greedy(std::vector<int32_t> seq, uint32_t n_voc
     return out;
 }
 
+inline bool g_fake_parks = false;  // the next fake backends set sequences aside themselves (seq_park)
+
 // (outside the class: a default argument of the class's own constructor needs its initializers complete)
 struct fake_options {
     uint32_t n_vocab   = 96;
@@ -95,6 +97,7 @@ struct fake_options {
     bool     mtp       = false; // repeat the pending token
     int32_t  verify_window = 0;
     bool     per_slot_verify = false;
+    bool     parks = g_fake_parks;
 };
 
 class fake_backend final : public q4::backend {
@@ -115,6 +118,8 @@ class fake_backend final : public q4::backend {
     uint64_t             peak_rp_bytes = 0;  // the most bytes restore points held at once
     size_t               peak_rps      = 0;  // the most restore points held at once
     bool                 io            = true;  // state_io()
+    int64_t              parked = 0;           // the sequences set aside so far (seq_park)
+    bool                 fail_unpark = false;  // seq_unpark() throws
 
     explicit fake_backend(const options & o = options()) : o_(o) {
         info_.name          = "fake";
@@ -145,6 +150,7 @@ class fake_backend final : public q4::backend {
     q4::backend_counters counters() const override { return ctr_; }
 
     size_t restore_points_held() const { return rps_.size(); }
+    size_t parks_held() const { return parks_.size(); }
     // A point costs as the CPU reference's does, a whole sequence state at its length: 16 + 4 bytes an input
     static uint64_t rp_cost(int64_t pos) { return 16 + 4 * (uint64_t) pos; }
     uint64_t        restore_bytes_held() const {
@@ -389,6 +395,28 @@ class fake_backend final : public q4::backend {
         return q4::restore_point{id, pos, o_.rp_sizes ? rp_cost(pos) : 0};
     }
 
+    int32_t seq_park(int32_t seq) override {
+        seq_state & s = get(seq);
+        if (!o_.parks || s.toks.empty()) {
+            return -1;
+        }
+        const int32_t id = next_park_++;
+        parks_[id]       = s;
+        s                = seq_state();
+        ++parked;
+        return id;
+    }
+    void seq_unpark(int32_t seq, int32_t id) override {
+        const auto it = parks_.find(id);
+        if (it == parks_.end() || fail_unpark) {
+            throw q4::error("fake: no such sequence set aside");
+        }
+        get(seq) = it->second;
+        parks_.erase(it);
+    }
+    void     park_free(int32_t id) override { parks_.erase(id); }
+    uint64_t park_bytes(int32_t id) const override { return 16 + 4 * (uint64_t) parks_.at(id).toks.size(); }
+
     void rp_free(int32_t id) override { rps_.erase(id); }
 
     void seq_restore(int32_t seq, int32_t id) override {
@@ -463,6 +491,8 @@ class fake_backend final : public q4::backend {
     std::map<int32_t, seq_state> seqs_;
     std::map<int32_t, rp>        rps_;
     int32_t                      next_rp_ = 0;
+    std::map<int32_t, seq_state> parks_;
+    int32_t                      next_park_ = 0;
 };
 
 // --- in-memory pipes -----------------------------------------------------------------------------------------------

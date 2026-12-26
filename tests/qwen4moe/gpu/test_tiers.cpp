@@ -14,6 +14,8 @@
 //            as the card gets smaller: its prompt steps of 128 inputs, then of 64, then a refusal
 //   raw keys in RAM (the small card's start): cuts inside a pool, copies, states as bytes and restores leave the state
 //            of a new sequence with the same tokens
+//   set aside with the KV pages in RAM: a sequence comes back as it was, whatever ran in between, its restore points
+//            too, also when other sequences took its pages; with the pages in VRAM the backend says that it cannot
 //   ring     pinned memory short of the drive ring (a pin cap): the RAM tier's chunk goes back to the drive, the ring
 //            is pinned, every selected expert's table entry and bytes are right; a cap below one slot is refused
 //   tiers    (a) 50 % of the routed experts in VRAM, the others in pinned RAM read in place; (b) 30 % in VRAM by a
@@ -68,6 +70,7 @@
 #include "q4_dev_tiers.h"
 #include "q4_model.h"
 #include "q4_quant.h"
+#include "q4t_aside.h"
 #include "q4t_tiny_fitq.h"
 
 #include <chrono>
@@ -641,6 +644,15 @@ void test_small_cuts(const std::string & name) {
     std::printf("raw keys in RAM, %s: ok\n", name.c_str());
 }
 
+// A sequence set aside in the backend, where its KV pages lie in RAM (q4t_aside.h)
+void test_set_aside(const std::string & name) {
+    env_clear();
+    q4t::aside_report rep;
+    q4t::aside_cases("bench/qwen4moe/" + name + ".gguf", {256, {6}, 7, 5, 6}, rep);
+    CHECK(rep.fails == 0, "%s set aside: %d of %d checks", name.c_str(), rep.fails, rep.checks);
+    std::printf("set aside in the backend, %s: ok\n", name.c_str());
+}
+
 // ---- pinned memory short of the drive ring (q4_expert_tiers' pin cap; as the WSL2 driver's limit, or a refused pin):
 // the RAM tier's chunk goes back to the drive tier and the ring is pinned; then every selected expert's table entry
 // and address hold its bytes, over two rounds of every layer (the ring's slots reused). A cap below one ring slot is
@@ -1054,6 +1066,7 @@ int main(int argc, char ** argv) {
         test_head_host_plan();
         test_head_host_run("q4tiny-full");
         test_small_cuts("q4tiny-sparse");
+        test_set_aside("q4tiny-sparse");
     } catch (const std::exception & e) {
         CHECK(false, "head rows on the CPU: %s", e.what());
     }

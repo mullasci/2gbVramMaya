@@ -500,6 +500,13 @@ point is a copy of that block (66.2 MB for A35; 44,544 B for q4tiny-full with F1
 slot of a restore-point pool; `rp_take` and `seq_restore` are device-to-device copies on the compute queue, so they
 are ordered with the steps without a host wait.
 
+A sequence set aside (`seq_park`, one card with every KV page in RAM): the block above and the raw keys of its cells
+(256 B a cell and QSA layer) are copied to host memory, its pages are taken out of the slot's row of the page table, and
+its cells kept. `seq_unpark` puts all of it back into a slot; the restore points were the backend's all along. While it
+is aside its pages are missing from the pool (`q4_kv_pages::detach`), so a sequence that needs more than are left first
+makes the ones set aside move out, the oldest first: a copy in memory of their own, and the pages are free
+(`free_pages`). Held to the bytes of `seq_write` in the emulation and on a card (`tests/qwen4moe/q4t_aside.h`).
+
 ### 3.8 Queues and the per-step protocol
 
 ```cpp
@@ -1570,7 +1577,9 @@ Q4X_HD float q4x_roundf(float x);    // C roundf (half away from zero): t = trun
 
 ### 6.3 Graphs
 
-- A decode step (T = 1, the same flags) is captured once and replayed: every kernel reads T, n0, the pool counts and
+- A step that comes again and again is captured once and replayed: a token (T = 1), and one that verifies drafts (a
+  row for each of its up to 8 inputs). The end of a prompt can be as short, but it comes once: it runs kernel by kernel,
+  which is the quicker way then (by 4 to 11 ms on a GTX 1050). Every kernel reads T, n0, the pool counts and
   the slot from the device copy of the record and launches a grid sized for the capacity, skipping work past the live
   sizes (attention: `min(64, ⌈(top_k + kp − 1)/64⌉)` partial slots per token for QSA, 33 for A35, and 64 for dense
   layers, whose slots loop over their chunks: 4.8.7). Buffers come from arenas fixed at creation, so addresses do not
@@ -1578,6 +1587,9 @@ Q4X_HD float q4x_roundf(float x);    // C roundf (half away from zero): t = trun
 - With every expert in VRAM a step is one graph. With a RAM tier the step is split into one graph per span between
   MoE layers (the host acts at each MoE layer, 6.2), except where the kernels read the experts from host memory or the
   host answers them through flags (6.2, shared with the host): then it is one graph as well.
+- A captured step takes memory of the card that no plan counts: 8 to 10 MiB each for the 35B on a GTX 1050, of the
+  60 MiB its plan leaves free. With less than 24 MiB free a new one takes the place of the one that ran longest ago, and
+  a card without room for any runs these steps kernel by kernel too (there 0.5 ms more a token).
 - CUDA graphs via stream capture (CUDA 12.0), HIP graphs (HIP 5.7+). SYCL: eager on an in-order queue first; the
   `sycl_ext_oneapi_graph` extension later. The emulation runs eagerly. Graph runs must equal eager runs bit for bit
   (a Step 9 test).

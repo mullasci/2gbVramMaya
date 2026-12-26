@@ -6,8 +6,10 @@
 //   - the budget counts its peak: never more points, or more bytes, than allowed at any moment (room made before a
 //     point is taken), the root given up last;
 //   - kept conversations: a prompt that continues a conversation set aside takes it back (its points too); an agent's
-//     parent and a worker forked from the shared system prompt each go on from their own state; PAUSE keep pins one;
-//     the limits; what they hold (kept_bytes: the file's records' conversation sizes);
+//     parent and a worker forked from the shared system prompt each go on from their own state; a prompt that shares
+//     only the beginning of one leaves it whole, and leaves a point where it parted for the next; PAUSE keep pins one;
+//     the limits; what they hold (kept_bytes: the file's records' conversation sizes); all of it with conversations set
+//     aside as bytes and in the backend;
 //   - the file: written at the end, read at the next start; a file that is another model's, damaged (in its framing,
 //     or in bytes the backend refuses), or cut at any length is skipped without a fault, and the prompt reads from 0;
 //   - on the CPU reference with the tiny models: logits after a conversation taken back, from RAM and from the file of
@@ -149,10 +151,16 @@ bool has_line(const std::vector<std::string> & lines, const char * what) {
     return false;
 }
 
-// the live sequence holds what the convo says, and the answer is the one a fresh run gives
+// the live sequence holds what the convo says, its points are counted, and the answer is the one a fresh run gives
 void consistent(fake_backend & be, q4::convo & cv, const ids_t & ids, const answer & a, const char * what) {
     CHECKF(be.tokens(cv.seq()) == cv.live(), "%s: the sequence holds %zu inputs, the history %zu", what,
            be.tokens(cv.seq()).size(), cv.live().size());
+    uint64_t points = 0;
+    for (int64_t p : cv.point_positions()) {
+        points += be.rp_bytes_at(p) > 0 ? be.rp_bytes_at(p) : be.memory().state_per_seq;
+    }
+    CHECKF(points == cv.point_bytes(), "%s: %llu bytes of points, %llu counted", what, (unsigned long long) points,
+           (unsigned long long) cv.point_bytes());
     CHECKF(a.T == q4test::fake_greedy(ids, V, a.T.size()), "%s: other tokens than a fresh run", what);
 }
 
@@ -272,6 +280,70 @@ void test_budget_peak() {
     }
 }
 
+// Few points for a long chat: they lie close together near its end and further apart before it, so a prompt that goes
+// some way back reads at most about three times as much again as it went back, not all of it; and the beginning keeps
+// one for a while, so that a session which shares only that does not start from 0
+void test_spread() {
+    fake_backend::options bo;
+    bo.n_vocab = V;
+    fake_backend      be(bo);
+    q4::convo_options o;
+    o.points_max = 8;
+    o.every      = 32;
+    o.turn_id    = TURN;
+    q4::convo   cv(be, o, quiet());
+    const ids_t tools = cat({TURN}, run_of(300, 230));
+    const auto  begin = [&](uint64_t k) {  // the shared beginning, a folder's name, the rest of the system prompt, a turn
+        return cat(cat(cat(tools, run_of(310 + k, 6)), run_of(301, 50)), cat({TURN}, run_of(320 + k, 9)));
+    };
+    ids_t  p = begin(0);
+    answer a = ask(be, cv, p, 3);
+    // (n = 297: 296 and 287 are the ends, the root is 287 as well; 32 x 9 = 288, then 256, 192, 64)
+    CHECKF(a.snap_at == (std::vector<int64_t>{64, 192, 256, 287, 288, 296}), "planned %zu points", a.snap_at.size());
+    std::vector<int64_t> starts;  // where each turn began
+    const auto           turn = [&](uint64_t k) {
+        p = cat(p, head(a.T, 2));
+        starts.push_back((int64_t) p.size());
+        p = cat(p, cat({TURN}, run_of(330 + k, 8 + (size_t) (k * 7 % 11))));
+        a = ask(be, cv, p, 3);
+        consistent(be, cv, p, a, "a long chat");
+    };
+    const auto before = [&](int64_t at) {  // the point a prompt that parts at `at` goes on from
+        int64_t best = 0;
+        for (int64_t q : cv.point_positions()) {
+            best = q <= at ? std::max(best, q) : best;
+        }
+        return best;
+    };
+    for (uint64_t k = 0; k < 8; ++k) {
+        turn(k);
+    }
+    CHECKF(before(231) == 192, "after 8 turns the beginning has a point at %lld", (long long) before(231));
+    for (uint64_t k = 8; k < 90; ++k) {
+        turn(k);
+        CHECK(cv.point_positions().size() <= 8);
+        const int64_t len = (int64_t) p.size();
+        for (int64_t at : starts) {
+            CHECKF(at - before(at) <= 3 * (len - at) + 32, "%lld inputs back of %lld: %lld to read again",
+                   (long long) (len - at), (long long) len, (long long) (at - before(at)));
+        }
+    }
+    CHECK(before(400) == 287);  // (the root stays)
+    // ten turns back, with another question
+    const int64_t at   = starts[starts.size() - 10], from = before(at);
+    const ids_t   back = cat(head(p, (size_t) at), cat({TURN}, run_of(299, 12)));
+    const answer  b    = ask(be, cv, back, 3);
+    CHECKF(b.reused == from && from > 287, "ten turns back: %lld reused, not %lld", (long long) b.reused,
+           (long long) from);
+    consistent(be, cv, back, b, "ten turns back");
+    // a new session in another folder, after a short one
+    fake_backend be2(bo);
+    q4::convo    cv2(be2, o, quiet());
+    ask(be2, cv2, begin(1), 3);
+    const answer c = ask(be2, cv2, begin(2), 3);
+    CHECKF(c.reused == 192, "the second session goes on from %lld", (long long) c.reused);
+}
+
 // --- kept conversations --------------------------------------------------------------------------------------------
 
 q4::convo_options keep_opts() {
@@ -325,8 +397,9 @@ void test_kept() {
         CHECK(x.reused == 0);
         CHECK(cv.kept() <= 2);
         CHECK((cv.kept() == 0) == (cv.kept_bytes() == 0));
+        CHECK(k < 2 || be.parks_held() == (q4test::g_fake_parks ? cv.kept() : 0));  // (given up: gone there too)
     }
-    // the eviction order: the two most recent are still there, the first of them given up
+    // the order of giving up, of equally long ones: the two most recent are still there, the first of them is not
     {
         const ids_t p2 = cat({TURN}, run_of(62, 20));  // the third of the four, kept
         const ids_t p0 = cat({TURN}, run_of(60, 20));  // the first, given up
@@ -336,6 +409,42 @@ void test_kept() {
         answer k0 = ask(be, cv, p0, 2);
         CHECKF(k0.reused == 0, "the least recently used was not given up (reused %lld)", (long long) k0.reused);
         consistent(be, cv, p0, k0, "given up");
+    }
+    // equally long ones: the one used longest ago is given up
+    {
+        fake_backend be6(bo);
+        q4::convo    cv6(be6, keep_opts(), quiet());
+        ids_t        q[4];
+        for (uint64_t k = 0; k < 4; ++k) {
+            q[k] = cat({TURN}, run_of(140 + k, 25));
+            ask(be6, cv6, q[k], 3);
+        }
+        const answer a1 = ask(be6, cv6, q[1], 2), a0 = ask(be6, cv6, q[0], 2);
+        CHECKF(a1.reused == (int64_t) q[1].size() - 1 && a0.reused == 0, "the second reused %lld, the first %lld",
+               (long long) a1.reused, (long long) a0.reused);
+    }
+    // a parent, then more workers than are kept: the parent, longer than any of them, is still there. But it is not
+    // kept for ever: once enough have come after it, it goes too
+    {
+        fake_backend be5(bo);
+        q4::convo    cv5(be5, keep_opts(), quiet());
+        const ids_t  p = cat({TURN}, run_of(150, 200));
+        const answer a5 = ask(be5, cv5, p, 4);
+        const auto   work = [&](uint64_t from, uint64_t n) {
+            for (uint64_t k = 0; k < n; ++k) {
+                ask(be5, cv5, cat({TURN}, run_of(from + k, 30)), 3);
+                CHECK(cv5.kept() <= 2);
+            }
+        };
+        work(160, 7);
+        const ids_t p2 = cat(cat(p, head(a5.T, 3)), run_of(151, 5));
+        answer      b5 = ask(be5, cv5, p2, 3);
+        CHECKF(b5.reused == (int64_t) p.size() + 3, "after seven workers the parent reused %lld",
+               (long long) b5.reused);
+        consistent(be5, cv5, p2, b5, "a parent after its workers");
+        work(170, 30);
+        answer c5 = ask(be5, cv5, cat(p2, run_of(152, 5)), 3);
+        CHECKF(c5.reused == 0, "after thirty more the parent is still kept (%lld)", (long long) c5.reused);
     }
     // a short conversation is not set aside (keep_min)
     q4::convo_options o2 = keep_opts();
@@ -364,6 +473,129 @@ void test_kept() {
     answer y = ask(be4, cv4, worker, 3);
     consistent(be4, cv4, worker, y, "no io");
     CHECK(cv4.kept() == 0);
+}
+
+// A conversation set aside, a short one after it, then a prompt that begins like the first: the first one is whole at
+// its own next turn, whoever takes its beginning
+void test_beginning() {
+    fake_backend::options bo;
+    bo.n_vocab        = V;
+    bo.n_seq_max      = 1;
+    const ids_t sys   = cat({TURN}, run_of(100, 60));
+    const ids_t chat  = cat(sys, cat({TURN}, run_of(101, 200)));
+    const ids_t side  = cat({TURN}, run_of(102, 5));  // (under keep_min: not set aside itself)
+    const ids_t other = cat(sys, cat({TURN}, run_of(103, 30)));
+    for (const bool pin : {false, true}) {
+        fake_backend be(bo);
+        {
+            q4::convo_options o = keep_opts();
+            o.keep_max          = pin ? 0 : 3;
+            o.keep_min          = 20;
+            q4::convo cv(be, o, quiet());
+            answer    a = ask(be, cv, chat, 6);
+            if (pin) {
+                cv.keep();
+            }
+            ids_t so_far = cat(chat, head(a.T, 5));
+            for (uint64_t round = 0; round < 3; ++round) {
+                answer s = ask(be, cv, side, 3);
+                consistent(be, cv, side, s, "a side request");
+                const size_t kept = cv.kept();  // (the first chat; without the pin also the rounds' other ones)
+                CHECKF(kept == (pin ? 1u : 1u + (size_t) round), "%zu conversations kept, round %d", kept, (int) round);
+                CHECK(cv.kept_bytes() >= 8 * chat.size());  // (its tokens, and as much again in its state)
+                const uint64_t held   = cv.kept_bytes();
+                const ids_t    begins = cat(other, run_of(110 + round, 4));
+                answer         x      = ask(be, cv, begins, 4);
+                CHECKF(x.reused == (int64_t) sys.size(), "the system prompt: %lld reused", (long long) x.reused);
+                consistent(be, cv, begins, x, "another chat on the same system prompt");
+                CHECKF(cv.kept() == kept, "%zu conversations kept beside another chat, not %zu", cv.kept(), kept);
+                CHECK(q4test::g_fake_parks ? cv.kept_bytes() > 0 : cv.kept_bytes() == held);
+                answer s2 = ask(be, cv, side, 3);  // (the other chat has no pin: this one does not push the first out)
+                consistent(be, cv, side, s2, "a second side request");
+                const ids_t next = cat(so_far, cat({TURN}, run_of(120 + round, 9)));
+                answer      b    = ask(be, cv, next, 4);
+                CHECKF(b.reused == (int64_t) so_far.size(), "the first chat goes on from %lld of %zu",
+                       (long long) b.reused, so_far.size());
+                consistent(be, cv, next, b, "the first chat again");
+                so_far = cat(next, head(b.T, 3));
+                if (pin) {
+                    cv.keep();
+                }
+            }
+        }
+        CHECKF(be.parks_held() == 0 && be.restore_points_held() == 0, "%zu sequences and %zu points left behind",
+               be.parks_held(), be.restore_points_held());
+    }
+    // a backend that cannot give a sequence back: read from 0, nothing left behind, and the next one works
+    if (q4test::g_fake_parks) {
+        fake_backend be(bo);
+        q4::convo_options o = keep_opts();
+        o.keep_min          = 20;
+        std::vector<std::string> log;
+        q4::convo                cv(be, o, into(log));
+        ask(be, cv, chat, 4);
+        ask(be, cv, side, 3);
+        CHECK(be.parks_held() == 1);
+        be.fail_unpark = true;
+        answer x       = ask(be, cv, cat(chat, run_of(130, 4)), 3);
+        CHECK(x.reused == 0 && be.parks_held() == 0 && has_line(log, "refused"));
+        consistent(be, cv, cat(chat, run_of(130, 4)), x, "after a refusal");
+        be.fail_unpark = false;
+        ask(be, cv, side, 3);
+        answer y = ask(be, cv, cat(chat, run_of(130, 4)), 3);
+        CHECK(y.reused == (int64_t) chat.size() + 3);
+    }
+}
+
+// An agent's system prompt that names the folder it works in: the second session parts from the first one there and
+// reads all of it, but leaves a point a little before the place, and the sessions after it go on from that
+void parting(int keep_max) {
+    fake_backend::options bo;
+    bo.n_vocab = V;
+    fake_backend      be(bo);
+    q4::convo_options o = keep_opts();
+    o.keep_max          = keep_max;
+    o.part_least        = 16;
+    o.part_before       = 4;
+    q4::convo   cv(be, o, quiet());
+    const ids_t tools = cat({TURN}, run_of(200, 60)), rest = run_of(201, 12);
+    // a session: the shared beginning (its first `n` tokens), the folder, the rest of the system prompt, a user's turn
+    const auto session = [&](uint64_t k, size_t n = 61) {
+        return cat(cat(cat(head(tools, n), run_of(210 + k, 5)), rest), cat({TURN}, run_of(240 + k, 15)));
+    };
+    const auto at = [](const answer & a, int64_t p) {
+        return std::find(a.snap_at.begin(), a.snap_at.end(), p) != a.snap_at.end();
+    };
+    const answer a = ask(be, cv, session(0), 3);
+    if (keep_max > 0) {  // (then it is the one set aside that the next session is alike to)
+        ask(be, cv, cat({TURN}, run_of(299, 6)), 2);
+    }
+    const answer b = ask(be, cv, session(1), 3);
+    CHECK(a.reused == 0 && b.reused == 0 && !at(a, 57) && at(b, 57));
+    ids_t  so_far = session(2);
+    answer c      = ask(be, cv, so_far, 3);
+    CHECKF(c.reused == 57 && !at(c, 57), "the third session goes on from %lld", (long long) c.reused);
+    consistent(be, cv, so_far, c, "the third session");
+    for (uint64_t turn = 0; turn < 12; ++turn) {  // (many turns, each with points of its own: the shared one stays)
+        so_far   = cat(cat(so_far, head(c.T, 2)), cat({TURN}, run_of(260 + turn, 9)));
+        c        = ask(be, cv, so_far, 3);
+        CHECK(c.reused >= (int64_t) so_far.size() - 10);
+    }
+    const answer d = ask(be, cv, session(3), 3);
+    CHECKF(d.reused == 57, "a session after a long one goes on from %lld", (long long) d.reused);
+    const answer e = ask(be, cv, session(4, 58), 3);  // (three tokens earlier: that is what the distance is for)
+    CHECKF(e.reused == 57, "a session that parts a little earlier goes on from %lld", (long long) e.reused);
+    const answer f = ask(be, cv, session(5, 40), 3), g = ask(be, cv, session(6, 40), 3);
+    CHECKF(f.reused == 0 && at(f, 36) && g.reused == 36, "sessions that part much earlier: %lld and %lld reused",
+           (long long) f.reused, (long long) g.reused);
+    // nothing is planned where the prompt can go on from close by, nor for a beginning too short to matter
+    const answer h = ask(be, cv, cat(session(6, 40), run_of(290, 5)), 3), i = ask(be, cv, session(7, 15), 3);
+    CHECK(h.reused >= 70 && !at(h, 66) && i.reused == 0 && !at(i, 11));
+}
+
+void test_parting() {
+    parting(0);
+    parting(2);
 }
 
 // PAUSE keep: the prompt's state survives other conversations until its next turn
@@ -551,7 +783,7 @@ void test_file() {
         std::vector<uint64_t> conv;
         file_records(good, conv);
         CHECKF(conv.size() == 2, "%zu records in the file", conv.size());
-        CHECKF(conv.size() == 2 && kept_b == conv[1], "kept_bytes %llu, the record's conversation %llu",
+        CHECKF(conv.size() == 2 && (kept_b == conv[1] || q4test::g_fake_parks), "kept_bytes %llu, the record's %llu",
                (unsigned long long) kept_b, (unsigned long long) (conv.size() == 2 ? conv[1] : 0));
     }
     {  // a save cut short left its .tmp: the next start removes it
@@ -561,6 +793,21 @@ void test_file() {
         cv.load();
         CHECK(!std::filesystem::exists(tmp));
         CHECK(cv.kept() == 2);
+    }
+
+    // writing the file leaves every conversation as it was: the live one goes on, the kept one comes back
+    {
+        fake_backend be(bo);
+        q4::convo    cv(be, o, quiet());
+        answer       xa = ask(be, cv, a1, 5), xb = ask(be, cv, b1, 5);
+        CHECK(be.parked == (q4test::g_fake_parks ? 1 : 0));
+        cv.save();
+        CHECK(slurp(file) == good);
+        const ids_t fb = cat(cat(b1, head(xb.T, 4)), run_of(94, 3)), fa = cat(cat(a1, head(xa.T, 4)), run_of(95, 3));
+        answer      yb = ask(be, cv, fb, 3), ya = ask(be, cv, fa, 3);
+        CHECK(yb.reused == (int64_t) b1.size() + 4 && ya.reused == (int64_t) a1.size() + 4);
+        consistent(be, cv, fa, ya, "after a file was written");
+        spit(file, good);
     }
 
     // the next start: both come back
@@ -578,6 +825,11 @@ void test_file() {
         const ids_t f2 = cat(cat(b1, head(rb.T, 4)), run_of(93, 3));
         answer      y  = ask(be, cv, f2, 3);
         consistent(be, cv, f2, y, "after the file");
+        const ids_t f3 = cat(head(a1, a1.size() - 1), run_of(97, 5));  // (from a point: the prompt's end before)
+        answer      z  = ask(be, cv, f3, 3);
+        consistent(be, cv, f3, z, "from a point after the file");
+        CHECKF(z.reused == (x.reused > 0 ? (int64_t) a1.size() - 1 : 0) || kept == nullptr,
+               "from the point at %zu: %lld reused", a1.size() - 1, (long long) z.reused);
         return std::make_pair(x.reused, y.reused);
     };
     size_t kept = 0;
@@ -636,6 +888,26 @@ void test_file() {
         r = restart(o, &lines, &kept);
         CHECK(kept == 1);
         CHECK(has_line(lines, "is not read"));
+    }
+    // three conversations and room for two: the one used longest ago is left out
+    {
+        const ids_t       c1 = cat({TURN}, run_of(98, 35));
+        q4::convo_options oa = o;
+        const auto        write = [&](const q4::convo_options & with) {
+            fake_backend be(bo);
+            q4::convo    cv(be, with, quiet());
+            ask(be, cv, a1, 5);
+            ask(be, cv, b1, 5);
+            ask(be, cv, c1, 5);
+            CHECK(cv.kept() == 2);
+            cv.save();
+        };
+        write(oa);
+        oa.file_bytes = std::filesystem::file_size(file) - 1;
+        write(oa);
+        r = restart(o, nullptr, nullptr);
+        CHECKF(r.first == 0 && r.second == (int64_t) b1.size() + 4, "reused %lld and %lld", (long long) r.first,
+               (long long) r.second);
     }
     // a file over the cap is not read
     q4::convo_options o3 = o;
@@ -817,9 +1089,13 @@ int main() {
         void (*fn)();
     };
     const part parts[] = {
-        {"kinds", test_kinds},   {"budget peak", test_budget_peak}, {"kept", test_kept},
-        {"pause keep", test_pause_keep}, {"long answer", test_long_answer}, {"file", test_file},
-        {"cold", test_cold},
+        {"kinds", test_kinds},   {"budget peak", test_budget_peak}, {"spread", test_spread}, {"kept", test_kept},
+        {"beginning", test_beginning}, {"parting", test_parting}, {"pause keep", test_pause_keep},
+        {"long answer", test_long_answer}, {"file", test_file}, {"cold", test_cold},
+        {"in place:", [] { q4test::g_fake_parks = true; }},  // from here on the fake backend sets sequences aside
+        {"budget peak", test_budget_peak}, {"kept", test_kept}, {"beginning", test_beginning},
+        {"parting", test_parting}, {"pause keep", test_pause_keep}, {"long answer", test_long_answer},
+        {"file", test_file}, {"cold", test_cold},
         {"cpu full", [] { test_cpu("full"); }},  {"cpu split", [] { test_cpu("split"); }},
         {"cpu sparse", [] { test_cpu("sparse"); }}, {"cpu wide", [] { test_cpu("wide"); }},
     };

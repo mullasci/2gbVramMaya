@@ -78,12 +78,15 @@ checklist `serve/test_qwen4moe_contract.py` follows.
   in its log (as maya-ling's `ling env:` line, serve/test_ling_contract.py:147). qwen4moe's are the restore points'
   (7.2): `MAYA_Q4_SNAPSHOTS` (how many are kept, 0..64, default 8), `MAYA_Q4_SNAPSHOT_MIB` (the MiB they may hold
   together, default what one sequence holds at the full context; 0 keeps none) and `MAYA_Q4_SNAPSHOT_EVERY` (one
-  every N tokens of a long prompt too, default 4096; 0: only the one at its end), all three on the start line
+  every N tokens of a long prompt too, default 4096, and 524288, next to never, on a GPU whose KV pages lie in VRAM,
+  where a point does too; 0: only the one at its end), all three on the start line
   `maya-qwen4moe: env ...` (9.4); `MAYA_Q4_SNAPSHOT_WRITTEN` (one every N written tokens, default 1024; 0: none; they give up only each other
   and the prompt's other points, never its root, `len - 1` or last-turn point);
-  the kept conversations' (7.3): `MAYA_Q4_SLOT_KEEP` (1: on; default 0), `MAYA_Q4_SLOT_CAP` (kept besides the live
-  one, 0..64, default 4), `MAYA_Q4_SLOT_MIN` (the shortest kept, tokens, default 1024), `MAYA_Q4_SLOT_MIB` (the RAM
-  they hold, default 0: no limit), `MAYA_Q4_SLOT_FILE` (default `<model file>.q4slots`) and `MAYA_Q4_SLOT_FILE_MIB`
+  the kept conversations' (7.3): `MAYA_Q4_SLOT_KEEP` (1: on, 0: off; unset: on, but without the file, where the
+  backend sets them aside in place, else off), `MAYA_Q4_SLOT_CAP` (kept besides the live one, 0..64, default 4, or
+  16 where they are kept without being asked for: the RAM is the limit there),
+  `MAYA_Q4_SLOT_MIN` (the shortest kept, tokens, default 1024), `MAYA_Q4_SLOT_MIB` (the RAM they hold, 0: no limit;
+  unset: no limit, or a quarter of the free RAM where they are kept without being asked for), `MAYA_Q4_SLOT_FILE` (default `<model file>.q4slots`) and `MAYA_Q4_SLOT_FILE_MIB`
   (its cap, default 16384); the watchdog's `MAYA_Q4_WATCHDOG_S` (seconds, default 1800, 0: off; 1.6); the
   drafting's `MAYA_Q4_DRAFT_IDS` (the requests `--drafting auto` measures on, 8: a file of a line of comma-separated
   ids each; the server writes it for `auto`, in the model's own tokenizer and chat template with thinking off, once
@@ -729,9 +732,13 @@ size whatever p, on every backend; restoring it cuts the K/V, the indexer keys a
   STOP, PAUSE and an end id; a request stopped while its prompt is read keeps what it read);
 - points are planned before a prompt is read, in this order of priority: `len(prompt) - 1` (before the last prompt
   token); the root (`shared=`, else where the prompt's second turn token `<|im_start|>` is: the end of the system
-  prompt and tools); where its last `<|im_start|>` is (a next turn that drops the reasoning leaves the previous
-  prompt there: pattern 4); `marks=` and `tail=` (7.4); one every `MAYA_Q4_SNAPSHOT_EVERY` tokens (4096; the
-  latest first); then one every `MAYA_Q4_SNAPSHOT_WRITTEN` written tokens (1024), so a restart inside the answer
+  prompt and tools); a second root where the prompt parts from the conversation it is most alike to, the live one or
+  one set aside, when that lies 1,024 tokens or more past what it can go on from (an agent's system prompt that names
+  the folder it works in: the first session in another folder goes on from the point before, the ones after it from there;
+  64 tokens before the place, as the next ones may part a little earlier); where its last `<|im_start|>` is (a next turn that drops the reasoning leaves the previous
+  prompt there: pattern 4); `marks=` and `tail=` (7.4); multiples of `MAYA_Q4_SNAPSHOT_EVERY` tokens (4096): the last
+  one, the one before it, then each twice as far from the next one as that is from the one after it; then one every
+  `MAYA_Q4_SNAPSHOT_WRITTEN` written tokens (1024), so a restart inside the answer
   (the soft close, the loop guard, a fair slice: pattern 3) re-reads at most that many. The turn token's id is
   found by its text in `tokenizer.ggml.tokens`;
 - a new prompt goes on from the longest of: the live state when it is a prefix of the prompt and shorter than it;
@@ -741,8 +748,11 @@ size whatever p, on every backend; restoring it cuts the K/V, the indexer keys a
   reads from 0 with `reused = 0`;
 - they are bounded twice: at most `MAYA_Q4_SNAPSHOTS` / `--prompt-cache` (8) and at most `MAYA_Q4_SNAPSHOT_MIB` MiB
   together. The budget counts its peak: room is made BEFORE a point is taken (the backend says what a point at a
-  given length will hold), so neither limit is passed at any moment, not even while a prompt is read. The least
-  recently used (taken or restored) are given up first, a root point last; a point larger than the whole budget is
+  given length will hold), so neither limit is passed at any moment, not even while a prompt is read. Given up first
+  is the one that costs least to lose: what lies between it and the point before it, which a prompt that parts behind
+  it reads again, over its distance from the end, as most prompts part near that. So the points lie close together
+  near the end and ever further apart before it. The prompt's `len - 1` and last-turn points go after the others, a
+  root point last; a point larger than the whole budget is
   not taken, and 0 keeps none (a prompt is then reused from the live state only). The budget's default is what one
   sequence holds at the full context (its recurrent state and its K/V at `--max-context`); since a point is the
   recurrent state alone, that holds many. The start's log says both limits (`maya-qwen4moe: env ...`, 9.4);
@@ -764,8 +774,21 @@ With `MAYA_Q4_SLOT_KEEP=1` every conversation is kept that way (the DeepSeek des
 conversations kept"): when a prompt continues a kept conversation further than the live one, the live one is set
 aside and the other taken back, reading only its new tokens; a live conversation that a prompt would cut by
 `MAYA_Q4_SLOT_MIN` tokens or more is set aside first (an agent's parent stays whole while a worker goes on from the
-shared system prompt's root point). At most `MAYA_Q4_SLOT_CAP` are kept, within `MAYA_Q4_SLOT_MIB`, the least
-recently used given up first. At QUIT and at the end of input the live and kept conversations (the most recently
+shared system prompt's root point), and a kept one that a prompt would cut by as much stays kept, the prompt going on
+from a copy (a new chat behind the parent's system prompt, right after another request). At most `MAYA_Q4_SLOT_CAP` are
+kept, within `MAYA_Q4_SLOT_MIB`. Given up first is the one of the least worth: its length when it was set aside (what
+it costs to read it again) on top of the worth of the last one given up. So of equally long ones the one used longest
+ago goes first, and a long one outlives many short ones: an agent's parent waits through its workers.
+
+A GPU backend with one card and all of its KV pages in RAM sets a conversation aside in place (`seq_park`,
+q4_backend.h): it notes whose pages they are and copies only the recurrent state and the indexer's raw keys, so a side
+request in a chat of 100,000 tokens costs a tenth of a second and not seconds. The pages come from the one pool that
+holds the context. When a prompt needs more than are free, the conversations set aside first move out of theirs into
+memory of their own. The other backends, and a copy, keep the bytes. As it costs so little there, and as reading a long
+chat again takes such a card minutes, conversations are kept there without `MAYA_Q4_SLOT_KEEP` too, in RAM alone (not
+under `--parallel`); `0` turns that off.
+
+At QUIT and at the end of input the live and kept conversations (the most recently
 used first, within `MAYA_Q4_SLOT_FILE_MIB`) are written to `MAYA_Q4_SLOT_FILE` under a temporary name and renamed;
 the next start reads them back as kept ones, all that was written (before READY). The file (STATE.md section 4) is tied to the engine version, the model
 file (name, size and a fingerprint of its bytes), the architecture, the K/V type and the MTP flag; each conversation has its own CRC-32 and is
@@ -917,7 +940,7 @@ and cannot be requested through GEN.
 | `maya-qwen4moe: context <n>, kv <f16|q8> ... <x> GiB at the full context, recurrent state <y> MiB, restore points at most <k> and <m> MiB (...)` | start |
 | `maya-qwen4moe: env MAYA_Q4_SNAPSHOT_WRITTEN=<n> (...)[ --prompt-cache <k>]` | start (7.2) |
 | `maya-qwen4moe: env MAYA_Q4_NO_REUSE=<0|1> (<why>)` | start: reuse on, or every prompt read from 0 (7.2) |
-| `maya-qwen4moe: env MAYA_Q4_SLOT_KEEP=<0|1> ...` | start: the kept conversations' knobs and file (1.2, 7.3) |
+| `maya-qwen4moe: env MAYA_Q4_SLOT_KEEP=<0|1> ...`, `... env MAYA_Q4_SLOT_KEEP unset: ...` | start: the kept conversations' knobs and file (1.2, 7.3); the second where they are kept without being asked for |
 | `maya-qwen4moe: slots: set aside / took back / gave up / read <n> conversations from <file> / wrote <n> conversations (...) to <file> / ... is not read: <why>` | kept conversations (7.3) |
 | `maya-qwen4moe: end ids <id> <text>, ... (llama.cpp's end-of-generation set ...; Maya's server stops on <|im_end|> and <|endoftext|> only, ...)` | start: the end set (4.4); `end ids <ids> (--eos)` with `--eos` |
 | `drafting: <choice> - <why>` | start |

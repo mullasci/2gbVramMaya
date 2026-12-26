@@ -946,6 +946,15 @@ if(MAYA_QWEN4MOE)
                WORKING_DIRECTORY "${_q4_root}")
       set_tests_properties(q4_gpu_test_ram_blocks PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
     endif()
+    # sequences set aside in the backend, their KV pages in RAM: tests/qwen4moe/q4t_aside.h with several pages each
+    if((MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP) AND UNIX AND
+       EXISTS "${_q4_root}/tests/qwen4moe/gpu_real/q4_real_aside.cpp")
+      add_executable(q4_real_aside "${_q4_root}/tests/qwen4moe/gpu_real/q4_real_aside.cpp")
+      target_include_directories(q4_real_aside PRIVATE "${_q4_root}/tests/qwen4moe")
+      target_link_libraries(q4_real_aside PRIVATE ${_q4_backend_libs} q4_core)
+      add_test(NAME q4_gpu_test_aside_device COMMAND q4_real_aside --skip-if-no-device WORKING_DIRECTORY "${_q4_root}")
+      set_tests_properties(q4_gpu_test_aside_device PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
+    endif()
     # the verify step's top-k lists (row_top) on the card: tests/qwen4moe/q4t_row_top.h's full set, no model file
     if((MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP) AND UNIX AND EXISTS "${_q4_root}/tests/qwen4moe/gpu_real/q4_real_row_top.cpp")
       add_executable(q4_real_row_top "${_q4_root}/tests/qwen4moe/gpu_real/q4_real_row_top.cpp")

@@ -376,6 +376,11 @@ class q4_kv_pages {
     // dst gets as many pages as src has (its old ones are returned first); the (src page, dst page) pairs are what the
     // device copies. Throws q4::error when the pool is short.
     std::vector<std::pair<int32_t, int32_t>> copy(int32_t src, int32_t dst);
+    // The slot's pages in order, taken out of it: no slot's and not free either, until attach() gives them to an empty
+    // slot or give() returns them to the pool.
+    std::vector<int32_t> detach(int32_t slot);
+    void                 attach(int32_t slot, const std::vector<int32_t> & pages);
+    void                 give(const std::vector<int32_t> & pages);
 
     const std::vector<int32_t> & table() const { return tab_; }
     int32_t                      page(int32_t slot, int64_t cell) const;  // -1: none

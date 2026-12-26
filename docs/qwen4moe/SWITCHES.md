@@ -75,10 +75,10 @@ Described with the protocol they belong to: [PROTOCOL.md](PROTOCOL.md), 1.2 and 
 |---|---|---|
 | `MAYA_Q4_SNAPSHOTS` | `8` (0..64) | Restore points kept (`--prompt-cache N` wins) |
 | `MAYA_Q4_SNAPSHOT_MIB` | what one sequence holds at the full context | The MiB they may hold together; `0` keeps none |
-| `MAYA_Q4_SNAPSHOT_EVERY` | `4096` | One every N tokens of a long prompt; `0`: only at its end |
+| `MAYA_Q4_SNAPSHOT_EVERY` | `4096`; on a GPU with its KV pages in VRAM `524288` | Also at multiples of N tokens of a long prompt, close together at its end and further apart before; `0`: only at its end |
 | `MAYA_Q4_SNAPSHOT_WRITTEN` | `1024` | One every N written tokens; `0`: none |
-| `MAYA_Q4_SLOT_KEEP` | `0` | `1`: every conversation is kept (kept conversations) |
-| `MAYA_Q4_SLOT_CAP` | `4` (0..64) | Kept besides the live one |
+| `MAYA_Q4_SLOT_KEEP` | unset, `0`, `1` | `1`: a conversation that another request interrupts is kept, so its next turn reads only its own text (kept conversations), and at the end they are written to a file. `0`: only one is held, and a side request makes the next turn read the whole chat again. Unset: kept, in RAM alone and within a quarter of the free RAM, where that costs next to nothing: on one card with its KV pages in RAM (the "small card" start, see `MAYA_Q4_GPU_HEAD_HOST`, or `MAYA_Q4_GPU_KV_RAM=1`); elsewhere as `0` |
+| `MAYA_Q4_SLOT_CAP` | `4` (0..64); `16` with `MAYA_Q4_SLOT_KEEP` unset | Kept besides the live one |
 | `MAYA_Q4_SLOT_MIN` | `1024` | The shortest kept, in tokens |
 | `MAYA_Q4_SLOT_MIB` | `0` (no limit) | The RAM they hold |
 | `MAYA_Q4_SLOT_FILE` | `<model file>.q4slots` | Where they are kept at the end |

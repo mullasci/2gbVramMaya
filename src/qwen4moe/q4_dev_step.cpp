@@ -1189,6 +1189,37 @@ std::vector<std::pair<int32_t, int32_t>> q4_kv_pages::copy(int32_t src, int32_t 
     return pairs;
 }
 
+std::vector<int32_t> q4_kv_pages::detach(int32_t slot) {
+    if (slot < 0 || slot >= n_slots_) {
+        fail("q4_kv_pages: bad slot");
+    }
+    const auto           at = tab_.begin() + (std::ptrdiff_t) slot * max_pages_;
+    std::vector<int32_t> pages(at, at + count_[(size_t) slot]);
+    std::fill(at, at + count_[(size_t) slot], -1);
+    count_[(size_t) slot] = 0;
+    ++version_;
+    return pages;
+}
+
+void q4_kv_pages::attach(int32_t slot, const std::vector<int32_t> & pages) {
+    if (slot < 0 || slot >= n_slots_ || count_[(size_t) slot] != 0 || pages.size() > (size_t) max_pages_) {
+        fail("q4_kv_pages: pages for a slot that is not empty, or too many");
+    }
+    std::copy(pages.begin(), pages.end(), tab_.begin() + (std::ptrdiff_t) slot * max_pages_);
+    count_[(size_t) slot] = (int32_t) pages.size();
+    ++version_;
+}
+
+void q4_kv_pages::give(const std::vector<int32_t> & pages) {
+    for (size_t k = pages.size(); k-- > 0;) {
+        free_.push_back(pages[k]);
+        if (ordered_) {
+            std::push_heap(free_.begin(), free_.end(), std::greater<int32_t>());
+        }
+    }
+    ++version_;
+}
+
 int32_t q4_kv_pages::page(int32_t slot, int64_t cell) const {
     if (slot < 0 || slot >= n_slots_ || cell < 0) {
         return -1;

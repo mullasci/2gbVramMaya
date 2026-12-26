@@ -1020,11 +1020,12 @@ void test_state_kv() {
         const int32_t n_pages = 1 + (int32_t) (rng() % 12), slots = 1 + (int32_t) (rng() % 4), maxp = 1 + (int32_t) (rng() % 6);
         const int32_t P       = 256;
         q4_kv_pages   pg(n_pages, P, slots, maxp);
-        std::vector<int64_t> len((size_t) slots, 0);
+        std::vector<int64_t>              len((size_t) slots, 0);
+        std::vector<std::vector<int32_t>> aside;  // the pages of slots taken out of the table
         for (int op = 0; op < 200; ++op) {
             const int32_t  s   = (int32_t) (rng() % (uint32_t) slots);
             const uint64_t ver = pg.version();
-            switch (rng() % 3) {
+            switch (rng() % 5) {
                 case 0: {
                     const int64_t n  = (int64_t) (rng() % (uint32_t) (P * 7));
                     const bool    ok = pg.reserve(s, n);
@@ -1040,6 +1041,34 @@ void test_state_kv() {
                     const int64_t n = (int64_t) (rng() % (uint32_t) (P * 7));
                     pg.truncate(s, n);
                     len[(size_t) s] = std::min<int64_t>(len[(size_t) s], (n + P - 1) / P);
+                    break;
+                }
+                case 2: {
+                    const auto at = pg.table().begin() + (ptrdiff_t) s * maxp;
+                    const std::vector<int32_t> had(at, at + pg.n_pages(s));
+                    aside.push_back(pg.detach(s));
+                    CHECK(aside.back() == had && pg.version() != ver);
+                    len[(size_t) s] = 0;
+                    break;
+                }
+                case 3: {
+                    if (aside.empty()) {
+                        break;
+                    }
+                    const std::vector<int32_t> pages = aside.back();
+                    if (len[(size_t) s] == 0) {
+                        pg.attach(s, pages);
+                        len[(size_t) s] = (int64_t) pages.size();
+                        const auto at = pg.table().begin() + (ptrdiff_t) s * maxp;
+                        CHECK(std::vector<int32_t>(at, at + pg.n_pages(s)) == pages);
+                    } else {
+                        CHECK(pages.empty() || throws([&] { pg.attach(s, pages); }));  // (its slot is in use)
+                        const int32_t was = pg.n_free();
+                        pg.give(pages);
+                        CHECK(pg.n_free() == was + (int32_t) pages.size());
+                    }
+                    CHECK(pg.version() != ver);
+                    aside.pop_back();
                     break;
                 }
                 default: {
@@ -1059,6 +1088,12 @@ void test_state_kv() {
             // every slot holds its pages; no page twice; the free list holds the rest
             std::vector<int> seen((size_t) n_pages, 0);
             int              used = 0;
+            for (const auto & pages : aside) {
+                for (int32_t p : pages) {
+                    CHECK(p >= 0 && p < n_pages && seen[(size_t) p]++ == 0);
+                    ++used;
+                }
+            }
             for (int32_t q = 0; q < slots; ++q) {
                 CHECK(pg.n_pages(q) == len[(size_t) q]);
                 for (int32_t k = 0; k < maxp; ++k) {
@@ -1081,7 +1116,7 @@ void test_state_kv() {
         CHECK(pg.n_pages(1) == 1 && pg.n_pages(0) == 3 && pg.n_free() == 0);
         CHECK(pg.copy(1, 0).size() == 1 && pg.n_pages(0) == 1 && pg.n_free() == 2);  // fits with dst's own pages
     }
-    std::printf("pages: 50 random runs of 200 reserve / truncate / copy against a model\n");
+    std::printf("pages: 50 random runs of 200 reserve / truncate / copy / detach / attach / give against a model\n");
 }
 
 // q4_dev_wait over a fake event that completes after a number of polls

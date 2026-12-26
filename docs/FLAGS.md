@@ -238,7 +238,7 @@ All engine binaries accept `--help` for their built-in flag summary and `--serve
 - **Calibration, ablation & parity:** `--cal-file FILE`, `--ignore-cal`, `--recalibrate`, `--repeatable` (bit-exact across runs/lanes; forces FP32 prefill residual), `--ablate FILE` (`--ablate-default`, `--ablate-layer`, `--ablate-scale`), `--control-vector FILE`, `--control-vector-scaled`, `--control-vector-layer-range A B`, `--cvec-mode add|project`, `--cvec-dir per-layer|single:L`.
 - **Scoring & diagnostics:** `--info`, `--check-file`, `--ppl FILE`, `--kld FILE`, `--kld-save OUT`, `--chunks N`, `--bench-lane [LAYER]`, `--parts-check`, `--parts N`, `--dump-logits FILE`, `--encode-image` / `--dump-image` / `--size WxH`.
 - **Key environment variables:**
-  - `MAYA_Q4_SLOT_KEEP=1` (plus `MAYA_Q4_SLOT_CAP`, `MAYA_Q4_SLOT_MIN`, `MAYA_Q4_SLOT_MIB`, `MAYA_Q4_SLOT_FILE`, `MAYA_Q4_SLOT_FILE_MIB`): Park idle conversations in RAM/disk and persist across restarts.
+  - `MAYA_Q4_SLOT_KEEP=1` (plus `MAYA_Q4_SLOT_CAP`, `MAYA_Q4_SLOT_MIN`, `MAYA_Q4_SLOT_MIB`, `MAYA_Q4_SLOT_FILE`, `MAYA_Q4_SLOT_FILE_MIB`): Park idle conversations in RAM/disk and persist across restarts. Unset, they are parked in RAM alone on one card with its KV pages in RAM (`0`: not).
   - `MAYA_Q4_SNAPSHOTS`, `MAYA_Q4_SNAPSHOT_MIB`, `MAYA_Q4_SNAPSHOT_EVERY`, `MAYA_Q4_SNAPSHOT_WRITTEN`: Prompt restore-point budget and cadence.
   - `MAYA_Q4_RES16`: CUDA prompt residual precision (`2`/`fp16` default, `1`/`bf16`, `0` FP32; ignored under `--repeatable`).
   - `MAYA_Q4_GPU_PEER=0`: Disable direct GPU-to-GPU peer copies and stage through host RAM.

@@ -51,11 +51,6 @@ void put_u64(std::vector<uint8_t> & o, uint64_t v) {
     }
 }
 
-void put_bytes(std::vector<uint8_t> & o, const std::vector<uint8_t> & b) {
-    put_u64(o, (uint64_t) b.size());
-    o.insert(o.end(), b.begin(), b.end());
-}
-
 // A reader that checks every length against the bytes left before it uses it.
 struct reader {
     const uint8_t * p;
@@ -106,21 +101,32 @@ struct reader {
 }  // namespace
 
 uint32_t crc32_of(const uint8_t * data, size_t n, uint32_t crc) {
-    static uint32_t table[256];
+    static uint32_t t[8][256];  // t[k][b]: byte b with k zero bytes behind it
     static bool     made = [] {
         for (uint32_t i = 0; i < 256; ++i) {
             uint32_t c = i;
             for (int k = 0; k < 8; ++k) {
                 c = (c & 1u) ? 0xEDB88320u ^ (c >> 1) : c >> 1;
             }
-            table[i] = c;
+            t[0][i] = c;
+        }
+        for (int k = 1; k < 8; ++k) {
+            for (uint32_t i = 0; i < 256; ++i) {
+                t[k][i] = t[0][t[k - 1][i] & 0xFFu] ^ (t[k - 1][i] >> 8);
+            }
         }
         return true;
     }();
     (void) made;
     crc = ~crc;
-    for (size_t i = 0; i < n; ++i) {
-        crc = table[(crc ^ data[i]) & 0xFFu] ^ (crc >> 8);
+    for (; n >= 8; n -= 8, data += 8) {
+        const uint32_t a = crc ^ ((uint32_t) data[0] | (uint32_t) data[1] << 8 | (uint32_t) data[2] << 16 |
+                                  (uint32_t) data[3] << 24);
+        crc = t[7][a & 0xFFu] ^ t[6][(a >> 8) & 0xFFu] ^ t[5][(a >> 16) & 0xFFu] ^ t[4][a >> 24] ^ t[3][data[4]] ^
+              t[2][data[5]] ^ t[1][data[6]] ^ t[0][data[7]];
+    }
+    for (; n > 0; --n, ++data) {
+        crc = t[0][(crc ^ *data) & 0xFFu] ^ (crc >> 8);
     }
     return ~crc;
 }
@@ -129,7 +135,6 @@ struct convo::impl {
     struct point {
         int32_t  id    = -1;
         int64_t  pos   = 0;
-        uint64_t used  = 0;
         uint64_t bytes = 0;
         bool     root  = false;
         bool     prot  = false;  // the current prompt's len - 1 or last-turn point: given up just before the root
@@ -139,20 +144,27 @@ struct convo::impl {
         bool                 root = false;
         std::vector<uint8_t> bytes;
     };
+    // A conversation set aside: its state and its points as bytes, or, where the backend can hold it (seq_park), its
+    // number there and its points as they were
     struct kept_conv {
         std::vector<int32_t>    hist;
         std::vector<uint8_t>    state;
         std::vector<kept_point> pts;
+        int32_t                 park = -1;
+        std::vector<point>      points;    // (park >= 0)
+        uint64_t                held = 0;  // (park >= 0) what the state and the points hold in the backend
         uint64_t                used   = 0;
+        uint64_t                worth  = 0;  // kept_limit: the lowest is given up
         bool                    pinned = false;
 
         uint64_t bytes() const {
-            uint64_t b = state.size() + hist.size() * sizeof(int32_t);
+            uint64_t b = held + state.size() + hist.size() * sizeof(int32_t);
             for (const kept_point & k : pts) {
                 b += k.bytes.size();
             }
             return b;
         }
+        size_t n_points() const { return park >= 0 ? points.size() : pts.size(); }
     };
 
     backend &     be;
@@ -173,6 +185,7 @@ struct convo::impl {
 
     std::vector<kept_conv> kept;
     uint64_t               kept_b = 0;
+    uint64_t               given_up = 0;  // the highest worth of those given up so far
     // the steering setting the live and kept conversations were read with (set_steer); 0 = none
     uint32_t steer_key  = 0;
     bool     steer_seen = false;
@@ -230,24 +243,35 @@ struct convo::impl {
         }
     }
 
-    // gives up the least recently used point: the current prompt's len - 1 and last-turn points only when no other
+    // What losing a point costs: a prompt that parts behind it reads again what lies between it and the point before.
+    // That counts the less, the further the point is from the end, as most prompts part near it. So the points left lie
+    // close together near the end and ever further apart towards the beginning.
+    double loss(const point & p) const {
+        int64_t before = 0;
+        for (const point & q : pts) {
+            before = q.pos < p.pos ? std::max(before, q.pos) : before;
+        }
+        return (double) (p.pos - before) / (double) ((int64_t) live.size() - p.pos + 1);
+    }
+
+    // gives up the point that costs least to lose: the current prompt's len - 1 and last-turn points only when no other
     // is left, a root one after them; passes < 3 stops earlier (1: neither, 2: no root); false: none left
     bool evict_one(size_t keep = SIZE_MAX, int passes = 3) {
-        size_t lru = SIZE_MAX;
-        for (int pass = 0; pass < passes && lru == SIZE_MAX; ++pass) {
+        size_t low = SIZE_MAX;
+        for (int pass = 0; pass < passes && low == SIZE_MAX; ++pass) {
             for (size_t i = 0; i < pts.size(); ++i) {
                 if (i == keep || (pass < 2 && pts[i].root) || (pass == 0 && pts[i].prot)) {
                     continue;
                 }
-                if (lru == SIZE_MAX || pts[i].used < pts[lru].used) {
-                    lru = i;
+                if (low == SIZE_MAX || loss(pts[i]) < loss(pts[low])) {
+                    low = i;
                 }
             }
         }
-        if (lru == SIZE_MAX) {
+        if (low == SIZE_MAX) {
             return false;
         }
-        free_point(lru);
+        free_point(low);
         return true;
     }
 
@@ -280,7 +304,7 @@ struct convo::impl {
             be.rp_free(rp.id);
             return;
         }
-        pts.push_back(point{rp.id, rp.pos, ++tick, bytes, root, prot});
+        pts.push_back(point{rp.id, rp.pos, bytes, root, prot});
         pts_bytes += bytes;
         while (over(0, 0) && evict_one(pts.size() - 1, passes)) {
         }
@@ -309,16 +333,18 @@ struct convo::impl {
     }
 
     // --- where a prompt can go on from -------------------------------------------------------------------------
+    // how many inputs two histories have in common from the first on
+    static int64_t alike(const std::vector<int32_t> & a, const std::vector<int32_t> & b) {
+        const size_t m = std::min(a.size(), b.size());
+        return (int64_t) (std::mismatch(a.begin(), a.begin() + (ptrdiff_t) m, b.begin()).first - a.begin());
+    }
+
     // the longest usable prefix of ids (shorter than ids) that a history and its points reach; *at_point: the
     // position of the point used (-1: the history goes on as it is)
     static int64_t reach(const std::vector<int32_t> & hist, const std::vector<int64_t> & positions,
                          const std::vector<int32_t> & ids, int64_t * at_point) {
         const int64_t n   = (int64_t) ids.size();
-        const int64_t m   = std::min<int64_t>((int64_t) hist.size(), n);
-        int64_t       lcp = 0;
-        while (lcp < m && hist[(size_t) lcp] == ids[(size_t) lcp]) {
-            ++lcp;
-        }
+        const int64_t lcp = alike(hist, ids);
         *at_point = -1;
         if (lcp == (int64_t) hist.size() && lcp < n) {
             return lcp;
@@ -349,17 +375,45 @@ struct convo::impl {
         for (const kept_point & p : c.pts) {
             v.push_back(p.pos);
         }
+        for (const point & p : c.points) {
+            v.push_back(p.pos);
+        }
         return v;
     }
 
     // --- conversations set aside -------------------------------------------------------------------------------
+    // what the backend holds of a conversation that is given up
+    void let_go(kept_conv & c) {
+        if (c.park >= 0) {
+            be.park_free(c.park);
+            c.park = -1;
+        }
+        for (const point & p : c.points) {
+            be.rp_free(p.id);
+        }
+        c.points.clear();
+        c.held = 0;
+    }
+
     void kept_erase(size_t i) {
         kept_b -= std::min(kept_b, kept[i].bytes());
+        let_go(kept[i]);
         kept.erase(kept.begin() + (ptrdiff_t) i);
     }
 
+    // The conversation out of the list, for the caller
+    kept_conv kept_take(size_t i) {
+        kept_conv c = std::move(kept[i]);
+        kept_b -= std::min(kept_b, c.bytes());
+        kept.erase(kept.begin() + (ptrdiff_t) i);
+        return c;
+    }
+
     // the limits: keep_max unpinned ones (and one pinned beyond), keep_bytes (one is kept even when it alone is
-    // over); the least recently used given up first, the pinned ones last, never `newest`
+    // over); given up is the one of the lowest worth, the pinned ones last, never `newest`. A conversation's worth when
+    // it is set aside is its length, which is what it costs to read it again, on top of what was given up last. So
+    // short ones go before a long one, the one used longest ago first among equals, and a long one goes in the end when
+    // enough others came after it: an agent's parent outlives its workers, however many come one after the other.
     // (extra: more allowed, as when the file is read: save() writes the live conversation and a pinned one too)
     void kept_limit(size_t newest, size_t extra = 0) {
         const size_t cap = (size_t) std::max(0, o.keep_max) + extra;
@@ -373,48 +427,54 @@ struct convo::impl {
             if (!too_many && !too_big) {
                 return;
             }
-            size_t lru = SIZE_MAX;
-            for (int pass = 0; pass < 2 && lru == SIZE_MAX; ++pass) {
+            size_t     low  = SIZE_MAX;
+            const auto less = [&](size_t a, size_t b) {
+                return kept[a].worth != kept[b].worth ? kept[a].worth < kept[b].worth : kept[a].used < kept[b].used;
+            };
+            for (int pass = 0; pass < 2 && low == SIZE_MAX; ++pass) {
                 for (size_t i = 0; i < kept.size(); ++i) {
                     if (i == newest || (pass == 0 && kept[i].pinned)) {
                         continue;
                     }
-                    if (lru == SIZE_MAX || kept[i].used < kept[lru].used) {
-                        lru = i;
+                    if (low == SIZE_MAX || less(i, low)) {
+                        low = i;
                     }
                 }
             }
-            if (lru == SIZE_MAX) {
+            if (low == SIZE_MAX) {
                 if (newest < kept.size() && kept.size() == 1 && too_many) {
                     kept_erase(newest);  // (keep_max 0 and not pinned)
                 }
                 return;
             }
-            say(fmt("maya-qwen4moe: slots: gave up a kept conversation of %zu tokens (%.1f MiB; the least recently "
-                    "used)", kept[lru].hist.size(), mib(kept[lru].bytes())));
-            kept_erase(lru);
-            if (newest != SIZE_MAX && lru < newest) {
+            say(fmt("maya-qwen4moe: slots: gave up a kept conversation of %zu tokens (%.1f MiB; the shortest, or used "
+                    "longest ago)", kept[low].hist.size(), mib(kept[low].bytes())));
+            given_up = std::max(given_up, kept[low].worth);
+            kept_erase(low);
+            if (newest != SIZE_MAX && low < newest) {
                 --newest;
             }
         }
     }
 
-    // Sets the live conversation aside as bytes. move: the live sequence is emptied (its points freed); else a copy
-    // is kept and the live one goes on as it is.
+    // Sets the live conversation aside. move: the live sequence is emptied, and the conversation stays in the backend
+    // where that can hold it (seq_park), else its bytes are kept and its points freed. Not move: its bytes are kept and
+    // the live one goes on as it is.
     void set_aside(bool move) {
         if (live.empty() || seq < 0 || steer_key != 0) {  // (a steered conversation is not set aside)
             return;
         }
         kept_conv c;
         try {
-            c.hist = live;
-            be.seq_write(seq, c.state);
-            for (const point & p : pts) {
-                kept_point k;
-                k.pos  = p.pos;
-                k.root = p.root;
-                be.rp_write(p.id, k.bytes);
-                c.pts.push_back(std::move(k));
+            c.park = move ? be.seq_park(seq) : -1;
+            if (c.park >= 0) {
+                c.held = be.park_bytes(c.park) + pts_bytes;
+                c.hist.swap(live);
+                c.points.swap(pts);
+                pts_bytes = 0;
+            } else {
+                c.hist = live;
+                write_live(c, pts);
             }
         } catch (const std::exception & e) {
             say(std::string("maya-qwen4moe: slots: could not set a conversation aside: ") + e.what());
@@ -424,30 +484,45 @@ struct convo::impl {
             return;
         }
         c.used   = ++tick;
+        c.worth  = given_up + (uint64_t) c.hist.size();
         c.pinned = pinned;
-        say(fmt("maya-qwen4moe: slots: set aside a conversation of %zu tokens (%.1f MiB, %zu restore points%s)",
-                c.hist.size(), mib(c.bytes()), c.pts.size(), c.pinned ? ", kept for its next turn" : ""));
+        say(fmt("maya-qwen4moe: slots: set aside a conversation of %zu tokens (%.1f MiB, %zu restore points%s%s)",
+                c.hist.size(), mib(c.bytes()), c.n_points(), c.park >= 0 ? ", in place" : "",
+                c.pinned ? ", kept for its next turn" : ""));
+        const bool in_place = c.park >= 0;
         kept_b += c.bytes();
         kept.push_back(std::move(c));
         kept_limit(kept.size() - 1);
         if (move) {
-            free_all_points();
-            be.seq_clear(seq);
+            if (!in_place) {
+                free_all_points();
+                be.seq_clear(seq);
+            }
             live.clear();
             pinned = false;
         }
     }
 
-    // The live sequence becomes c (taken out of the list by the caller). Throws after cleaning up: the live
-    // sequence is then empty.
-    void take_back(kept_conv c) {
+    // The live sequence becomes c, which is out of the list. c's bytes stay as they are; what the backend held of it is
+    // the live sequence's then. Throws after cleaning up: the live sequence is then empty.
+    void take_back(kept_conv & c) {
         free_all_points();
         try {
-            be.seq_read(get_seq(), c.state.data(), c.state.size());
+            if (c.park >= 0) {
+                be.seq_unpark(get_seq(), c.park);
+                c.park = -1;
+            } else {
+                be.seq_read(get_seq(), c.state.data(), c.state.size());
+            }
             if (be.seq_len(seq) != (int64_t) c.hist.size()) {
                 throw error(fmt("it holds %lld inputs, its history %zu", (long long) be.seq_len(seq), c.hist.size()));
             }
             live = c.hist;
+            pts.swap(c.points);
+            c.held = 0;
+            for (const point & p : pts) {
+                pts_bytes += p.bytes;
+            }
             for (const kept_point & k : c.pts) {
                 const restore_point rp = be.rp_read(k.bytes.data(), k.bytes.size());
                 if (rp.pos > (int64_t) live.size()) {
@@ -458,6 +533,7 @@ struct convo::impl {
             }
         } catch (...) {
             free_all_points();
+            let_go(c);
             live.clear();
             try {
                 be.seq_clear(seq);
@@ -486,6 +562,12 @@ struct convo::impl {
         int64_t at_live = -1;
         int64_t r_live  = cold ? 0 : reach(live, live_positions(), ids, &at_live);
 
+        // where ids part from the conversation they are most alike to (plan)
+        int64_t part = alike(live, ids);
+        for (const kept_conv & c : kept) {
+            part = std::max(part, alike(c.hist, ids));
+        }
+
         // a kept conversation that goes further (never for a cold request: every prompt is read from token 0)
         size_t  best   = SIZE_MAX;
         int64_t r_best = r_live;
@@ -501,9 +583,18 @@ struct convo::impl {
         }
         const bool keep_on = io && (o.keep_max > 0 || pinned);
         if (best != SIZE_MAX) {
-            kept_conv c = std::move(kept[best]);
-            kept_b -= std::min(kept_b, c.bytes());
-            kept.erase(kept.begin() + (ptrdiff_t) best);
+            kept_conv c = kept_take(best);
+            // A prompt that shares only the beginning with it (the system prompt) is another conversation's: this one
+            // stays set aside for its own next turn, and the prompt goes on from a copy
+            int64_t root_at = 0;
+            for (const kept_point & p : c.pts) {
+                root_at = p.root ? std::max(root_at, p.pos) : root_at;
+            }
+            for (const point & p : c.points) {
+                root_at = p.root ? std::max(root_at, p.pos) : root_at;
+            }
+            c.pinned         = c.pinned && r_best <= root_at;  // (its own follow-up goes on past the root)
+            const bool stays = c.pinned || (o.keep_max > 0 && (int64_t) c.hist.size() - r_best >= o.keep_min);
             if (keep_on && ((int64_t) live.size() >= o.keep_min || pinned)) {
                 set_aside(true);
             } else {
@@ -513,7 +604,16 @@ struct convo::impl {
                 pinned = false;
             }
             try {
-                take_back(std::move(c));
+                const bool in_place = c.park >= 0;
+                take_back(c);
+                if (stays && in_place) {
+                    pinned = c.pinned;
+                    set_aside(false);
+                    pinned = false;
+                } else if (stays) {
+                    kept_b += c.bytes();
+                    kept.push_back(std::move(c));
+                }
             } catch (const std::exception & e) {
                 say(std::string("maya-qwen4moe: slots: a kept conversation was refused (read from 0): ") + e.what());
             }
@@ -538,10 +638,9 @@ struct convo::impl {
 
         // bring the live sequence there
         if (at_live >= 0) {
-            for (point & p : pts) {
+            for (const point & p : pts) {
                 if (p.pos == at_live) {
                     be.seq_restore(seq, p.id);
-                    p.used = ++tick;
                     break;
                 }
             }
@@ -564,11 +663,12 @@ struct convo::impl {
         if (reused > 0 && reused == n - 1 && !have) {
             take_here(false, true);
         }
-        plan(ids, mk, reused, snap_at);
+        plan(ids, mk, reused, part, snap_at);
         return reused;
     }
 
-    void plan(const std::vector<int32_t> & ids, const convo_marks & mk, int64_t from, std::vector<int64_t> & at) {
+    void plan(const std::vector<int32_t> & ids, const convo_marks & mk, int64_t from, int64_t part,
+              std::vector<int64_t> & at) {
         at.clear();
         if (!points_on()) {
             return;
@@ -600,6 +700,9 @@ struct convo::impl {
             }
         }
         want(mk.shared > 0 ? mk.shared : second, true);
+        if (part < n && part - from >= o.part_least) {
+            want(part - o.part_before, true);
+        }
         want(last, false);
         for (point & p : pts) {  // the points the next turn goes on from: given up after the others (written ones too)
             p.prot = p.prot || p.pos == n - 1 || (last > 0 && p.pos == last);
@@ -610,9 +713,9 @@ struct convo::impl {
         if (mk.tail > 0) {
             want(mk.tail, false);  // (the server's tail=<pos>: a position of this prompt, as marks and shared are)
         }
-        if (o.every > 0 && n >= 2) {
+        if (o.every > 0 && n >= 2) {  // the last one first, each twice as far from the next one as that from the one after
             int64_t p = ((n - 2) / o.every) * o.every;
-            for (int k = 0; p > from && k < o.points_max; p -= o.every, ++k) {
+            for (int64_t step = o.every; p > from; p -= step, step *= 2) {
                 want(p, false);
             }
         }
@@ -690,19 +793,57 @@ struct convo::impl {
     // --- the file ----------------------------------------------------------------------------------------------
     std::filesystem::path path() const { return std::filesystem::u8path(o.file); }
 
-    static void put_conv(std::vector<uint8_t> & body, const kept_conv & c) {
-        put_u64(body, c.used);
-        put_u8(body, c.pinned ? 1 : 0);
-        put_u64(body, (uint64_t) c.hist.size());
+    // A conversation's record: its body's length and CRC-32, then the body, whose large parts (gigabytes in a long
+    // chat) go to the file from where they are. Returns the record's bytes; 0: over `room`, nothing written.
+    static uint64_t put_conv(std::ostream & f, const kept_conv & c, uint64_t room) {
+        std::vector<uint8_t> first, count;
+        put_u64(first, c.used);
+        put_u8(first, c.pinned ? 1 : 0);
+        put_u64(first, (uint64_t) c.hist.size());
         for (int32_t t : c.hist) {
-            put_u32(body, (uint32_t) t);
+            put_u32(first, (uint32_t) t);
         }
-        put_bytes(body, c.state);
-        put_u32(body, (uint32_t) c.pts.size());
-        for (const kept_point & k : c.pts) {
-            put_u64(body, (uint64_t) k.pos);
-            put_u8(body, k.root ? 1 : 0);
-            put_bytes(body, k.bytes);
+        put_u64(first, (uint64_t) c.state.size());
+        put_u32(count, (uint32_t) c.pts.size());
+        std::vector<std::vector<uint8_t>> heads(c.pts.size());  // each point's position, kind and length
+        std::vector<const std::vector<uint8_t> *> parts = {&first, &c.state, &count};
+        for (size_t i = 0; i < c.pts.size(); ++i) {
+            put_u64(heads[i], (uint64_t) c.pts[i].pos);
+            put_u8(heads[i], c.pts[i].root ? 1 : 0);
+            put_u64(heads[i], (uint64_t) c.pts[i].bytes.size());
+            parts.push_back(&heads[i]);
+            parts.push_back(&c.pts[i].bytes);
+        }
+        uint64_t n   = 0;
+        uint32_t crc = 0;
+        for (const auto * p : parts) {
+            n += p->size();
+        }
+        if (n + 12 > room) {
+            return 0;
+        }
+        for (const auto * p : parts) {
+            crc = crc32_of(p->data(), p->size(), crc);
+        }
+        std::vector<uint8_t> lead;
+        put_u64(lead, n);
+        put_u32(lead, crc);
+        f.write((const char *) lead.data(), (std::streamsize) lead.size());
+        for (const auto * p : parts) {
+            f.write((const char *) p->data(), (std::streamsize) p->size());
+        }
+        return n + 12;
+    }
+
+    // What the live sequence holds, and points of it, as c's bytes
+    void write_live(kept_conv & c, const std::vector<point> & points) {
+        be.seq_write(seq, c.state);
+        for (const point & p : points) {
+            kept_point k;
+            k.pos  = p.pos;
+            k.root = p.root;
+            be.rp_write(p.id, k.bytes);
+            c.pts.push_back(std::move(k));
         }
     }
 
@@ -714,77 +855,80 @@ struct convo::impl {
             say("maya-qwen4moe: slots: the conversation is steered: nothing is written to the file");
             return;
         }
-        std::vector<kept_conv> all;
-        if (!live.empty() && seq >= 0) {
-            kept_conv c;
-            try {
-                c.hist = live;
-                be.seq_write(seq, c.state);
-                for (const point & p : pts) {
-                    kept_point k;
-                    k.pos  = p.pos;
-                    k.root = p.root;
-                    be.rp_write(p.id, k.bytes);
-                    c.pts.push_back(std::move(k));
-                }
-                c.used   = ++tick;
-                c.pinned = pinned;  // (PAUSE keep's pin, as the record says; a reader ignores it)
-                all.push_back(std::move(c));
-            } catch (const std::exception & e) {
-                say(std::string("maya-qwen4moe: slots: the live conversation could not be written: ") + e.what());
-            }
-        }
         std::vector<size_t> order;
         for (size_t i = 0; i < kept.size(); ++i) {
             order.push_back(i);
         }
         std::sort(order.begin(), order.end(), [&](size_t a, size_t b) { return kept[a].used > kept[b].used; });
 
-        std::vector<uint8_t> head;
-        head.insert(head.end(), FILE_MAGIC, FILE_MAGIC + 4);
-        put_u32(head, FILE_VERSION);
-        put_u32(head, (uint32_t) o.key.size());
-        head.insert(head.end(), o.key.begin(), o.key.end());
-
-        std::vector<std::vector<uint8_t>> recs;
-        uint64_t                          total = head.size() + 8;
-        size_t                            n_tok = 0;
-        auto                              add   = [&](const kept_conv & c) {
-            std::vector<uint8_t> body;
-            put_conv(body, c);
-            std::vector<uint8_t> r;
-            put_u64(r, (uint64_t) body.size());
-            put_u32(r, crc32_of(body.data(), body.size()));
-            r.insert(r.end(), body.begin(), body.end());
-            if (r.size() > o.file_bytes || total > o.file_bytes - r.size()) {
-                say(fmt("maya-qwen4moe: slots: a conversation of %zu tokens (%.1f MiB) is not written: the file "
-                                                   "would be over its %.0f MiB",
-                                                   c.hist.size(), mib(r.size()), mib(o.file_bytes)));
-                return;
-            }
-            total += r.size();
-            n_tok += c.hist.size();
-            recs.push_back(std::move(r));
+        const auto header = [&](size_t records) {
+            std::vector<uint8_t> h(FILE_MAGIC, FILE_MAGIC + 4);
+            put_u32(h, FILE_VERSION);
+            put_u32(h, (uint32_t) o.key.size());
+            h.insert(h.end(), o.key.begin(), o.key.end());
+            put_u32(h, (uint32_t) records);
+            put_u32(h, crc32_of(h.data(), h.size()));
+            return h;
         };
-        for (const kept_conv & c : all) {
-            add(c);
-        }
-        for (size_t i : order) {
-            add(kept[i]);
-        }
-        put_u32(head, (uint32_t) recs.size());
-        put_u32(head, crc32_of(head.data(), head.size()));
-
         const std::filesystem::path p   = path();
         std::filesystem::path       tmp = p;
         tmp += ".tmp";
         std::error_code ec;
+        size_t          n_rec = 0, n_tok = 0;
+        uint64_t        total = header(0).size();
         {
+            // one conversation after another, each one's bytes given up once they are written; the header again at the
+            // end, when the number of records is known
             std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
-            f.write((const char *) head.data(), (std::streamsize) head.size());
-            for (const auto & r : recs) {
-                f.write((const char *) r.data(), (std::streamsize) r.size());
+            f.write((const char *) header(0).data(), (std::streamsize) total);
+            const auto add = [&](const kept_conv & c, uint64_t tokens) {
+                const uint64_t n = put_conv(f, c, o.file_bytes - std::min(o.file_bytes, total));
+                if (n == 0) {
+                    say(fmt("maya-qwen4moe: slots: a conversation of %zu tokens (%.1f MiB) is not written: the file "
+                            "would be over its %.0f MiB", (size_t) tokens, mib(c.bytes()), mib(o.file_bytes)));
+                    return;
+                }
+                total += n;
+                n_tok += (size_t) tokens;
+                ++n_rec;
+            };
+            int32_t aside = -1;  // the live conversation, while those that the backend holds are written
+            if (!live.empty() && seq >= 0) {
+                try {
+                    kept_conv c;
+                    c.hist = live;
+                    write_live(c, pts);
+                    c.used   = ++tick;
+                    c.pinned = pinned;  // (PAUSE keep's pin, as the record says; a reader ignores it)
+                    add(c, live.size());
+                } catch (const std::exception & e) {
+                    say(std::string("maya-qwen4moe: slots: the live conversation could not be written: ") + e.what());
+                }
+                if (std::any_of(kept.begin(), kept.end(), [](const kept_conv & c) { return c.park >= 0; })) {
+                    aside = be.seq_park(seq);
+                }
             }
+            for (size_t i : order) {
+                kept_conv & k = kept[i];
+                if (k.park < 0) {
+                    add(k, k.hist.size());
+                    continue;
+                }
+                kept_conv c;
+                c.hist   = k.hist;
+                c.used   = k.used;
+                c.pinned = k.pinned;
+                be.seq_unpark(get_seq(), k.park);
+                k.park = -1;
+                write_live(c, k.points);
+                k.park = be.seq_park(seq);
+                add(c, c.hist.size());
+            }
+            if (aside >= 0) {
+                be.seq_unpark(seq, aside);
+            }
+            f.seekp(0);
+            f.write((const char *) header(n_rec).data(), (std::streamsize) header(n_rec).size());
             f.flush();
             if (!f) {
                 f.close();
@@ -801,8 +945,8 @@ struct convo::impl {
                 ec.message());
             return;
         }
-        say(fmt("maya-qwen4moe: slots: wrote %zu conversation%s (%zu tokens, %.1f MiB) to ", recs.size(),
-                recs.size() == 1 ? "" : "s", n_tok, mib(total)) +
+        say(fmt("maya-qwen4moe: slots: wrote %zu conversation%s (%zu tokens, %.1f MiB) to ", n_rec,
+                n_rec == 1 ? "" : "s", n_tok, mib(total)) +
             o.file);
     }
 
@@ -928,6 +1072,7 @@ struct convo::impl {
                 continue;
             }
             c.used   = (uint64_t) (n_rec - i);
+            c.worth  = (uint64_t) c.hist.size();
             c.pinned = false;
             kept_b += c.bytes();
             kept.push_back(std::move(c));
@@ -945,6 +1090,9 @@ convo::convo(backend & be, const convo_options & o, log_fn log) : p_(new impl(be
 
 convo::~convo() {
     try {
+        for (auto & c : p_->kept) {
+            p_->let_go(c);
+        }
         p_->free_all_points();
         if (p_->seq >= 0) {
             p_->be.seq_free(p_->seq);

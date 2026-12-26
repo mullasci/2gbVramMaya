@@ -864,12 +864,12 @@ void test_long_prompt() {
     reply       a = e.ask(gen_line(6, p, NO_END));
     check_answer(a, p.size(), 6, {END_A, END_B}, "long");
     CHECK(a.T == q4test::fake_greedy(p, V, 6, no_end()));
-    // steps end at the chunk size and at the restore points kept (the last 3 multiples of 64, then len - 1)
+    // steps end at the chunk size and at the restore points kept (the multiples 128, 256 and 320 of 64, then len - 1)
     std::vector<int64_t> reads;
     for (const std::string & l : a.pp) {
         reads.push_back(std::stoll(words(l)[1]));
     }
-    const std::vector<int64_t> want = {100, 192, 256, 320, 349, 350};
+    const std::vector<int64_t> want = {100, 128, 228, 256, 320, 349, 350};
     CHECKF(reads == want, "PP reads %zu", reads.size());
     CHECK(e.be.restore_points_held() == 4);
     CHECK(e.be.peak_rps == 4);
@@ -901,7 +901,7 @@ void test_long_prompt() {
     CHECK(r3.reused() == (int64_t) s.size() + 3);
 }
 
-// at most snapshots_max restore points: the least recently used is given up
+// at most snapshots_max restore points: the one that costs least to lose is given up, the first one here
 void test_cache_limits() {
     for (int max : {2, 8}) {
         engine e(fake_backend::options(), [max](q4::serve_options & o) {
@@ -918,7 +918,7 @@ void test_cache_limits() {
         CHECK(r3.reused() == 23);
         CHECKF(e.be.restore_points_held() == (size_t) std::min(max, 3), "%d kept: %zu held", max,
                e.be.restore_points_held());
-        // the first prompt again: its point (at 9) was the least recently used one
+        // the first prompt again: its point (at 9) was the one to go
         reply r4 = e.ask(gen_line(4, p1, NO_END));
         CHECKF(r4.reused() == (max == 2 ? 0 : 9), "%d kept: reused %lld", max, (long long) r4.reused());
         CHECK(r4.T == r1.T);
@@ -927,8 +927,8 @@ void test_cache_limits() {
     }
 }
 
-// at most snapshot_bytes in restore points (q4_main: MAYA_Q4_SNAPSHOT_MIB): the least recently used is given up
-// first, a point larger than the whole budget is not kept, 0 keeps none. Three prompts, each the one before + what
+// at most snapshot_bytes in restore points (q4_main: MAYA_Q4_SNAPSHOT_MIB): the one that costs least to lose is given
+// up first, a point larger than the whole budget is not kept, 0 keeps none. Three prompts, each the one before + what
 // it wrote + 6 more, take points at 9, 19 and 29: 52, 92 and 132 bytes (the fake's 16 + 4 an input).
 void test_cache_bytes() {
     struct run {

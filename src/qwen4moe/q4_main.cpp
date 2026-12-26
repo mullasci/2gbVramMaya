@@ -443,13 +443,15 @@ const char * const USAGE =
     "  --licence, --license     the engine's licence in full: the Project Maya Attribution License 1.0\n"
     "\n"
     "environment: MAYA_Q4_SNAPSHOTS (restore points kept, default 8), MAYA_Q4_SNAPSHOT_MIB (the MiB they hold\n"
-    "together, default one sequence at the full context; 0: none kept), MAYA_Q4_SNAPSHOT_EVERY (also one every N\n"
-    "tokens of a long prompt, default 4096; 0: only at the prompt's end), MAYA_Q4_SNAPSHOT_WRITTEN (one every N\n"
-    "written tokens, default 1024; 0: none); kept conversations: MAYA_Q4_SLOT_KEEP (1: on, default 0),\n"
-    "MAYA_Q4_SLOT_CAP (kept besides the live one, default 4), MAYA_Q4_SLOT_MIN (the shortest kept, tokens, default\n"
-    "1024), MAYA_Q4_SLOT_MIB (their RAM, default 0: no limit), MAYA_Q4_SLOT_FILE (written at QUIT, read at the start;\n"
-    "default <model>.q4slots), MAYA_Q4_SLOT_FILE_MIB (its cap, default 16384); MAYA_Q4_WATCHDOG_S (a request that\n"
-    "writes no line for that long ends the engine, issue #29, exit code 4; default 1800, 0: off)\n";
+    "together, default one sequence at the full context; 0: none kept), MAYA_Q4_SNAPSHOT_EVERY (also at multiples of\n"
+    "N tokens of a long prompt, default 4096, 524288 on a GPU whose KV pages lie in VRAM; 0: only at the prompt's\n"
+    "end), MAYA_Q4_SNAPSHOT_WRITTEN (one every N written tokens, default 1024; 0: none); kept conversations:\n"
+    "MAYA_Q4_SLOT_KEEP (1: on, 0: off; unset: in RAM alone where the KV pages lie in RAM on one card, else off),\n"
+    "MAYA_Q4_SLOT_CAP (kept besides the live one, default 4, 16 when it is unset and MAYA_Q4_SLOT_KEEP too),\n"
+    "MAYA_Q4_SLOT_MIN (the shortest kept, tokens, default 1024), MAYA_Q4_SLOT_MIB (their RAM, default 0: no limit),\n"
+    "MAYA_Q4_SLOT_FILE (written at QUIT, read at the start; default <model>.q4slots), MAYA_Q4_SLOT_FILE_MIB (its cap,\n"
+    "default 16384); MAYA_Q4_WATCHDOG_S (a request that writes no line for that long ends the engine, issue #29, exit\n"
+    "code 4; default 1800, 0: off)\n";
 
 bool to_int(const std::string & s, int64_t lo, int64_t hi, int64_t & v) {
     if (s.empty()) {
@@ -1591,10 +1593,13 @@ int run(int argc, char ** argv) {
     const int     snaps     = a.prompt_cache >= 0 ? a.prompt_cache : snaps_env;  // (--prompt-cache wins)
     const int64_t written   = env_i64("MAYA_Q4_SNAPSHOT_WRITTEN", 0, INT32_MAX, 1024);
     const bool    no_reuse  = env_i64("MAYA_Q4_NO_REUSE", 0, 1, 0) == 1;
-    const bool    keep_on   = env_i64("MAYA_Q4_SLOT_KEEP", 0, 1, 0) == 1;
-    const int     keep_cap  = (int) env_i64("MAYA_Q4_SLOT_CAP", 0, 64, 4);
+    bool          keep_given = false;
+    const bool    keep_env   = env_i64("MAYA_Q4_SLOT_KEEP", 0, 1, 0, &keep_given) == 1;
+    bool          cap_given  = false;
+    const int     cap_env    = (int) env_i64("MAYA_Q4_SLOT_CAP", 0, 64, 4, &cap_given);
     const int64_t keep_min  = env_i64("MAYA_Q4_SLOT_MIN", 1, INT32_MAX, 1024);
-    const int64_t keep_mib  = env_i64("MAYA_Q4_SLOT_MIB", 0, INT64_C(1) << 40, 0);
+    bool          room_given = false;
+    const int64_t keep_mib  = env_i64("MAYA_Q4_SLOT_MIB", 0, INT64_C(1) << 40, 0, &room_given);
     const int64_t file_mib  = env_i64("MAYA_Q4_SLOT_FILE_MIB", 1, INT64_C(1) << 40, 16384);
     const char *  file_env  = std::getenv("MAYA_Q4_SLOT_FILE");
     const std::string keep_file = file_env && *file_env ? std::string(file_env) : a.model + ".q4slots";
@@ -1952,10 +1957,12 @@ int run(int argc, char ** argv) {
     // a whole sequence state, so they hold at most about one more live sequence together)
     const uint64_t one_seq = bm.state_per_seq + (uint64_t) ctx * bm.kv_per_input;
     const int64_t  mib     = mib_given ? mib_env : std::max<int64_t>(1, (int64_t) ((one_seq + (1u << 20) - 1) >> 20));
-    const int      every   = every_given ? every_env : (bi.name != "cpu" ? 524288 : 4096);
+    // (a point costs a GPU its memory, and next to it reading a few thousand tokens again is nothing; a card so small
+    // that the KV pages lie in RAM has its points there, and reads as slowly as a CPU)
+    const int      every   = every_given ? every_env : bi.name == "cpu" || be->parks() ? 4096 : 524288;
     say(strf("maya-qwen4moe: env MAYA_Q4_SNAPSHOTS=%d MAYA_Q4_SNAPSHOT_MIB=%lld%s MAYA_Q4_SNAPSHOT_EVERY=%d (restore "
-             "points: at most %d, holding at most %lld MiB together, the least recently used given up first; one every "
-             "%d tokens of a long prompt besides the one at its end)", snaps, (long long) mib,
+             "points: at most %d, holding at most %lld MiB together, those given up first that cost least to lose; "
+             "besides the one at a long prompt's end also at multiples of %d tokens)", snaps, (long long) mib,
              mib_given ? "" : " (the default: one sequence at the full context)", every, snaps, (long long) mib,
              every));
     say(strf("maya-qwen4moe: context %lld, kv %s (the CPU reference keeps %s) %.2f GiB at the full context, recurrent "
@@ -1969,7 +1976,21 @@ int run(int argc, char ** argv) {
              no_reuse ? "every prompt is read from 0: cold measurements; the state, its restore points and the kept "
                         "conversations are still kept"
                       : "reuse on"));
-    if (keep_on) {
+    // Unset: a conversation that another prompt interrupts is kept where setting it aside copies next to nothing
+    // (seq_park: a card so small that the KV pages lie in RAM), in RAM alone and within a quarter of what is free. Its
+    // next turn would otherwise read all of it again, which takes minutes on such a card.
+    const bool     keep_auto  = !keep_given && a.parallel <= 1 && cap_env > 0 && be->parks();
+    const int      keep_cap   = keep_auto && !cap_given ? 16 : cap_env;  // (there the RAM is the limit)
+    const uint64_t keep_bytes = keep_mib > 0                ? (uint64_t) keep_mib << 20
+                                : keep_auto && !room_given ? q4::os::usable_ram(q4::os::query_memory()) / 4
+                                                           : UINT64_MAX;
+    if (keep_auto) {
+        say(strf("maya-qwen4moe: env MAYA_Q4_SLOT_KEEP unset: conversations are kept in RAM (at most %d besides the "
+                 "live one, from %lld tokens, %s), because the KV pages lie there and one is set aside in place; 1 "
+                 "also writes them to a file at QUIT, 0 keeps none", keep_cap, (long long) keep_min,
+                 keep_bytes == UINT64_MAX ? "without a limit"
+                                          : strf("within %llu MiB", (unsigned long long) (keep_bytes >> 20)).c_str()));
+    } else if (keep_env) {
         say(strf("maya-qwen4moe: env MAYA_Q4_SLOT_KEEP=1 MAYA_Q4_SLOT_CAP=%d MAYA_Q4_SLOT_MIN=%lld MAYA_Q4_SLOT_MIB=%lld "
                  "MAYA_Q4_SLOT_FILE_MIB=%lld (kept conversations: at most %d besides the live one, from %lld tokens; "
                  "written at QUIT to ", keep_cap, (long long) keep_min, (long long) keep_mib, (long long) file_mib,
@@ -2017,12 +2038,14 @@ int run(int argc, char ** argv) {
             break;
         }
     }
-    if (keep_on) {
+    if (keep_auto || keep_env) {
+        so.keep_max   = keep_cap;
+        so.keep_min   = keep_min;
+        so.keep_bytes = keep_bytes;
+    }
+    if (keep_env) {
         std::error_code ec;
         const uintmax_t fsz = std::filesystem::file_size(std::filesystem::u8path(a.model), ec);
-        so.keep_max        = keep_cap;
-        so.keep_min        = keep_min;
-        so.keep_bytes      = keep_mib > 0 ? (uint64_t) keep_mib << 20 : UINT64_MAX;
         so.keep_file       = keep_file;
         so.keep_file_bytes = (uint64_t) file_mib << 20;
         // the identity a file must carry: the engine, the model file (name, size, a fingerprint of its bytes), the

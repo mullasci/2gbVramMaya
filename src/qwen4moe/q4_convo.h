@@ -8,16 +8,22 @@
 //   prompt and shorter than it; a restore point whose inputs are a prefix of it, shorter than it. Anything else reads
 //   from 0.
 //   RESTORE POINTS (checkpoints). Planned before a prompt is read (prepare), in this order of priority: len - 1; the
-//   root (`shared=`, else where the prompt's second turn token is: the end of the system prompt); where its last turn
-//   token is (a next turn that drops the reasoning leaves the prompt there); the server's `marks=` and `tail=`; every
-//   `every` inputs (the latest first). Then one every `written_every` written tokens. At most points_max of them,
-//   holding at most points_bytes together: room is made BEFORE a point is taken (backend::rp_bytes_at), so the budget
-//   is never exceeded, not even during a read; the least recently used are given up first, a root point last.
+//   root (`shared=`, else where the prompt's second turn token is: the end of the system prompt); a second root a
+//   little before the place where the prompt parts from the conversation it is most alike to, when that lies well past
+//   what it can go on from (an agent's system prompt that names the folder it works in: the next one parts there too);
+//   where its last turn token is (a next turn that drops the reasoning leaves the prompt there); the server's `marks=`
+//   and `tail=`; multiples of `every`, close to the end and ever further apart before it. Then one every
+//   `written_every` written tokens. At most
+//   points_max of them, holding at most points_bytes together: room is made BEFORE a point is taken
+//   (backend::rp_bytes_at), so the budget is never exceeded, not even during a read; those are given up first that cost
+//   least to lose (evict_one), a root point last.
 //   KEPT CONVERSATIONS (backend::state_io). When a prompt continues a conversation set aside further than the live
-//   one, the live one is set aside (as bytes: seq_write + rp_write of its points) and the other taken back (seq_read +
-//   rp_read). A live conversation that a prompt would cut by keep_min tokens or more is set aside too (a copy). At
-//   most keep_max are set aside, holding at most keep_bytes, the least recently used given up first. PAUSE keep pins
-//   the live conversation: set aside, it is given up last, until a prompt takes it back.
+//   one, the live one is set aside (in the backend where that can: seq_park; else as bytes: seq_write + rp_write of
+//   its points) and the other taken back (seq_unpark, or seq_read + rp_read). A live conversation that a prompt would
+//   cut by keep_min tokens or more is set aside too (a copy, as bytes), and one set aside that it would cut by as much
+//   stays there (the prompt goes on from a copy). At most keep_max are set aside, holding at most keep_bytes; the
+//   shortest and least recently used are given up first (kept_limit). PAUSE keep pins the live conversation: set aside,
+//   it is given up last, until a prompt takes it back.
 //   THE FILE. save() writes the live and the kept conversations (the most recently used first, within file_bytes) to
 //   `file` under a temporary name, then renames it; load() reads them back as kept ones. Its layout (STATE.md section
 //   4): a header with the identity `key` (engine version, model file, K/V type, MTP), then one record per
@@ -43,6 +49,9 @@ struct convo_options {
     int64_t  every         = 4096;        // a point every n prompt inputs (0: none)
     int64_t  written_every = 0;           // a point every n written tokens (0: none)
     int32_t  turn_id       = -1;          // the turn token (<|im_start|>); -1: none
+    int64_t  part_least    = 1024;        // a point where a prompt parts from another conversation (prepare): only when
+                                          // it shares this many inputs more than it can go on from ...
+    int64_t  part_before   = 64;          // ... and this many inputs before the place
     int      keep_max      = 0;           // conversations set aside besides the live one (0: none, PAUSE keep's one)
     uint64_t keep_bytes    = UINT64_MAX;  // what they may hold together in RAM
     int64_t  keep_min      = 1024;        // the shortest conversation set aside (inputs)

@@ -83,6 +83,9 @@ constexpr int32_t  k_small_chunks[]   = {128, 64};
 constexpr uint64_t k_small_reserve    = 64ull << 20;
 constexpr uint64_t k_small_retry_step = 32ull << 20;
 
+// With less than this free on the card, a new captured step takes the memory of one there is (run_graph).
+constexpr uint64_t k_graph_room = 24ull << 20;
+
 uint64_t align_up(uint64_t v, uint64_t a) {
     return (v + a - 1) / a * a;
 }
@@ -1066,6 +1069,10 @@ class dev_backend final : public q4::backend {
         }
         b.vram_used += device_points;
         b.ram_used = b.restore_points - device_points + tiers_->ram_bytes() + tiers_->map_bytes();
+        for (const auto & p : parks_) {
+            b.sequences += parked_bytes(p.second);
+            b.ram_used += p.second.state.n + p.second.kraw.n + p.second.moved.n;  // (the pages are the backend's)
+        }
         if (tiers_->ring_in_vram()) {
             b.vram_used += tiers_->ring_bytes();
         } else {
@@ -1124,6 +1131,7 @@ class dev_backend final : public q4::backend {
             return;
         }
         windows_.invalidate(dst);
+        free_pages((int64_t) pages_->n_pages(src) - pages_->n_pages(dst));
         const auto    pairs = pages_->copy(src, dst);
         reset_clock(dst);
         spare_kv_sync();
@@ -1222,6 +1230,7 @@ class dev_backend final : public q4::backend {
     void seq_write(int32_t seq, std::vector<uint8_t> & out) const override {
         check_seq(seq);
         const int64_t n = seqs_[(size_t) seq].cells.size();
+        out.reserve(out.size() + (size_t) state_bytes(n));  // (gigabytes in a long chat: no growing step by step)
         st_writer     w{out};
         w.u32(k_state_magic);
         put_version(w, k_state_version);
@@ -1250,7 +1259,7 @@ class dev_backend final : public q4::backend {
     void seq_read(int32_t seq, const uint8_t * data, size_t n) override {
         check_seq(seq);
         const st_view v = read_state(data, n);
-        if (!pages_->reserve(seq, v.n)) {
+        if (!reserve_pages(seq, v.n)) {
             throw error("GPU backend: no room in the KV pages for " + std::to_string(v.n) + " inputs");
         }
         windows_.invalidate(seq);
@@ -1265,25 +1274,86 @@ class dev_backend final : public q4::backend {
         if (mixed_) {
             mixed_->reset(seqs_[(size_t) seq].cells.size());
         }
-        if (v.n > 0) {
-            std::vector<int32_t> cp((size_t) v.n * 3u);
-            const q4_cells &     cells = seqs_[(size_t) seq].cells;
-            for (int64_t i = 0; i < v.n; ++i) {
-                cp[(size_t) i * 3u + 0u] = cells[i].t;
-                cp[(size_t) i * 3u + 1u] = cells[i].y;
-                cp[(size_t) i * 3u + 2u] = cells[i].x;
-            }
-            for (dev_part & pt : parts_) {
-                if (pt.f.cell_pos != nullptr) {
-                    ops_->copy(pt.L, pt.f.cell_pos + (int64_t) seq * (int64_t) info_.n_ctx * 3, cp.data(),
-                               cp.size() * sizeof(int32_t));
-                }
-            }
-        }
+        upload_cells(seq);
         if (!taps_.empty()) {
             taps_[(size_t) seq].clear();
         }
         sync_all();
+    }
+
+    // Where the KV pages lie in RAM a state set aside keeps its pages: only the slot's state and the raw keys, which
+    // the next sequence overwrites, are copied (63 MiB and 2.5 KiB a cell of A35; the pages of a cell are 20.6 KiB).
+    // When a sequence needs more pages than are free, the states set aside first move out of theirs (free_pages).
+    bool parks() const override { return can_park(); }
+
+    int32_t seq_park(int32_t seq) override {
+        check_seq(seq);
+        const int64_t n = seqs_[(size_t) seq].cells.size();
+        if (n <= 0 || !can_park()) {
+            return -1;
+        }
+        const dev_part & pt = parts_[0];
+        park_t           p;
+        p.seq = seqs_[(size_t) seq];
+        p.state.alloc((size_t) pt.sl.slot_bytes);
+        ops_->copy(pt.L, p.state.p.get(), slot_ptr(pt, seq), p.state.n);
+        p.kraw.alloc((size_t) each_kraw(pt, seq, n, [](uint8_t *, uint64_t, size_t) {}));
+        each_kraw(pt, seq, n, [&](uint8_t * at, uint64_t off, size_t bytes) {
+            ops_->copy(pt.L, p.kraw.p.get() + off, at, bytes);
+        });
+        ops_->sync(pt.L);  // (and no step still writes into the pages)
+        const int32_t id = next_park_++;
+        park_t &      q  = parks_[id];
+        q                = std::move(p);
+        q.pages          = pages_->detach(seq);
+        clear(seq);
+        return id;
+    }
+
+    void seq_unpark(int32_t seq, int32_t park) override {
+        check_seq(seq);
+        const auto it = parks_.find(park);
+        if (it == parks_.end()) {
+            throw error("seq_unpark: no state " + std::to_string(park) + " is set aside");
+        }
+        park_t &         p  = it->second;
+        const dev_part & pt = parts_[0];
+        const int64_t    n  = p.seq.cells.size();
+        clear(seq);
+        if (p.moved.n == 0) {
+            pages_->attach(seq, p.pages);
+            p.pages.clear();
+        } else {
+            if (!reserve_pages(seq, n)) {
+                throw error("GPU backend: no room in the KV pages for " + std::to_string(n) + " inputs");
+            }
+            const uint64_t pb = pt.kl.page_bytes;
+            for (uint64_t k = 0; k * pb < p.moved.n; ++k) {
+                ops_->copy(pt.L, page_ptr(pt, seq, (int64_t) k * page_cells_), p.moved.p.get() + k * pb, (size_t) pb);
+            }
+        }
+        upload_pages(false);
+        ops_->copy(pt.L, slot_ptr(pt, seq), p.state.p.get(), p.state.n);
+        each_kraw(pt, seq, n, [&](uint8_t * at, uint64_t off, size_t bytes) {
+            ops_->copy(pt.L, at, p.kraw.p.get() + off, bytes);
+        });
+        seqs_[(size_t) seq] = std::move(p.seq);
+        upload_cells(seq);
+        sync_all();
+        parks_.erase(it);
+    }
+
+    void park_free(int32_t park) override {
+        const auto it = parks_.find(park);
+        if (it != parks_.end()) {
+            pages_->give(it->second.pages);
+            parks_.erase(it);
+        }
+    }
+
+    uint64_t park_bytes(int32_t park) const override {
+        const auto it = parks_.find(park);
+        return it == parks_.end() ? 0 : parked_bytes(it->second);
     }
 
     bool grouped_verify() const override { return n_dev_ > 1 && opt_.per_slot_verify && win_cap_ >= 2; }
@@ -1501,7 +1571,7 @@ class dev_backend final : public q4::backend {
             return res;
         }
         windows_.begin_append(seq);
-        if (!pages_->reserve(seq, len0 + in.n)) {
+        if (!reserve_pages(seq, len0 + in.n)) {
             throw error("append: no room in the KV pages");
         }
         spare_kv_sync();
@@ -2312,7 +2382,7 @@ class dev_backend final : public q4::backend {
             n_max = std::min(n_max, 128);
         }
         n_max                = (int32_t) std::min<int64_t>(n_max, info_.n_ctx - len);
-        if (n_max <= 0 || !pages_->reserve(seq, len + n_max)) {
+        if (n_max <= 0 || !reserve_pages(seq, len + n_max)) {
             return 0;
         }
         spare_kv_sync();
@@ -2433,6 +2503,11 @@ class dev_backend final : public q4::backend {
     }
 
   private:
+    // A captured step. It takes memory of the card that no plan counts.
+    struct graph_t {
+        int      id   = -1;
+        uint64_t used = 0;  // graph_runs_ when it ran last
+    };
     struct dev_part {
         int                   dev = 0;
         q4_dev_info           di;
@@ -2467,7 +2542,7 @@ class dev_backend final : public q4::backend {
         uint64_t              kv_vram_bytes = 0;
         uint64_t              kv_ram_bytes  = 0;
         std::vector<void *>   taps_dev;
-        std::map<uint64_t, int> graphs_map;
+        std::map<uint64_t, graph_t> graphs_map;
         bool                  graphs = false;
         uint64_t              pages_ver = ~(uint64_t) 0;
         // a second, small set of scratch for steps of up to q4_sel_log_rows inputs (lending: the full set is then
@@ -2508,6 +2583,94 @@ class dev_backend final : public q4::backend {
         std::vector<std::vector<uint8_t>> state;      // per device (host fallback or rp_read)
         std::vector<std::unique_ptr<void, slot_deleter>> dev_state;  // empty for deserialized points
     };
+
+    // A sequence set aside (seq_park)
+    struct host_block {  // host memory that is not filled first
+        std::unique_ptr<uint8_t[]> p;
+        size_t                     n = 0;
+        void                       alloc(size_t bytes) {
+            p.reset(new uint8_t[bytes]);
+            n = bytes;
+        }
+    };
+    struct park_t {
+        seq_t                seq;
+        std::vector<int32_t> pages;         // its KV pages, still the ones it was read into ...
+        host_block           moved;         // ... or their bytes, once another sequence needed the pages
+        host_block           state, kraw;   // the slot's state; the raw keys of its cells, layer after layer
+    };
+
+    // One device with every KV page in RAM, and nothing of a sequence but its pages, its raw keys and its state
+    bool can_park() const {
+        const dev_part & pt = parts_[0];
+        return n_dev_ == 1 && !opt_.kv_override && !mixed_ && !lend_on_ && pt.kv_ram_bytes > 0 &&
+               pt.f.vram_pages == 0 && pt.f.ram_pages == nullptr && pt.kl.ring_slot_bytes == 0 &&
+               pt.kl.clock_slot_bytes == 0;
+    }
+
+    uint64_t parked_bytes(const park_t & p) const {
+        return p.state.n + p.kraw.n + p.moved.n + p.pages.size() * parts_[0].kl.page_bytes;
+    }
+
+    // f(where a layer's raw keys of the first n cells are, their offset in a block of all, bytes); the block's size
+    template <class F> uint64_t each_kraw(const dev_part & pt, int32_t seq, int64_t n, F f) const {
+        uint64_t off = 0;
+        if (pt.f.kraw != nullptr) {
+            const uint64_t bytes = (uint64_t) n * kraw_row_bytes();
+            for (size_t il = 0; il < pt.kraw_off.size(); ++il) {
+                if (pt.kraw_off[il] != q4_none) {
+                    f(kraw_ptr(pt, seq, (int32_t) il), off, (size_t) bytes);
+                    off += bytes;
+                }
+            }
+        }
+        return off;
+    }
+
+    // At least `want` free pages, if the states set aside can make them: they move out of theirs, the first one first.
+    void free_pages(int64_t want) {
+        for (auto it = parks_.begin(); it != parks_.end() && pages_->n_free() < want; ++it) {
+            park_t & p = it->second;
+            if (p.pages.empty()) {
+                continue;
+            }
+            const dev_part & pt = parts_[0];
+            const uint64_t   pb = pt.kl.page_bytes;
+            p.moved.alloc((size_t) (p.pages.size() * pb));
+            for (size_t k = 0; k < p.pages.size(); ++k) {
+                ops_->copy(pt.L, p.moved.p.get() + k * pb, page_addr(pt, p.pages[k]), (size_t) pb);
+            }
+            ops_->sync(pt.L);
+            pages_->give(p.pages);
+            p.pages.clear();
+        }
+    }
+
+    // Pages for a sequence's first n cells
+    bool reserve_pages(int32_t seq, int64_t n) {
+        free_pages((n + page_cells_ - 1) / page_cells_ - pages_->n_pages(seq));
+        return pages_->reserve(seq, n);
+    }
+
+    // The positions of a sequence's cells, where the device keeps them
+    void upload_cells(int32_t seq) const {
+        const q4_cells & cells = seqs_[(size_t) seq].cells;
+        if (cells.empty()) {
+            return;
+        }
+        std::vector<int32_t> cp((size_t) cells.size() * 3u);
+        for (int64_t i = 0; i < cells.size(); ++i) {
+            cp[(size_t) i * 3u + 0u] = cells[i].t;
+            cp[(size_t) i * 3u + 1u] = cells[i].y;
+            cp[(size_t) i * 3u + 2u] = cells[i].x;
+        }
+        for (const dev_part & pt : parts_) {
+            if (pt.f.cell_pos != nullptr) {
+                ops_->copy(pt.L, pt.f.cell_pos + (int64_t) seq * (int64_t) info_.n_ctx * 3, cp.data(),
+                           cp.size() * sizeof(int32_t));
+            }
+        }
+    }
 
     void sync_all() const {
         for (const dev_part & pt : parts_) {
@@ -6155,13 +6318,19 @@ class dev_backend final : public q4::backend {
         if (shared > 0) {
             pt.f.share->begin(st.T);
         }
-        if (!pt.graphs || st.T > 8 || pt.f.host_sel || host_lane || (pt.f.ablate && q4::ablate_capture_on())) {
+        const auto queue = [&]() {
             q4_dev_forward_step(pt.f, st);
             if (do_argmax) {
                 ops_->argmax_rows(pt.L, pt.f.logits, st.n_out, (int32_t) info_.n_vocab, argmax_scratch_,
                                   argmax_out_dev_);
             }
             emit_win_commit();
+        };
+        // (Captured are the steps that come again and again: a token, or drafts to verify. They want a row for every
+        // input. The end of a prompt can be as short, but it comes once.)
+        if (!pt.graphs || st.T > 8 || st.n_out < st.T || pt.f.host_sel || host_lane ||
+            (pt.f.ablate && q4::ablate_capture_on())) {
+            queue();
             return;
         }
         const uint64_t key = (uint64_t) (uint32_t) st.T | (uint64_t) (uint32_t) st.n_out << 8 |
@@ -6169,16 +6338,22 @@ class dev_backend final : public q4::backend {
                              (uint64_t) (uint32_t) shared << 56 |
                              (do_win_commit ? 1ull << 61 : 0ull) |
                              ((do_argmax || pt.f.greedy_head) ? 1ull << 62 : 0ull) | (pt.f.ablate ? 1ull << 63 : 0ull);
-        auto it = pt.graphs_map.find(key);
-        if (it == pt.graphs_map.end()) {
+        run_graph(pt, pt.graphs_map, key, queue);
+    }
+
+    // Runs what `queue` queues as the captured step `key`, made the first time. With less than k_graph_room free on the
+    // card, a new one takes the place of the one that ran longest ago, and a card without room for any runs the step
+    // kernel by kernel.
+    template <class K, class F>
+    void run_graph(dev_part & pt, std::map<K, graph_t> & graphs, const K & key, const F & queue) {
+        auto it = graphs.find(key);
+        if (it == graphs.end() && ops_->info(pt.dev).mem_free < k_graph_room) {
+            drop_oldest_graph(pt);
+        }
+        while (it == graphs.end()) {
             ops_->graph_begin(pt.L);
             try {
-                q4_dev_forward_step(pt.f, st);
-                if (do_argmax) {
-                    ops_->argmax_rows(pt.L, pt.f.logits, st.n_out, (int32_t) info_.n_vocab, argmax_scratch_,
-                                      argmax_out_dev_);
-                }
-                emit_win_commit();
+                queue();
             } catch (...) {
                 try {
                     ops_->graph_free(ops_->graph_end(pt.L));
@@ -6186,9 +6361,43 @@ class dev_backend final : public q4::backend {
                 }
                 throw;
             }
-            it = pt.graphs_map.emplace(key, ops_->graph_end(pt.L)).first;
+            int id = -1;
+            try {
+                id = ops_->graph_end(pt.L);
+            } catch (const error & e) {
+                if (drop_oldest_graph(pt)) {
+                    continue;
+                }
+                std::fprintf(stderr, "maya-qwen4moe: device %d has no room for a captured step (%s): short steps run "
+                                     "kernel by kernel from here on\n", pt.di.index, e.what());
+                pt.graphs = false;
+                queue();
+                return;
+            }
+            it = graphs.emplace(key, graph_t{id, 0}).first;
         }
-        ops_->graph_launch(pt.L, it->second);
+        it->second.used = ++graph_runs_;
+        ops_->graph_launch(pt.L, it->second.id);
+    }
+
+    // Gives up the captured step of this device that ran longest ago; false: it has none.
+    bool drop_oldest_graph(dev_part & pt) {
+        const auto older = [](const auto & a, const auto & b) { return a.second.used < b.second.used; };
+        const auto a     = std::min_element(pt.graphs_map.begin(), pt.graphs_map.end(), older);
+        const auto b     = std::min_element(mtp_graphs_.begin(), mtp_graphs_.end(), older);
+        const bool mtp   = &pt == &parts_[(size_t) head_dev_] && b != mtp_graphs_.end();  // (the MTP block's device)
+        if (a == pt.graphs_map.end() && !mtp) {
+            return false;
+        }
+        ops_->sync(pt.L);  // (it may still run)
+        if (mtp && (a == pt.graphs_map.end() || b->second.used < a->second.used)) {
+            ops_->graph_free(b->second.id);
+            mtp_graphs_.erase(b);
+        } else {
+            ops_->graph_free(a->second.id);
+            pt.graphs_map.erase(a);
+        }
+        return true;
     }
 
     void run_sharded_head_top(int32_t n_out, int32_t top_k, std::vector<q4a_top> & out_top, bool & ok_out) {
@@ -6967,25 +7176,13 @@ class dev_backend final : public q4::backend {
             nv_key = pick->n_vocab;
         }
         const auto key = std::make_tuple(base_key, nv_key, p_bits);
-        auto it = mtp_graphs_.find(key);
-        if (it == mtp_graphs_.end()) {
-            ops_->graph_begin(hp_dev.L);
-            try {
-                q4_dev_mtp_step(hp_dev.f, st, h[parity], h[parity ^ 1]);
-                if (fuse_pick) {
-                    ops_->fill(hp_dev.L, draft_buf_, 0, sizeof(int32_t));
-                    ops_->draft_pick(hp_dev.L, *pick);
-                }
-            } catch (...) {
-                try {
-                    ops_->graph_free(ops_->graph_end(hp_dev.L));
-                } catch (...) {
-                }
-                throw;
+        run_graph(hp_dev, mtp_graphs_, key, [&]() {
+            q4_dev_mtp_step(hp_dev.f, st, h[parity], h[parity ^ 1]);
+            if (fuse_pick) {
+                ops_->fill(hp_dev.L, draft_buf_, 0, sizeof(int32_t));
+                ops_->draft_pick(hp_dev.L, *pick);
             }
-            it = mtp_graphs_.emplace(key, ops_->graph_end(hp_dev.L)).first;
-        }
-        ops_->graph_launch(hp_dev.L, it->second);
+        });
         return fuse_pick;
     }
 
@@ -6993,7 +7190,7 @@ class dev_backend final : public q4::backend {
         for (dev_part & pt : parts_) {
             for (const auto & g : pt.graphs_map) {
                 try {
-                    ops_->graph_free(g.second);
+                    ops_->graph_free(g.second.id);
                 } catch (...) {
                 }
             }
@@ -7004,7 +7201,7 @@ class dev_backend final : public q4::backend {
         }
         for (const auto & g : mtp_graphs_) {
             try {
-                ops_->graph_free(g.second);
+                ops_->graph_free(g.second.id);
             } catch (...) {
             }
         }
@@ -7298,7 +7495,8 @@ class dev_backend final : public q4::backend {
     std::vector<int>                 manual_counts_;
     std::vector<dev_part>            parts_;
     uint64_t                         total_slot_bytes_ = 0;
-    std::map<std::tuple<uint64_t, int32_t, uint32_t>, int> mtp_graphs_;
+    std::map<std::tuple<uint64_t, int32_t, uint32_t>, graph_t> mtp_graphs_;
+    uint64_t                         graph_runs_     = 0;
     uint8_t *                        draft_buf_      = nullptr;
     uint8_t *                        mtp_pool_save_  = nullptr;
     void *                           argmax_scratch_ = nullptr;
@@ -7324,6 +7522,8 @@ class dev_backend final : public q4::backend {
     std::vector<uint8_t *>           rec_pin_;
     std::vector<seq_t>               seqs_;
     std::map<int32_t, rp_t>          rps_;
+    std::map<int32_t, park_t>        parks_;      // the sequences set aside, in the order they were
+    int32_t                          next_park_ = 0;
     int32_t                          next_rp_ = 0;
     std::vector<int32_t>             tap_ids_;
     std::unique_ptr<q4::mixed_history> mixed_;

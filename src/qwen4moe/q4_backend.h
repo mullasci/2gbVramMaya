@@ -370,6 +370,28 @@ class backend {
         throw error("this backend does not read a restore point from bytes");
     }
 
+    // --- a sequence set aside inside the backend (optional) ------------------------------------------------------
+    // seq_park() takes seq's whole state out of it and returns a number for it; seq is empty then, as after
+    // seq_clear(). seq_unpark() puts it into an existing sequence, whatever that held, and the number is gone, as after
+    // park_free(), which drops the state. It is the state that seq_write() and seq_read() carry as bytes, for a backend
+    // that can keep it without copying all of it. The restore points of the sequence stay valid for the one that it
+    // comes back to. -1: this backend does not (parks() is false), and seq is as it was.
+    virtual bool    parks() const { return false; }
+    virtual int32_t seq_park(int32_t seq) {
+        (void) seq;
+        return -1;
+    }
+    virtual void seq_unpark(int32_t seq, int32_t park) {
+        (void) seq;
+        (void) park;
+        throw error("this backend sets no sequence aside");
+    }
+    virtual void     park_free(int32_t park) { (void) park; }
+    virtual uint64_t park_bytes(int32_t park) const {  // what it holds
+        (void) park;
+        return 0;
+    }
+
     // What a restore point taken at length `pos` will hold, for a caller that makes room before it asks for one
     // (append_options::snap_at takes the points inside the call). Default: the uncuttable part.
     virtual uint64_t rp_bytes_at(int64_t pos) const {

@@ -609,8 +609,8 @@ class Qwen4moeContract(unittest.TestCase):
         self.assertEqual(int(i["context"]), self.context)
         self.assertIn(i["kv"], ("f16", "q8"))
         # (the backend this start runs on: the server's qwen4moeOnCpu reads it for the Monitor's and the Settings'
-        #  cache and expert figures - the CPU of this test build, which carries no GPU backend)
-        self.assertEqual(i["backend"], "cpu")
+        #  cache and expert figures - the CPU of this test build, unless the test was asked for another)
+        self.assertEqual(i["backend"], os.environ.get("MAYA_TEST_Q4_BACKEND") or "cpu")
         for k in ("experts", "expert_slots", "ram_slots", "cpu_threads", "mtp", "logit_bias"):
             self.assertRegex(i[k], r"^\d+$", k)
         experts = int(i["experts"])
