@@ -6,7 +6,9 @@ One of its three criteria, llama.cpp's exact tokens, is not met ([M1's results](
 24 December 2026: 19.3 to 19.5 tok/s on the three test prompts, without drafting, against a bar of 19.0
 ([M2's seventh results](#m2s-seventh-results)). **M5 works** since 25 December 2026: contexts of up to 128K tokens fit, prompts
 are read at 106 to 146 tok/s, and writing behind 120,000 tokens takes 64 ms a token
-([M5's second results](#m5s-second-results-contexts-of-64k-and-128k)).
+([M5's second results](#m5s-second-results-contexts-of-64k-and-128k)). **Stage A, the agentic tests, is done** since
+26 December 2026, the results in [BENCH-2GB.md](BENCH-2GB.md): Claude Code works with it, a chat goes on after a side request in a
+second, and three hours of a tool loop ran without an error ([Stage A's results](#stage-as-results-the-agentic-tests)).
 
 **Decided on 22 December 2026:**
 - **Model files:** GGUF only. FITQ is out of scope for the time being.
@@ -205,7 +207,7 @@ The pull requests, in order (each also lands on `planner-2gb`):
 
 ## Milestones
 
-**Status:** M0 complete; M1 implemented and tested, one criterion open (23 December 2026); M2 complete (24 December 2026): 19.3 to 19.5 tok/s on p1 to p3 after eight fixes, against 19.0; M5 (25 December 2026): the prompts of 32K, 64K and 120K tokens read, the password found every time, in single runs; M3, M4, M6 and A not started.
+**Status:** M0 complete; M1 implemented and tested, one criterion open (23 December 2026); M2 complete (24 December 2026): 19.3 to 19.5 tok/s on p1 to p3 after eight fixes, against 19.0; M5 (25 December 2026): the prompts of 32K, 64K and 120K tokens read, the password found every time, in single runs, and in three runs each in stage A; A (26 December 2026): every test run, results in [BENCH-2GB.md](BENCH-2GB.md); M3, M4 and M6 not started.
 
 The same shape as 2gbVramStrata's. "Done when" uses its measured numbers as **reference points**, not as predictions
 for Maya. Every measurement is on the ML350, under the same rules as `BENCH-2GB.md`: clocks set, 3 runs, warm page
@@ -220,7 +222,7 @@ cache, the fork's lock. Results go into this fork's own `docs/BENCH-2GB.md`, not
 | M4 | **Pascal products and the CPU path.** Profile a token. If the card's dense products read well under its bandwidth, write Pascal matrix-vector products for `q4g_p4.cu`, clean-room: 2gbVramStrata's M3 measured that a warp a row reads the large matrices at 90–103 GB/s on this card, and that measurement is the reference, not its code. Tune the CPU lane's IQ/K-quant kernels for AVX2 on this Xeon | decode faster than M2 by a measured amount, the tokens unchanged under `--repeatable` |
 | M5 | **Prompts and long contexts.** Prompt chunks sized for 2 GB; the KV in RAM with a window on the card; Qwen4's sparse-attention indexer within Pascal's 48 KB of shared memory a block; prompts of 32K, 64K and 120K tokens | the long prompts of 2gbVramStrata's M5 read, with the hidden password found in every run; prompt and decode rates recorded beside 2gbVramStrata's (49.6 / 45.1 / 39.0 tok/s prompt reads) |
 | M6 | **MTP drafting on 2 GB.** The MTP block's dense part on the card, its head rows split like the trunk's | drafts accepted; with drafting, the tokens equal plain greedy decoding's; speed against 2gbVramStrata's M6 (UD-IQ2_XS 20.3 / 23.1 / 21.6 tok/s) |
-| A | **The agentic tests** of 2gbVramStrata (A1–F1), against Maya's server | each run; results in this fork's `docs/BENCH-2GB.md` |
+| A | **The agentic tests** of 2gbVramStrata (A1–F1), against Maya's server | each run; results in this fork's [docs/BENCH-2GB.md](BENCH-2GB.md): done, but for C2, which needs drafting (M6) |
 
 **Order of work:**
 1. M0 needs the ML350 only for building and measuring. Before that, the planner change of M1 can be written and
@@ -1045,14 +1047,17 @@ and writing behind them costs little more than behind a short prompt.
 Medians of three alternating runs for 256 tokens, single runs for the others, with 16 to 64 tokens written. Each of the three long
 prompts asks for the password hidden a tenth of the way in, and the model gave it every time.
 
-**Beside 2gbVramStrata,** with the same model file and prompts (the means of its three runs: prompts after its section 4.20 of
-22 December, writing from its M5, where the answers were 8 tokens long):
+**Beside 2gbVramStrata,** with the same model file and prompts (the means of its runs of 23 and 24 December: its `BENCH-2GB.md`,
+Appendixes X and Y; this table first had its older numbers, which were much lower):
 
-| Tokens | Prompt, Maya | Strata | Writing, Maya | Strata |
-|---|---:|---:|---:|---:|
-| 31,960 | **125 tok/s** | 70.2 tok/s | **17.6 tok/s** | 14.9 tok/s |
-| 63,960 | **117** | 60.5 | **16.9** | 13.2 |
-| 119,960 | **106** | 49.0 | **15.7** | 13.2 |
+| Tokens | Prompt, Maya | Strata | Writing without a draft, Maya | Strata | Strata with its draft |
+|---|---:|---:|---:|---:|---:|
+| 31,960 | **125 tok/s** | 96.6 tok/s | 17.6 tok/s | 17.1 tok/s | **19.6 tok/s** |
+| 63,960 | **117** | 91.3 | 16.9 | 16.7 | **19.7** |
+| 119,960 | **106** | 85.1 | 15.7 | 15.8 | **19.5** |
+
+Maya reads long prompts 1.2 to 1.3 times as fast. Without a draft the two write equally fast; Strata's draft makes it 1.1 to 1.2
+times as fast there, and Maya does not draft on this card yet (M6).
 
 **One layer on the card,** the KV pages in RAM (every row gives the same bits)
 
@@ -1092,6 +1097,31 @@ once. On the card, `q4_gpu_test_kv_rows_device` compares the kernels at the real
 the same sums on the host. Of 81 bugs planted in the new code the tests catch 75, and the other six change nothing that is used.
 The whole Qwen4 suite passes on the PC (149 of 149), and so do the 13 card tests. The address and undefined-behaviour checkers
 find nothing in the two new kernels. The new files compile for compute capability 6.0 to 9.0.
+
+## Stage A's results: the agentic tests
+
+26 December 2026. The numbers, beside 2gbVramStrata's, are in [BENCH-2GB.md](BENCH-2GB.md). The tests are in
+[bench/2gb/agentic/](../bench/2gb/agentic/README.md).
+
+**What was built**
+- **Chats set aside in place** (`seq_park`, `src/qwen4moe/q4_dev_backend.cpp`). With all KV pages in RAM, a chat that another
+  request interrupts keeps its pages where they are; only the recurrent state and the indexer's keys are copied. On such a card this
+  needs no setting, and up to 16 chats are kept within a quarter of the free RAM.
+- **Which chat and which restore point goes first** (`q4_convo.cpp`): the one that costs least to read again. Restore points lie
+  close together near the end of a chat and ever further apart before it, and there is one where a prompt parts from a kept chat.
+- **Recorded steps within the card's room.** Only steps that come again and again are recorded, and with less than 24 MiB free the
+  oldest makes room. Before, long sessions ran out of the card's memory.
+- **The server's billing line** (`serve/frontend.py`): the checksums that Claude Code puts at the start of its system prompt are
+  made the same in every session, so the text after them need not be read again.
+
+**Tests.** The Qwen4 suite passes on the PC (149 of 149), and the contract test on the PC and on the card (44 of 44), there with
+the KV pages in RAM and without. `q4_real_aside` holds a chat set aside on the real model to one that never was. Of 62 bugs planted
+in the new code the tests catch 60, and the other two change nothing. Two modules of the server's own tests fail on this machine,
+as they do in the original code ([BENCH-2GB.md, D2](BENCH-2GB.md#d2-the-servers-own-tests)).
+
+**Next**
+- **M6, drafting.** It is what 2gbVramStrata has ahead where an answer is long.
+- **The short end of a prompt,** about 0.2 s in every request.
 
 ## Decisions
 

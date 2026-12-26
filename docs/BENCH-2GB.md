@@ -1,0 +1,285 @@
+# Measured on a card of two gigabytes
+
+Qwen4-35B-A3B as the model behind a coding agent, on a GeForce GTX 1050 with 2 GB. This is stage A of
+[PLAN-2GB.md](PLAN-2GB.md): whole conversations, through Maya's own server, as an agent has them. What single prompts and
+tokens take, and why, is in the plan.
+
+2gbVramStrata ran the same tests on the same card first, and its
+[report](https://github.com/mullasci/2gbVramStrata/blob/planner-2gb/docs/BENCH-2GB.md) is where they come from. Its numbers stand
+beside Maya's here, each with its date, because both engines still change. In A3, B1 and B2 they are from its build of 26 December
+(`eea08327`), three runs each, on the same machine right after Maya's.
+
+## In short
+
+| | Maya, 25 and 26 December 2026 | 2gbVramStrata, 26 December unless it says otherwise |
+|---|---|---|
+| An agent's first request, 25,270 tokens: the first word after | **202 s** | 256 s |
+| A new chat on the same system prompt | **0.9 s** | 1.2 s |
+| A chat's next turn after a side request | 0.94 s | 1.09 s |
+| A tool loop of 20 turns: the first turn; the waits of the other 19 together | **212 s; 367 s** | 273 s; 459 s |
+| Writing in that loop, first and last turn | 17.8 and 17.1 tok/s | **20.9 and 21.8 tok/s** with drafts |
+| Claude Code, ten trivial edits | 30 of 30, median 54 s | 10 of 10, median 54 s (25 December) |
+| Claude Code, ten small coding tasks | 29 of 30, median 119 s | 20 of 20, median **97 s** (25 December) |
+| The quality gate | 21 of 22 | 21 of 22, the same one missed (26 December) |
+| Three hours of the tool loop | 360 turns, no error | 147 turns, no error (21 December, an older and slower build) |
+
+- **Maya reads faster, 2gbVramStrata writes faster.** Reading is most of the wait in a tool loop. Where an answer is long, as in
+  the coding tasks, 2gbVramStrata's drafts win. Maya does not draft on this card yet.
+- **The tests found seven weak spots** in Maya's engine and server. All are mended ([below](#what-the-tests-changed)).
+- **Two of the 85 modules of the server's own tests fail on this machine.** They fail in the original code too
+  ([D2](#d2-the-servers-own-tests)).
+- **Claude Code needs the thinking level "xhigh"** with this model ([D1 and E3](#d1-and-e3-claude-code)).
+
+## How it was measured
+
+| | |
+|---|---|
+| Machine | HPE ProLiant ML350 Gen9: Xeon E5-2640 v4 (10 cores), 64 GB of DDR4-2133; GeForce GTX 1050 2 GB, driver 580.196.07 |
+| Engine | `maya-qwen4moe` of the commits that come with this page, built with CUDA 12.4 for `sm_61` |
+| Model | `Qwen4-35B-A3B-UD-IQ2_XS`, a context of 131,072 tokens |
+| Settings | none, but for A3 (there `MAYA_Q4_SLOT_KEEP=1`, which also keeps chats over a restart): on this card the engine takes prompt steps of 128 tokens, puts the KV pages and the indexer's keys into RAM and every routed expert on the CPU, and shares the output head between both |
+| Client | `bench/2gb/agentic/agent_tests.py` on the machine itself; Claude Code 2.1.261 on a PC in the same network |
+| Runs | three of each test unless it says otherwise, nothing else on the machine, the model's file in the page cache. Times are means unless it says otherwise |
+
+How to run them: [bench/2gb/agentic/](../bench/2gb/agentic/README.md).
+
+## What the tests changed
+
+"Before" are single runs of the engine as it was when the tests began, or of the build just before the change.
+
+**In the engine**
+
+| What happened | Now | Before → after |
+|---|---|---|
+| **Requests failed in long sessions: the card was out of memory.** The engine records each kind of short step once and replays it. A recording takes 8 to 10 MiB, and the end of a prompt made a new one for nearly every length: the seventh no longer fitted | Only steps that come again and again are recorded. When less than 24 MiB are free, the oldest makes room | failed after about an hour → three hours without an error, the card's use the same 1,942 MiB at every turn |
+| After a side request (a title, a summary) the chat's next turn read all of it again: one conversation was held unless a setting said otherwise | On a card whose KV pages lie in RAM chats are kept there without a setting, within a quarter of the free RAM. The pages stay where they are; 63 MiB and the indexer's keys are copied | 133.9 s → 0.94 s |
+| A new chat on the same system prompt took a kept chat, cut it back and lost the rest | The kept chat stays whole; the new one goes on from a copy | not timed |
+| The chat kept longest was given up first: after four short subagents an agent's long main chat | The one that costs least to read again goes first, and up to 16 are kept instead of 4 | not timed |
+| In every new folder Claude Code's whole prompt was read again, 18,100 tokens: its system prompt names the folder | Where a prompt parts from a kept one, the engine leaves a restore point | 140 s → 27.7 s |
+| Going back a few turns in a long chat meant reading most of it again: of its eight restore points the oldest were given up, so all of them lay in the last three turns | The one that costs least to lose is given up. They lie close together near the end and ever further apart before it | five turns back: now 56 s ([B1](#b1-a-tool-loop-of-20-turns)); not timed before |
+
+**In the server**
+
+| What happened | Now | Before → after |
+|---|---|---|
+| Claude Code's system prompt begins with a line for Anthropic's billing, and a checksum in it differs from session to session. All that follows the tools was read again, in the same folder too | The checksums are always the same digits | a new session in the same folder: 27.5 s → 19.5 s |
+
+## The tests
+
+### A1: contexts of 16,384 to 131,072 tokens
+
+The server started with each context, then one short question.
+
+| Context | Started and answered | Start, s | Card, MiB | RAM, MiB | of it not the model's file |
+|---:|---|---|---:|---:|---:|
+| 16,384 | 3 of 3 | 6.8 / 6.8 / 6.8 | 1,906 | 22,192 | 10,584 |
+| 32,768 | 3 of 3 | 6.8 / 6.8 / 6.8 | 1,906 | 22,563 | 10,954 |
+| 65,536 | 3 of 3 | 7.0 / 7.0 / 7.0 | 1,906 | 23,304 | 11,694 |
+| 131,072 | 3 of 3 | 7.8 / 7.8 / 7.5 | 1,910 | 24,787 | 13,174 |
+
+2gbVramStrata starts in 4 s and takes 1,956 to 1,960 MiB of the card and 18,703 to 20,504 MiB of RAM (24 December).
+
+### A2: 4,000 to 120,000 tokens in the context
+
+One request with a password hidden a tenth of the way in, and 64 tokens written. **The password was found in 15 of 15.**
+
+| Prompt, tokens | First word after, each run, s | Reading, tok/s | Writing, tok/s |
+|---:|---|---:|---:|
+| 4,176 | 32.5 / 32.5 / 32.5 | 128.5 | 18.4 |
+| 16,464 | 128.4 / 128.6 / 128.6 | 128.0 | 18.1 |
+| 32,848 | 265.0 / 264.9 / 264.7 | 124.0 | 17.6 |
+| 65,616 | 562.9 / 563.3 / 562.3 | 116.6 | 17.1 |
+| 122,960 | 1,170.8 / 1,171.2 / 1,170.6 | 105.0 | 16.0 |
+
+2gbVramStrata's numbers for prompts of 32,000 to 120,000 tokens are in the plan, under
+[M5's second results](PLAN-2GB.md#m5s-second-results-contexts-of-64k-and-128k).
+
+### A3: an agent's first request
+
+A system prompt of 24,576 tokens with five tools, and a question. Then other questions in new chats. "Held" are the tokens the
+engine did not have to read again.
+
+| Request | Prompt / held / read, tokens | First word after, each run, s | Mean, s | 2gbVramStrata, mean, s |
+|---|---|---|---:|---:|
+| the first | 25,270 / 0 / 25,270 | 198.9 / 206.6 / 199.2 | 201.6 | 255.6 |
+| a new chat | 25,271 / 25,254 / 17 | 0.9 / 0.9 / 0.9 | 0.9 | 1.2 |
+| a side request | 33 / 0 / 33 | 0.8 / 0.8 / 0.8 | 0.8 | |
+| a new chat after it | 25,270 / 25,254 / 16 | 1.0 / 1.0 / 1.0 | 1.0 | |
+| a new chat after a restart | 25,269 / 25,254 / 15 | 1.3 / 1.2 / 1.0 | 1.2 | 1.31 (24 December, with its `warm_start`) |
+
+For the restart the chats are written to a file of 1,014 MiB, and the server starts in 9.8 to 12.8 s instead of 7.5 to 7.8.
+
+2gbVramStrata's request has eight tools instead of five, and 25,208 tokens.
+
+### B1: a tool loop of 20 turns
+
+On the system prompt of A3. Each turn brings 1,000 to 3,000 tokens of a file, 38,888 in all. After the last one the user goes five
+turns back and asks something else.
+
+| Turn | Prompt / held / read, tokens | First word after, each run, s | Mean, s | Reading, tok/s | Writing, tok/s |
+|---|---|---|---:|---:|---:|
+| 1 | 26,614 / 0 / 26,614 | 211.9 / 210.9 / 211.9 | 211.6 | 125.9 | 17.8 |
+| 2 | 28,185 / 26,666 / 1,519 | 13.6 / 13.3 / 13.5 | 13.5 | 114.4 | 17.8 |
+| 3 | 31,113 / 28,235 / 2,878 | 26.2 / 25.8 / 26.2 | 26.1 | 111.4 | 17.8 |
+| 4 | 33,754 / 31,163 / 2,591 | 23.6 / 23.6 / 23.6 | 23.6 | 110.6 | 17.7 |
+| 5 | 35,225 / 33,805 / 1,420 | 13.7 / 13.3 / 13.7 | 13.6 | 106.1 | 17.7 |
+| 6 | 36,429 / 35,276 / 1,153 | 11.6 / 11.2 / 11.5 | 11.4 | 102.6 | 17.4 |
+| 7 | 39,290 / 36,481 / 2,809 | 26.9 / 26.3 / 26.9 | 26.7 | 106.0 | 17.5 |
+| 8 | 42,203 / 39,342 / 2,861 | 26.8 / 26.8 / 26.9 | 26.8 | 107.5 | 17.6 |
+| 9 | 44,229 / 42,255 / 1,974 | 18.8 / 18.5 / 18.8 | 18.7 | 106.6 | 17.5 |
+| 10 | 46,618 / 44,281 / 2,337 | 22.2 / 21.9 / 22.3 | 22.2 | 106.5 | 17.4 |
+| 11 | 47,797 / 46,670 / 1,127 | 11.5 / 11.2 / 11.6 | 11.4 | 100.6 | 17.4 |
+| 12 | 48,922 / 47,848 / 1,074 | 10.9 / 10.6 / 10.9 | 10.8 | 101.5 | 17.4 |
+| 13 | 50,898 / 48,974 / 1,924 | 18.9 / 18.6 / 18.9 | 18.8 | 103.4 | 17.5 |
+| 14 | 52,105 / 50,950 / 1,155 | 12.1 / 11.8 / 12.2 | 12.0 | 97.8 | 17.3 |
+| 15 | 54,101 / 52,156 / 1,945 | 20.1 / 19.6 / 20.0 | 19.9 | 98.7 | 17.3 |
+| 16 | 57,220 / 54,153 / 3,067 | 29.7 / 29.3 / 29.6 | 29.5 | 104.6 | 17.2 |
+| 17 | 59,263 / 57,272 / 1,991 | 20.9 / 20.7 / 20.6 | 20.7 | 97.1 | 17.1 |
+| 18 | 61,296 / 59,314 / 1,982 | 19.9 / 19.6 / 19.8 | 19.8 | 101.4 | 17.2 |
+| 19 | 64,267 / 61,348 / 2,919 | 29.7 / 29.4 / 29.6 | 29.6 | 99.5 | 17.0 |
+| 20 | 65,444 / 64,319 / 1,125 | 12.2 / 12.0 / 12.2 | 12.1 | 94.6 | 17.1 |
+| five turns back | 54,117 / 48,410 / 5,707 | 56.6 / 55.6 / 56.1 | 56.1 | 101.7 | 17.1 |
+
+| The same loop | First turn's wait, each run, s | The other 19 waits together, each run, s | Writing, first and last turn, tok/s |
+|---|---|---|---|
+| Maya | 211.9 / 210.9 / 211.9 | 369 / 364 / 369 | 17.8 → 17.1 |
+| 2gbVramStrata | 278.3 / 270.3 / 270.3 | 459 / 459 / 459 | 20.9 → 21.8 |
+
+Every turn reads only what it adds. Reading slows from 114 to 95 tok/s as the chat grows, and writing from 17.8 to 17.1.
+
+### B2: an edited message, and a side request
+
+A system prompt of 16,384 tokens. The user edits the last message, goes on, and a side request ("What is 17 times 23?") comes in
+between two turns.
+
+| Request | Prompt / held / read, tokens | First word after, each run, s | Mean, s | 2gbVramStrata, mean, s |
+|---|---|---|---:|---:|
+| the first | 17,081 / 0 / 17,081 | 132.8 / 138.2 / 132.0 | 134.3 | 164.0 |
+| the last message edited | 17,081 / 17,062 / 19 | 0.87 / 0.90 / 0.86 | 0.88 | 1.31 |
+| the next turn | 17,135 / 17,105 / 30 | 1.15 / 1.19 / 1.16 | 1.17 | 1.34 |
+| a side request | 33 / 0 / 33 | 0.79 / 0.81 / 0.79 | 0.80 | 0.92 |
+| the next turn after it | 17,191 / 17,159 / 32 | 0.93 / 0.95 / 0.93 | 0.94 | 1.09 |
+
+The same with a system prompt of 100,000 tokens, Maya alone:
+
+| Request | Prompt, tokens | First word after, each run, s |
+|---|---:|---|
+| the first | 100,697 | 921.4 / 921.4 / 921.4 |
+| the last message edited | 100,697 | 0.83 / 0.83 / 1.20 |
+| the next turn | 100,782 | 0.99 / 0.99 / 1.75 |
+| a side request | 33 | 0.91 / 0.92 / 0.91 |
+| the next turn after it | 100,869 | 1.12 / 1.13 / 1.64 |
+| one more turn | 100,952 | 0.97 / 0.97 / 1.35 |
+
+Setting a chat of 100,000 tokens aside and taking it up again costs 0.1 to 0.2 s. In the third run the model answered with a tool
+call instead of text, so its later prompts differ a little, and its waits are 0.4 to 0.8 s longer.
+
+### C1 and C3: writing
+
+C1 asks three short questions, greedy and sampled (temperature 1.0, top-k 20, top-p 0.95), with 256 tokens at most.
+
+| Question | Greedy, tok/s | Sampled, tok/s |
+|---|---:|---:|
+| why the sky is blue | 19.3 | 19.5 |
+| a function in Python | 19.3 | 19.3 |
+| TCP and UDP | 19.0 | 19.0 |
+
+2gbVramStrata writes 21.6 to 24.8 tok/s on its three prompts, with drafts (22 December).
+
+C3 is a long answer with a thinking budget of 6,000 tokens: 6,891 tokens at 18.1 tok/s, the same in all three runs. 2gbVramStrata
+wrote its long answers, 7,739 to 8,192 tokens, at 18.1 to 18.3 tok/s (22 December).
+
+C2 asks whether drafting changes what a sampled answer may be. It does not apply: Maya does not draft on this card yet.
+
+### D1 and E3: Claude Code
+
+Claude Code with file tools and no shell, a new folder for every task. D1 is ten one-line edits. E3 is ten small functions to write
+against unit tests, which the script runs afterwards. Both servers ran on 25 December.
+
+| | Passed | Median, s | Median of each run, s | Slowest, s |
+|---|---:|---:|---|---:|
+| D1, Maya | 30 of 30 | 54.2 | 49.4 / 64.0 / 53.1 | 172 (the server's first request) |
+| D1, 2gbVramStrata | 10 of 10 | 54.2 | 54.2 | 195 (the same) |
+| E3, Maya | 29 of 30 | 119.3 | 118.2 / 124.8 / 135.8 | 1,426 |
+| E3, 2gbVramStrata | 20 of 20 | 97.0 | 94.5 / 103.8 | 368 |
+
+- **The failure** is `rle` in the third run. The model's `decode` reads a character one place too far. It is its own mistake; the
+  server's log has no error. 29 of 30 against 20 of 20 is no proven difference.
+- **The slowest task,** `palindrome` in the third run, passed. It took 70 and 107 s in the other two. This time Claude Code gave
+  the test run to a subagent, which had no shell either and wrote about 17,000 tokens.
+- **A new session in a folder used before** reads 2,250 tokens of its first prompt of 18,140 and waits 19.5 s for the first word.
+
+**The thinking level decides how long E3 takes.** Claude Code asks for "high". Qwen4 knows "high" and, above it, "xhigh". At "high"
+the first four tasks took 2 to 19 minutes, and a fifth had not ended after 22: its code was right after 46 seconds, and the rest of
+the time went into four levels of subagents that were to run the tests, none of which had a shell either. The same moment, just
+after the finished edit, sampled 24 times at each level:
+
+| The model's next step | "high" | "xhigh" |
+|---|---:|---:|
+| calls the shell (it is told that there is none, and ends) | 0 | 21 |
+| gives the work to a subagent | 13 | 0 |
+| edits, writes or reads the finished files again | 10 | 1 |
+| looks for files | 1 | 2 |
+
+2gbVramStrata's server turns "high" into "xhigh"; Maya's passes on what the client says. So the runs above have
+`CLAUDE_CODE_EFFORT_LEVEL=xhigh` in Claude Code's environment, and the model gets the same prompts from both servers.
+
+### D2: the server's own tests
+
+On this machine 83 of the 85 modules of `serve/` pass. Two fail, and **not because of this fork's changes**:
+
+| Module | What fails |
+|---|---|
+| `serve.test_ling_shared` | 7 checks of one test, all with the configurations `ik2/*` (another model family) |
+| `serve.test_model_api` | 1 test, which asks for the catalog entry `deepseek-exl3` |
+
+Both ask for the machine's real card, and the server offers less on one of 2 GB. The original code this fork started from
+(`51748ca0`) fails with exactly the same 7 and 1 when `nvidia-smi` is made to report a GTX 1050. On a machine without a card both
+modules pass, with this fork's changes and without them.
+
+### E1: the quality gate
+
+2gbVramStrata's 22 prompts, three attempts each, greedy: **21 of 22 passed every attempt,** in 710 s. `summary_moe`, a summary of at
+most 45 words, failed all three. 2gbVramStrata misses the same one.
+
+### E2: against llama.cpp on 16,384 tokens of code
+
+How far the probabilities of the next token are from llama.cpp's, over the last 8,191 positions of the text. Lower is closer. One
+run each.
+
+| Against llama.cpp in micro-batches of 512 | KL, mean | Same likeliest token |
+|---|---:|---:|
+| llama.cpp itself in other micro-batches | 0.0078 | 96.9% |
+| 2gbVramStrata | 0.0113 | 96.4% |
+| Maya, prompt steps of 128 (what it uses on this card) | 0.0119 | 96.4% |
+| Maya, one token at a time | 0.0121 | 96.4% |
+
+### F1: three hours
+
+The turns of B1, and a new chat whenever one has passed 100,000 tokens. One run: **360 turns, no error.**
+
+| Chat | Started at minute | Turns | Prompt, first and last turn | First turn's wait, s | Later turns: wait, mean and most, s | Writing, first and last turn, tok/s | RAM, MiB |
+|---:|---:|---:|---|---:|---|---|---|
+| 1 | 0.1 | 36 | 27,681 → 101,261 | 219.9 | 20.7 / 33.0 | 17.9 → 16.2 | 25,097 → 25,185 |
+| 2 | 18.2 | 34 | 28,364 → 101,207 | 225.3 | 21.8 / 32.9 | 17.7 → 16.4 | 25,938 → 28,050 |
+| 3 | 36.0 | 36 | 26,571 → 100,614 | 210.6 | 21.5 / 31.4 | 18.3 → 16.6 | 28,803 → 30,913 |
+| 4 | 53.2 | 36 | 28,374 → 101,502 | 227.6 | 22.2 / 35.8 | 17.8 → 16.3 | 31,665 → 33,763 |
+| 5 | 72.0 | 37 | 28,077 → 102,371 | 224.2 | 21.3 / 33.2 | 17.4 → 16.6 | 34,517 → 36,630 |
+| 6 | 89.7 | 37 | 28,011 → 101,053 | 222.7 | 20.4 / 32.5 | 17.7 → 16.1 | 34,539 → 36,671 |
+| 7 | 107.5 | 39 | 27,083 → 101,843 | 218.5 | 19.8 / 27.6 | 17.8 → 16.4 | 34,567 → 36,667 |
+| 8 | 125.8 | 36 | 27,309 → 100,379 | 216.6 | 20.9 / 33.9 | 17.9 → 16.5 | 34,563 → 36,684 |
+| 9 | 143.4 | 34 | 27,523 → 101,141 | 221.5 | 22.1 / 30.9 | 17.9 → 16.2 | 34,571 → 36,661 |
+| 10 | 160.9 | 34 | 27,523 → 102,026 | 218.3 | 22.2 / 32.1 | 17.9 → 16.3 | 34,528 → 36,633 |
+| 11 | 179.1 | 1 | 28,051 → 28,051 | 225.9 | - | 17.8 → 17.8 | 34,536 → 34,536 |
+
+- **Every turn after a chat's first read only what it added,** and waited 21 s on average.
+- **The card's memory did not grow:** 1,942 MiB at every turn.
+- **RAM grows by about 2,900 MiB for each chat, up to the fifth.** These are the kept chats. From then on they fill their
+  share, a quarter of the free RAM, and the total stays below 36,700 MiB.
+- **A new chat reads its system prompt again,** because each one here begins with a line of its own.
+
+## What is left
+
+- **Drafting (M6).** It is what 2gbVramStrata has ahead: 1.1 to 1.2 times the speed of writing behind long prompts.
+- **The short end of a prompt.** Its last tokens are read in two steps of their own, so that the next request can go on from there.
+  That takes about 0.2 s in every request, whatever its length.
