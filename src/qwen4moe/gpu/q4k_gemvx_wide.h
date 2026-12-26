@@ -25,6 +25,17 @@
 //     additions), and scale * f - scale * (2^(23 - b) + 32) is the weight in one fused operation. Nothing is rounded:
 //     the product on the right needs at most 24 bits for b >= 1, and the result is that integer.
 // tests/qwen4moe/gpu/test_gemvx.cpp (q6k_wide) holds it to q4k_gemvx_q6k_t1.
+//
+//   q4k_gemvx_q5k_wide<NT, TC>   grid (n_out / 16, T / TC), NT = 256: 16 rows of 2048 values of Q5_K, 16 threads each,
+//                                and TC columns: the bits of q4k_gemvx with a group of 16 lanes a row
+//
+// Why: q4k_gemvx_tiled_entry (gpu/q4g_gemvx.cu) copies the weights of 8 rows to group-local memory beside the inputs.
+// With two columns, a token and a draft to verify, that is 27 KB, so a GTX 1050's multiprocessor holds one work-group
+// of 128 threads and waits for memory most of the time. A block of Q5_K has 176 bytes: 16-byte loads take it as it
+// lies, eight threads the same scales and high bits, and only the inputs are staged, once for 16 rows. 12,288 rows take
+// 227 us instead of 305, and with two columns 284 instead of 503. The arithmetic is that kernel's, operation by
+// operation. (Codes made floats by bits, as above, were slower here.)
+// tests/qwen4moe/gpu/test_gemvx.cpp (q5k_wide) holds it to q4k_gemvx.
 
 #pragma once
 
@@ -52,6 +63,19 @@ Q4_DEV float4 q4x_rd16(const float * p) {
     return __ldg(reinterpret_cast<const float4 *>(p));
 #else
     return *reinterpret_cast<const float4 *>(p);
+#endif
+}
+
+struct q4x_w4 {
+    uint32_t v[4];
+};
+Q4_DEV q4x_w4 q4x_rd16u(const uint8_t * p) {
+#if defined(Q4_GPU_CUDA)
+    const uint4 u = __ldg(reinterpret_cast<const uint4 *>(p));
+    return {{u.x, u.y, u.z, u.w}};
+#else
+    const uint32_t * u = reinterpret_cast<const uint32_t *>(p);
+    return {{u[0], u[1], u[2], u[3]}};
 #endif
 }
 
@@ -269,8 +293,112 @@ Q4_DEV void q4k_gemvx_q6k_wide(const q4_item & it, unsigned char * lds, const q4
     }
 }
 
+// ---- Q5_K
+
+constexpr int q4x_q5k_nt   = 256;
+constexpr int q4x_q5k_rows = q4x_q5k_nt / 16;
+constexpr int q4x_q5k_n    = 2048;  // values a row
+
+// What a thread reads of a block for its 32 values: the factors and scales, their bits 4 and their bits 0 .. 3.
+struct q4x_q5k_words {
+    q4x_w4 head, high[2], low[2];
+};
+Q4_DEV void q4x_q5k_load(const uint8_t * p, int ib, q4x_q5k_words & b) {
+    b.head = q4x_rd16u(p);
+    Q4_UNROLL
+    for (int i = 0; i < 2; ++i) {
+        b.high[i] = q4x_rd16u(p + 16 + 16 * i);
+        b.low[i]  = q4x_rd16u(p + 48 + 32 * (ib >> 1) + 16 * i);
+    }
+}
+
+template <int NT, int TC>
+Q4_DEV void q4k_gemvx_q5k_wide(const q4_item & it, unsigned char * lds, const q4a_mm & a) {
+    static_assert(NT == q4x_q5k_nt && (TC == 1 || TC == 2), "q4k_gemvx_q5k_wide: NT is 256, one or two columns");
+    constexpr int   K = q4x_q5k_n;
+    const int       tid = it.tid(), lane = tid & 15, ib = lane & 7;
+    const int       r  = it.bx() * q4x_q5k_rows + (tid >> 4);
+    const uint8_t * p  = a.w.data + (uint64_t) r * a.w.row_bytes + 176 * (lane >> 3);
+    q4x_q5k_words   b;
+    q4x_q5k_load(p, ib, b);  // on its way while the inputs are staged
+
+    // values 4 i .. 4 i + 3; a run of eight such places is turned by its number, so that the threads of a sub-group
+    // read different banks
+    float * const xs = reinterpret_cast<float *>(lds);
+    const int     t0 = it.by() * TC;
+    for (int i = tid; i < K / 4; i += NT) {
+        Q4_UNROLL
+        for (int t = 0; t < TC; ++t) {
+            const int c = t0 + t < a.T ? t0 + t : t0;
+            *reinterpret_cast<float4 *>(xs + t * K + 4 * (i ^ ((i >> 3) & 7))) =
+                q4x_rd16(a.x + (int64_t) q4k_mm_col(a, c) * a.ldx + 4 * i);
+        }
+    }
+    q4_sync(it);
+
+    float acc[TC];
+    Q4_UNROLL
+    for (int t = 0; t < TC; ++t) {
+        acc[t] = 0.0f;
+    }
+    for (int seg = lane; seg < K / 32; seg += 16) {
+        const q4x_q5k_words c = b;
+        if (seg + 16 < K / 32) {
+            p += 2 * 176;
+            q4x_q5k_load(p, ib, b);
+        }
+        // q4d_k4_scale_min on the 12 bytes after the factors
+        const int      s8 = 8 * (ib & 3);
+        const uint32_t w0 = c.head.v[1] >> s8, w1 = c.head.v[2] >> s8, w2 = c.head.v[3] >> s8;
+        const int      sc = (int) (ib < 4 ? w0 & 63u : (w2 & 15u) | ((w0 >> 2) & 48u));
+        const int      mn = (int) (ib < 4 ? w1 & 63u : ((w2 >> 4) & 15u) | ((w1 >> 2) & 48u));
+        const float    scale  = q4_f16_to_f32((uint16_t) (c.head.v[0] & 0xffffu)) * (float) sc;
+        const float    offset = q4_f16_to_f32((uint16_t) (c.head.v[0] >> 16)) * (float) mn;
+        float          dot[TC][4];
+        Q4_UNROLL
+        for (int t = 0; t < TC; ++t) {
+            dot[t][0] = dot[t][1] = dot[t][2] = dot[t][3] = 0.0f;
+        }
+        Q4_UNROLL
+        for (int j = 0; j < 8; ++j) {
+            const uint32_t q = q4x_pick(c.low[j >> 2].v[j & 3] >> (4 * (ib & 1)), (c.high[j >> 2].v[j & 3] >> ib) << 4,
+                                        0x0f0f0f0fu);  // (bits 5 to 7 of a byte are its neighbours')
+            const float    w[4] = {scale * (float) (int) (q & 31u) - offset,
+                                   scale * (float) (int) ((q >> 8) & 31u) - offset,
+                                   scale * (float) (int) ((q >> 16) & 31u) - offset,
+                                   scale * (float) (int) ((q >> 24) & 31u) - offset};
+            Q4_UNROLL
+            for (int t = 0; t < TC; ++t) {
+                const q4f_w4 x = q4f_ld16(xs + t * K + 4 * (seg * 8 + (j ^ (seg & 7))));
+                Q4_UNROLL
+                for (int i = 0; i < 4; ++i) {
+                    dot[t][i] = q4_fma(w[i], q4_as_f32(x.v[i]), dot[t][i]);
+                }
+            }
+        }
+        Q4_UNROLL
+        for (int t = 0; t < TC; ++t) {
+            acc[t] = (acc[t] + (dot[t][0] + dot[t][1])) + (dot[t][2] + dot[t][3]);
+        }
+    }
+    Q4_UNROLL
+    for (int t = 0; t < TC; ++t) {
+        const float y = q4_sum16(it, acc[t]);
+        if (lane == 0 && t0 + t < a.T) {
+            q4k_mm_store<q4::T_Q5_K>(a, r, t0 + t, y);
+        }
+    }
+}
+
 // ----------------------------------------------------------------------------------------------------------------
 // host side (gpu/q4g_gemvx.cu)
+
+// A launch q4k_gemvx_q5k_wide can take: whole tiles of 16 rows, one weight and inputs on 16-byte boundaries. The caller
+// makes sure that a row would be one group of 16 lanes.
+inline bool q4x_q5k_wide_takes(const q4a_mm & a) {
+    return a.w.type == q4::T_Q5_K && a.w.n_in == q4x_q5k_n && a.w.n_out % q4x_q5k_rows == 0 && a.w.experts == nullptr &&
+           a.w.data != nullptr && ((uintptr_t) a.w.data & 15u) == 0u && ((uintptr_t) a.x & 15u) == 0u && a.ldx % 4 == 0;
+}
 
 inline size_t q4x_wide_lds(const q4a_mm & a) {
     return (size_t) (a.w.n_in + 8 * q4x_wide_rows) * sizeof(float);

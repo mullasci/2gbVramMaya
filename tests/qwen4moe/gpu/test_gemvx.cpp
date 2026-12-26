@@ -12,6 +12,7 @@
 //   plans      IQ1_S, Q4_K, Q6_K and Q8_0 at every G (1 .. 16) and chunk count (1, 2) a shape allows: within the bar
 //              (the plan changes the order, not the arithmetic)
 //   epilogues  scale and col: bit for bit the CPU twin of the epilogue applied to the kernel's own plain output
+//   q5k_wide   the Q5_K kernel with 16-byte loads (gpu/q4k_gemvx_wide.h) against q4k_gemvx, bit for bit
 //   q6k_wide   the Q6_K kernel with 8-byte loads (gpu/q4k_gemvx_wide.h) against q4k_gemvx_q6k_t1, bit for bit: every
 //              code and scale, block factors and inputs that are zero, subnormal or not finite, every epilogue,
 //              gathered columns; which launches it takes, and that the launcher leaves the others alone
@@ -511,6 +512,78 @@ Q4T_CASE(q6k_wide) {
 
 // ----------------------------------------------------------------------------------------------------------------
 // launcher: the refusals of q4x_check and the context check of every instance
+
+// q5k_wide: q4k_gemvx_q5k_wide against q4k_gemvx with one group of 16 lanes a row, whose bits it gives: 1 to 5
+// columns, block factors of every kind, gathered columns and the stores of the launches
+Q4T_CASE(q5k_wide) {
+    q4t::rng  r(0x6e5d1006);
+    const int n_in = 2048, n_out = 32, ldx = n_in + 4, ldy = n_out + 3;
+    const q4t::dev_buf<int32_t> cols(std::vector<int32_t>{6, 1, 7, 0, 3, 2, 5, 4});
+    for (const bool odd : {false, true}) {
+        std::vector<uint8_t> bytes((size_t) n_in / 256 * n_out * 176);
+        for (auto & v : bytes) {
+            v = (uint8_t) r.u32();
+        }
+        for (size_t k = 0; k < bytes.size(); k += 176) {
+            for (int at : {0, 2}) {
+                const uint16_t f = (uint16_t) ((r.u32() & 0x83ffu) | ((uint32_t) r.range(0, 30) << 10));
+                const uint16_t small = r.range(0, 1) ? 0x0001 : 0x8000;
+                put16(&bytes[k + (size_t) at], odd && r.range(0, 7) == 0 ? small : f);
+            }
+        }
+        std::vector<float> xh((size_t) (8 * ldx), NAN);
+        for (int c = 0; c < 8; ++c) {
+            for (int i = 0; i < n_in; ++i) {
+                xh[(size_t) (c * ldx + i)] = odd && i % 7 == c ? -0.0f : r.normal() * (c == 5 ? 1e-41f : 1.0f);
+            }
+        }
+        const q4t::dev_buf<uint8_t> w(bytes);
+        const q4t::dev_buf<float>   x(xh);
+        q4t::dev_buf<float>         y((size_t) (8 * ldy));
+        q4a_mm                      a{};
+        a.w.type      = q4::T_Q5_K;
+        a.w.n_in      = n_in;
+        a.w.n_out     = n_out;
+        a.w.row_bytes = q4::row_bytes(q4::T_Q5_K, n_in);
+        a.w.data      = w.p;
+        a.x           = x.p;
+        a.ldx         = ldx;
+        a.y           = y.p;
+        a.ldy         = ldy;
+        for (int T = 1; T <= 5; ++T) {
+            for (int kind = 0; kind < 2; ++kind) {
+                q4a_mm m = a;
+                m.T      = T;
+                if (kind == 1) {
+                    m.cols  = cols.p;
+                    m.epi   = q4_epi_scale;
+                    m.alpha = 0.3f;
+                }
+                const auto run = [&](bool wide) {
+                    y.fill_bytes(0x5a);
+                    if (wide) {
+                        q4g_gemvx_q5k_wide((q4g_stream_t) 0, m);
+                    } else {
+                        q4g_gemv_exact((q4g_stream_t) 0, m, 1, 2);
+                    }
+                    sync_dev();
+                    return y.download();
+                };
+                Q4T_CHECK(q4x_q5k_wide_takes(m), "q5_K wide: not taken");
+                q4t::check_bits("q5_K wide, T " + std::to_string(T) + (kind ? ", gathered, scaled" : "") +
+                                    (odd ? ", odd factors" : ""),
+                                run(true), run(false));
+            }
+        }
+        q4a_mm no = a;
+        no.T      = 1;
+        no.w.data += 8;
+        Q4T_CHECK(!q4x_q5k_wide_takes(no), "q5_K wide: weights off a 16-byte boundary taken");
+        no        = a;
+        no.w.n_out = 24;
+        Q4T_CHECK(!q4x_q5k_wide_takes(no), "q5_K wide: half a tile taken");
+    }
+}
 
 bool refused(const q4a_mm & a) {
     try {

@@ -5,8 +5,9 @@
 //   - the tiled one (gpu/q4g_gemvx.cu, q4k_gemvx_tiled_entry), both types and both row lengths it is built for. The
 //     backend takes it where the device has the shared memory for it (q4g_backend.cu tiled_gemvx); the emulation has no
 //     such body, so this runs on a CUDA device only;
-//   - Q6_K with 8-byte loads (gpu/q4k_gemvx_wide.h, on Pascal), which prints the time of both. The emulation tests it
-//     too (gpu/test_gemvx.cpp q6k_wide), but not its loads and shifts, which are CUDA's own.
+//   - Q6_K with 8-byte loads and Q5_K with 16-byte ones (gpu/q4k_gemvx_wide.h, on Pascal), which print the time of
+//     both. The emulation tests them too (gpu/test_gemvx.cpp q6k_wide, q5k_wide), but not their loads and shifts,
+//     which are CUDA's own.
 #include "q4k_gemvx.h"
 
 #include <chrono>
@@ -41,13 +42,13 @@ uint32_t next() {
     return (uint32_t) (g_state >> 33);
 }
 
-bool check_shape(const shape & s) {
+bool check_shape(const shape & s, bool wide) {
     constexpr int        T_max = 8, pad = 16;
     const uint64_t       rb    = q4::row_bytes(s.type, s.n_in);
     std::vector<uint8_t> weights((size_t) (rb * (uint64_t) s.n_out));
-    const bool wide = s.type == q4::T_Q6_K;
+    const bool q6k = s.type == q4::T_Q6_K;
     for (size_t i = 0; i + 2 <= weights.size(); i += 2) {  // the 16-bit scales are finite wherever they lie
-        const uint16_t v = (uint16_t) (next() & (wide && i % 210 != 208 ? 0xffffu : 0xbbffu));
+        const uint16_t v = (uint16_t) (next() & (q6k && i % 210 != 208 ? 0xffffu : 0xbbffu));
         std::memcpy(&weights[i], &v, 2);
     }
     std::vector<float> x((size_t) T_max * s.n_in);
@@ -116,7 +117,7 @@ bool check_shape(const shape & s) {
             Q4G_CHECK(cudaDeviceSynchronize());
             us[k] = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count() / runs;
         }
-        std::printf("  one column: %.1f us, with 8-byte loads %.1f us\n", us[0], us[1]);
+        std::printf("  one column: %.1f us, with wide loads %.1f us\n", us[0], us[1]);
     }
     return true;
 }
@@ -134,11 +135,12 @@ int main() {
         Q4G_CHECK(status);
         bool ok = true;
         for (const uint32_t type : {q4::T_Q5_K, q4::T_IQ4_XS}) {
-            ok = check_shape({type, 2048, 4096}) && ok;
-            ok = check_shape({type, 4096, 2048}) && ok;
+            ok = check_shape({type, 2048, 4096}, false) && ok;
+            ok = check_shape({type, 4096, 2048}, false) && ok;
         }
+        ok = check_shape({q4::T_Q5_K, 2048, 12288}, true) && ok;
         for (const int n_in : {1024, 2048, 4096, 8192}) {
-            ok = check_shape({q4::T_Q6_K, n_in, 2048}) && ok;
+            ok = check_shape({q4::T_Q6_K, n_in, 2048}, true) && ok;
         }
         return ok ? 0 : 1;
     } catch (const std::exception & e) {

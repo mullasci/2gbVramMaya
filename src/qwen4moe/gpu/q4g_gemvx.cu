@@ -38,6 +38,12 @@ __global__ void Q4_LAUNCH_BOUNDS(NT, 5) q4k_gemvx_q6k_wide_entry(const q4a_mm a)
     q4k_gemvx_q6k_wide<NT>(q4_item(), lds, a);
 }
 
+template <int NT, int TC>
+__global__ void Q4_LAUNCH_BOUNDS(NT) q4k_gemvx_q5k_wide_entry(const q4a_mm a) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_gemvx_q5k_wide<NT, TC>(q4_item(), lds, a);
+}
+
 template <int NT, int G32, int TC>
 __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_gemvx_q4k_entry(const q4a_mm a) {
     Q4_DYNAMIC_SMEM(unsigned char, lds);
@@ -253,6 +259,16 @@ void q4g_gemvx_q6k_wide(q4g_stream_t s, const q4a_mm & a) {
     Q4G_CHECK(Q4G(GetLastError)());
 }
 
+// A launch that q4x_q5k_wide_takes, for one that q4k_gemvx would run with one group of 16 lanes a row.
+void q4g_gemvx_q5k_wide(q4g_stream_t s, const q4a_mm & a) {
+    const int tc = a.T == 1 ? 1 : 2;
+    void (*k)(const q4a_mm) =
+        tc == 1 ? &q4k_gemvx_q5k_wide_entry<q4x_q5k_nt, 1> : &q4k_gemvx_q5k_wide_entry<q4x_q5k_nt, 2>;
+    Q4_LAUNCH(k, dim3((unsigned) (a.w.n_out / q4x_q5k_rows), (unsigned) ((a.T + tc - 1) / tc)),
+              dim3((unsigned) q4x_q5k_nt), (size_t) (tc * q4x_q5k_n) * sizeof(float), s, a);
+    Q4G_CHECK(Q4G(GetLastError)());
+}
+
 // Unit-count-adaptive warp-group planners for exact decode GEMVs (v1.2.6 cutoffs when scale_cu <= 80).
 inline int q4g_gemvx_qk_g(int n_out, int nb, int scale_cu) {
     if (scale_cu > 80) {
@@ -304,6 +320,10 @@ void q4g_gemv_exact(q4g_stream_t s, const q4a_mm & a, int force_g, int force_nck
     const q4f_plan p = q4f_plan_of(a, q4_gemv_tc(a.T), force_g, force_nck, 0, scale_cu);
     q4x_check(a, "gemvx", &p);
     if (a.w.n_out == 0) {
+        return;
+    }
+    if (wide_loads && force_g == 0 && force_nck == 0 && q4x_q5k_wide_takes(a) && p.G == 1 && 64 % (16 * p.nck) == 0) {
+        q4g_gemvx_q5k_wide(s, a);
         return;
     }
 #if defined(Q4_GPU_CUDA)
@@ -477,6 +497,8 @@ void q4g_gemv_exact_check() {
     q4g_check_kernel(&q4k_gemvx_tiled_entry<q4::T_IQ4_XS, 4096, 2, 2>, 128, "q4k_gemvx_IQ4_XS_4096_t2");
     q4g_check_kernel(&q4k_gemvx_q8_4096_entry, 256, "q4k_gemvx_q8_4096");
 #endif
+    q4g_check_kernel(&q4k_gemvx_q5k_wide_entry<q4x_q5k_nt, 1>, q4x_q5k_nt, "q4k_gemvx_q5k_wide<256, 1>");
+    q4g_check_kernel(&q4k_gemvx_q5k_wide_entry<q4x_q5k_nt, 2>, q4x_q5k_nt, "q4k_gemvx_q5k_wide<256, 2>");
     q4g_check_kernel(&q4k_gemvx_q6k_t1_entry<Q4_GEMV_NT, 1>, Q4_GEMV_NT, "q4k_gemvx_q6k_t1<256, 1>");
     q4g_check_kernel(&q4k_gemvx_q6k_t1_entry<Q4_GEMV_NT, 2>, Q4_GEMV_NT, "q4k_gemvx_q6k_t1<256, 2>");
     q4g_check_kernel(&q4k_gemvx_q6k_t1_entry<Q4_GEMV_NT, 4>, Q4_GEMV_NT, "q4k_gemvx_q6k_t1<256, 4>");
