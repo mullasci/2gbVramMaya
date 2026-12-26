@@ -265,6 +265,7 @@ Q4_DEV void q4k_gdn_scan(const q4_item & it, unsigned char * lds, const q4a_gdn 
     for (int e = 0; e < R; ++e) {
         m[e] = M[e];
     }
+    const bool  log   = a.win_log != 0 && a.st.win != nullptr;
     const float scale = 1.0f / q4_sqrtf((float) S);
 
     auto load_kq_batch = [&](int t_base, float (&dst)[PF]) {
@@ -348,7 +349,26 @@ Q4_DEV void q4k_gdn_scan(const q4_item & it, unsigned char * lds, const q4a_gdn 
                 m[e] = m[e] + kv[e] * delta;
                 acc  = q4x_fma(m[e], qq[e], acc);
             }
-            if (a.st.win != nullptr && t0 + b + 1 < T) {
+            if (log && t0 + b == 0) {  // the state after the first token stays; a draft's change is noted
+                Q4_UNROLL
+                for (int e = 0; e < R; ++e) {
+                    M[e] = m[e];
+                }
+            } else if (log) {
+                float * lg = q4a_gdn_log_at(a, t0 + b - 1);
+                if (l == 0) {
+                    lg[a.Hv + kd + h * S + j] = delta;
+                    if (j == 0) {
+                        lg[h] = eg;
+                    }
+                }
+                if (j == 0 && h < a.Hk) {
+                    Q4_UNROLL
+                    for (int e = 0; e < R; ++e) {
+                        lg[a.Hv + h * S + l * R + e] = kv[e];
+                    }
+                }
+            } else if (a.st.win != nullptr && t0 + b + 1 < T) {
                 float * Mw = q4a_gdn_ssm_win(a, t0 + b) + (size_t) row * S + (size_t) l * R;
                 Q4_UNROLL
                 for (int e = 0; e < R; ++e) {
@@ -375,6 +395,9 @@ Q4_DEV void q4k_gdn_scan(const q4_item & it, unsigned char * lds, const q4a_gdn 
             q4_sync(it);
             pp = nxt;
         }
+    }
+    if (log) {
+        return;
     }
     Q4_UNROLL
     for (int e = 0; e < R; ++e) {

@@ -5,6 +5,8 @@
 //                  inputs: the tiny models' shapes, the real model's (Hk 16, Hv 32, S 128, dc 4), S 256, dc 2 and 3,
 //                  T 1 to 65, merged and separate projections, a random starting state, a slot other than 0;
 //   - gdn_steps    one step of T inputs = T steps of one = any cut into sub-steps (B), the other slots untouched;
+//   - gdn_window   a verify window that notes what its tokens change (q4a_gdn_log) = a step a token, for every number
+//                  of tokens kept (B): the canonical scan, and the two fast kernels at the real head size;
 //   - gdn_ref      each loadable tiny model (full, split, sparse, wide) through q4::ref_engine over 600 inputs in
 //                  micro-batches of 256: the kernels on the dumped inputs (conv_output_raw B, conv_output_silu U(2),
 //                  q/k_conv_predelta U(4), beta_sigmoid U(2), gate U(4), final_output from attn_output U(8), the
@@ -32,6 +34,8 @@
 #    include "metal/q4t_metal.h"
 #else
 #    include "../../../src/qwen4moe/gpu/q4g_gdn.cu"
+#    include "../../../src/qwen4moe/gpu/q4g_gdn_fast.cu"
+#    define Q4T_HAVE_GDN_LOG
 #endif
 
 #include "q4_dev_step.h"
@@ -560,6 +564,113 @@ Q4T_CASE(gdn_steps) {
     }
     tl.flush();
 }
+
+// ----------------------------------------------------------------------------------------------------------------
+// gdn_window: the notes of a verify window (CUDA, HIP and the emulation: gpu/q4g_gdn_fast.cu)
+
+#if defined(Q4T_HAVE_GDN_LOG)
+Q4T_CASE(gdn_window) {
+    tally tl;
+    enum { canonical, t1, t1_v2 };
+    struct sh {
+        const char * tag;
+        int          Hk, Hv, S, kind;
+    };
+    const sh shapes[] = { { "canonical 2/6/16", 2, 6, 16, canonical }, { "canonical 2/4/32", 2, 4, 32, canonical },
+                          { "canonical 2/4/128", 2, 4, 128, canonical }, { "fast 2/4/128", 2, 4, 128, t1 },
+                          { "fast, one kernel 2/4/128", 2, 4, 128, t1_v2 } };
+    for (const sh & s : shapes) {
+        const q4c_gdn_dims d{ s.Hk, s.Hv, s.S, 4, 1e-6f };
+        q4t::rng           r(78);
+        const int          T_max = level() == 0 ? 3 : 6, slot = 1;
+        const gdn_host     h     = random_layer(r, d, T_max);
+        gdn_dev            g(d, T_max, 2, true, true, false);
+        g.put_weights(h.conv_w, h.dt, h.aa, h.norm_w);
+        g.put_inputs(T_max, h.qkv, h.z, h.b, h.al);
+        const vecf ssm0  = q4t::normal_vec(r, g.ssm_floats()), conv0 = q4t::normal_vec(r, g.conv_floats());
+        const auto start = [&] {
+            g.put(g.ssm(slot), ssm0);
+            g.put(g.conv_state(slot), conv0);
+        };
+        const auto step = [&](int T, uint32_t flags, q4a_gdn a) {
+            q4_step rec{};
+            rec.T     = T;
+            rec.slot  = slot;
+            rec.flags = flags;
+            q4t::dev_copy(g.rec, &rec, sizeof rec);
+            a.seq.T_cap = T;
+            if (s.kind == canonical) {
+                for (kn k : { kn::conv, kn::prep, kn::scan, kn::out }) {
+                    launch_nosync(k, a);
+                }
+            } else {
+                a.x_raw = nullptr;
+                Q4T_CHECK(q4g_gdn_fast_supported(a), "%s: not a shape of the fast kernels", s.tag);
+                s.kind == t1 ? q4g_gdn_step_t1((q4g_stream_t) 0, a) : q4g_gdn_step_t1_v2((q4g_stream_t) 0, a, 1);
+            }
+            dev_sync();
+        };
+        // a token a step: what is there after each
+        std::vector<vecf> ssm, conv;
+        vecf              y;
+        start();
+        for (int t = 0; t < T_max; ++t) {
+            step(1, 0, g.at_token(t));
+            ssm.push_back(g.get(g.ssm(slot), g.ssm_floats()));
+            conv.push_back(g.get(g.conv_state(slot), g.conv_floats()));
+        }
+        y = g.get_y(T_max);
+        // the window: [conv window | notes] a token
+        const uint64_t        log_off = al256(g.conv_floats() * 4), log_n = q4a_gdn_log_floats(d.Hk, d.Hv, d.S);
+        const uint64_t        win_bytes = log_off + al256(log_n * 4);
+        q4t::dev_buf<uint8_t> win(256 + win_bytes * (size_t) T_max);
+        for (int T = 1; T <= T_max; ++T) {
+            for (int keep = 1; keep <= T; ++keep) {
+                start();
+                win.fill_bytes(0xff);
+                q4a_gdn a      = g.a;
+                a.st.win       = T > 1 ? win.p : nullptr;
+                a.st.win_bytes = win_bytes;
+                a.st.win_off   = 0;
+                a.win_log      = 1;
+                a.log_off      = log_off;
+                step(T, q4_step_window, a);
+                const vecf yw = g.get_y(T);
+                tl.B(std::string(s.tag) + ": the rows", yw, vecf(y.begin(), y.begin() + (ptrdiff_t) yw.size()));
+                tl.B(std::string(s.tag) + ": the state after the step", g.get(g.ssm(slot), g.ssm_floats()), ssm[0]);
+                tl.B(std::string(s.tag) + ": the conv window after the step",
+                     g.get(g.conv_state(slot), g.conv_floats()), conv[(size_t) T - 1]);
+                if (keep < T) {
+                    tl.B(std::string(s.tag) + ": the conv window noted",
+                         g.get(reinterpret_cast<const float *>(win.p + (uint64_t) (keep - 1) * win_bytes),
+                               g.conv_floats()), conv[(size_t) keep - 1]);
+                }
+                if (keep > 1) {
+                    q4a_gdn_log n{};
+                    n.ssm       = g.ssm(slot);
+                    n.log       = win.p + log_off;
+                    n.log_bytes = win_bytes;
+                    n.n         = keep - 1;
+                    n.Hk        = d.Hk;
+                    n.Hv        = d.Hv;
+                    n.S         = d.S;
+                    q4g_gdn_log_apply((q4g_stream_t) 0, n);
+                    dev_sync();
+                }
+                tl.B(std::string(s.tag) + ": the state of the kept tokens", g.get(g.ssm(slot), g.ssm_floats()),
+                     ssm[(size_t) keep - 1]);
+                const std::vector<uint8_t> end = win.download();
+                size_t                     touched = 0;
+                for (size_t i = win_bytes * (size_t) (T - 1); i < end.size(); ++i) {
+                    touched += end[i] != 0xff;
+                }
+                Q4T_CHECK(touched == 0, "%s, %d tokens: %zu bytes behind the notes written", s.tag, T, touched);
+            }
+        }
+    }
+    tl.flush();
+}
+#endif
 
 // ----------------------------------------------------------------------------------------------------------------
 // gdn_ref: the tiny models through the reference engine

@@ -71,6 +71,7 @@
 #include "q4_model.h"
 #include "q4_quant.h"
 #include "q4t_aside.h"
+#include "q4t_window.h"
 #include "q4t_tiny_fitq.h"
 
 #include <chrono>
@@ -653,6 +654,25 @@ void test_set_aside(const std::string & name) {
     std::printf("set aside in the backend, %s: ok\n", name.c_str());
 }
 
+// Drafting on a card without room (q4t_window.h): `--window [models]`, a run of its own as it takes a while.
+int window_main(int argc, char ** argv) {
+    q4t::aside_report        rep;
+    std::vector<std::string> names(argv + 2, argv + argc);
+    if (names.empty()) {
+        names = {"q4tiny-sparse", "q4tiny-full"};
+    }
+    for (const std::string & name : names) {
+        try {
+            q4t::window_cases("bench/qwen4moe/" + name + ".gguf", rep, std::getenv("Q4T_QUICK") != nullptr);
+        } catch (const std::exception & e) {
+            rep.check(false, name + " threw: " + e.what());
+        }
+        std::printf("%s: %d checks so far, %d failed\n", name.c_str(), rep.checks, rep.fails);
+    }
+    std::printf("test_tiers --window: %s\n", rep.fails ? "FAILED" : "ok");
+    return rep.fails ? 1 : 0;
+}
+
 // ---- pinned memory short of the drive ring (q4_expert_tiers' pin cap; as the WSL2 driver's limit, or a refused pin):
 // the RAM tier's chunk goes back to the drive tier and the ring is pinned; then every selected expert's table entry
 // and address hold its bytes, over two rounds of every layer (the ring's slots reused). A cap below one ring slot is
@@ -1059,6 +1079,9 @@ void test_fitq_drive_prefill() {
 int main(int argc, char ** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     env_clear();
+    if (argc > 1 && std::string(argv[1]) == "--window") {
+        return window_main(argc, argv);
+    }
     test_budget();
     test_auto_select_devices();
     test_kv_place();

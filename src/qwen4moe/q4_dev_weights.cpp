@@ -656,9 +656,10 @@ q4w_plan q4w_make_plan(const q4::model & m, const q4w_options & opt) {
                 oe = &e;
             }
         }
-        if (oe == nullptr || oe->is_fitq() || oe->dense8 || oe->mtp_q4 || w.output_tied || opt.mtp || n_dev != 1) {
+        if (oe == nullptr || oe->is_fitq() || oe->dense8 || oe->mtp_q4 || w.output_tied || n_dev != 1 ||
+            (opt.mtp && w.mtp_output != w.output)) {
             throw error("q4w_make_plan: rows of the output matrix can stay on the host only for one device, a GGUF "
-                        "matrix of its own and no MTP block");
+                        "matrix of its own and no MTP block with another head");
         }
         if (dev_rows < 128 || dev_rows % 128 != 0) {
             throw error("q4w_make_plan: " + std::to_string(dev_rows) + " rows of the output matrix for the device; a "

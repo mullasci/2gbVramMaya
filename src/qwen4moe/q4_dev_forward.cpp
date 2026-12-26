@@ -266,14 +266,33 @@ struct runner {
         f.fb->fb(f.L, c);
     }
 
-    q4a_state state_at(uint64_t off, bool save_win = false) const {
+    // a part of the slot's state, with its place in the snapshots when the step is a verify window
+    q4a_state state_at(uint64_t q4_state_layout::* part) const { return state_of(f.sl->*part, f.wl ? f.wl->*part : 0); }
+    q4a_state state_at(std::vector<uint64_t> q4_state_layout::* part, int il) const {
+        return state_of((f.sl->*part)[(size_t) il], f.wl ? (f.wl->*part)[(size_t) il] : 0);
+    }
+    q4a_state state_of(uint64_t off, uint64_t win_off) const {
+        q4a_state s = state_at(off);
+        if (f.win != nullptr && (st.flags & q4_step_window) != 0 && T > 1) {
+            s.win = f.win;
+            if (f.wl != nullptr) {
+                s.win_bytes = f.wl->slot_bytes;
+                s.win_off   = win_off;
+            }
+        }
+        return s;
+    }
+    // the last_h of the window's snapshot t
+    uint8_t * win_last_h(int64_t t) const {
+        const q4_state_layout & l = f.wl != nullptr ? *f.wl : *f.sl;
+        return f.win + (uint64_t) t * l.slot_bytes + l.last_h;
+    }
+
+    q4a_state state_at(uint64_t off) const {
         q4a_state s{};
         s.base       = f.state;
         s.slot_bytes = f.sl->slot_bytes;
         s.off        = off;
-        if (save_win && f.win != nullptr && (st.flags & q4_step_window) != 0 && T > 1) {
-            s.win = f.win;
-        }
         if (f.snap_prev != nullptr && T > 1) {
             s.snap_prev = f.snap_prev;
         }
@@ -474,7 +493,7 @@ struct runner {
         norm(B(B_RES), d.E, B(B_PQ), d.E, T * d.hc, d.E, L.ple_norm_query, groups_of(L.ple_norm_query));
         q4a_ple p{};  // G10: the gate, the gated value and its grouped norm; the conv, the residual add, the history
         p.seq        = seq();
-        p.st         = state_at(f.sl->ple_hist, true);
+        p.st         = state_at(&q4_state_layout::ple_hist);
         p.keyn       = B(B_PKEYN);
         p.query      = B(B_PQ);
         p.value      = B(B_PVAL);
@@ -501,8 +520,10 @@ struct runner {
         auto is_dense_fast = [](uint32_t t) { return t == q4::T_BF16 || t == q4::T_I8G128; };
         q4a_gdn g{};
         g.seq       = seq();
-        g.st        = state_at(f.sl->conv[(size_t) il], true);
+        g.st        = state_at(&q4_state_layout::conv, il);
         g.ssm_off   = f.sl->ssm[(size_t) il];
+        g.win_log   = g.st.win_bytes != 0 ? 1 : 0;
+        g.log_off   = f.wl != nullptr ? f.wl->ssm[(size_t) il] : 0;
         g.Hk        = (int32_t) hp.ssm_n_group;
         g.Hv        = (int32_t) hp.ssm_dt_rank;
         g.S         = (int32_t) hp.ssm_d_state;
@@ -1602,7 +1623,7 @@ struct runner {
             }
             if (f.win != nullptr && (st.flags & q4_step_window) != 0 && T > 1) {
                 for (int64_t t = 0; t + 1 < T; ++t) {
-                    f.ops->copy(f.L, f.win + (uint64_t) t * f.sl->slot_bytes + f.sl->last_h,
+                    f.ops->copy(f.L, win_last_h(t),
                                 B(B_RES) + t * d.D, (size_t) d.D * sizeof(float));
                 }
             }
@@ -1865,7 +1886,7 @@ struct runner {
                 }
                 if (f.win != nullptr && (st.flags & q4_step_window) != 0 && T > 1) {
                     for (int64_t t = 0; t + 1 < T; ++t) {
-                        f.ops->copy(f.L, f.win + (uint64_t) t * f.sl->slot_bytes + f.sl->last_h,
+                        f.ops->copy(f.L, win_last_h(t),
                                     B(B_RES) + t * d.D, (size_t) d.D * sizeof(float));
                     }
                 }
@@ -2065,7 +2086,11 @@ struct runner {
         if (h_out != nullptr) {
             const float * row = B(B_RES) + (T - 1) * d.D;
             f.ops->copy(f.L, h_out, row, (size_t) d.D * sizeof(float));
-            hc_mix(row, 1, L.head_norm, L.head_down, L.head_up, q4_wdesc{}, q4_wdesc{}, 0, B(B_CUR), nullptr);
+            hc_mix(row, 1, L.head_norm, L.head_down, L.head_up, q4_wdesc{}, q4_wdesc{}, 0,
+                   f.head_on_host ? f.head_cur : B(B_CUR), nullptr);
+            if (f.head_on_host) {
+                return;
+            }
             const q4_wdesc & out_w =
                 f.plan->dev.mtp_output.data != nullptr ? f.plan->dev.mtp_output : f.plan->dev.output;
             const int32_t out_nlo = (f.split_head && out_w.data == f.plan->dev.output.data) ? 11 : 0;

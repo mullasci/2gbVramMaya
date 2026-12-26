@@ -574,6 +574,7 @@ Q4_DEV void q4k_gdn_scan_t1(const q4_item & it, unsigned char * lds, const q4a_g
     const int  cd  = q4a_gdn_cd(a);
     const int  vd  = q4a_gdn_vd(a);
     const bool win = (st_rec.flags & q4_step_window) != 0 && a.st.win != nullptr;
+    const bool log = win && a.win_log != 0;
 
     float *    ks   = (float *) lds;  // [128] or [4*256] when T <= 4
     float *    qs   = ks + 128;       // [128]
@@ -638,7 +639,21 @@ Q4_DEV void q4k_gdn_scan_t1(const q4_item & it, unsigned char * lds, const q4a_g
         m0 = m0 + k0 * delta; m1 = m1 + k1 * delta; m2 = m2 + k2 * delta; m3 = m3 + k3 * delta;
         m4 = m4 + k4 * delta; m5 = m5 + k5 * delta; m6 = m6 + k6 * delta; m7 = m7 + k7 * delta;
 
-        if (win && t + 1 < T) {
+        if (log && t == 0) {  // the state after the first token stays; a draft's change is noted
+            q4g_st4_stream(M + e0, ma16, m0, m1, m2, m3);
+            q4g_st4_stream(M + e1, ma16, m4, m5, m6, m7);
+        } else if (log) {
+            float * lg = q4a_gdn_log_at(a, t - 1);
+            if (l == 0) {
+                lg[a.Hv + kd + row] = delta;
+            }
+            if (j == 0 && l == 0) {
+                lg[h] = eg;
+            }
+            if (r0 == (h << 7) && h < a.Hk && tid < 128) {
+                lg[a.Hv + r0 + tid] = kt[tid];
+            }
+        } else if (win && t + 1 < T) {
             float *    Mw   = q4a_gdn_ssm_win(a, t) + (size_t) row * 128u;
             const bool wa16 = ((uintptr_t) Mw & 15u) == 0u;
             q4g_st4_stream(Mw + e0, wa16, m0, m1, m2, m3);
@@ -666,8 +681,10 @@ Q4_DEV void q4k_gdn_scan_t1(const q4_item & it, unsigned char * lds, const q4a_g
         }
     }
 
-    q4g_st4_stream(M + e0, ma16, m0, m1, m2, m3);
-    q4g_st4_stream(M + e1, ma16, m4, m5, m6, m7);
+    if (!log) {
+        q4g_st4_stream(M + e0, ma16, m0, m1, m2, m3);
+        q4g_st4_stream(M + e1, ma16, m4, m5, m6, m7);
+    }
 }
 
 // Grid: (Hv / (NT/128), T_cap) blocks of NT in {128, 256} threads (1 or 2 value heads of 128 per block)
@@ -723,6 +740,7 @@ Q4_DEV void q4k_gdn_scan_out_t1(const q4_item & it, unsigned char * lds, const q
     const int  kd  = q4a_gdn_kd(a);
     const int  cd  = q4a_gdn_cd(a);
     const bool win = (st_rec.flags & q4_step_window) != 0 && a.st.win != nullptr;
+    const bool log = win && a.win_log != 0;
 
     float * ks  = (float *) lds;  // [128]
     float * qs  = ks + 128;       // [128]
@@ -763,6 +781,16 @@ Q4_DEV void q4k_gdn_scan_out_t1(const q4_item & it, unsigned char * lds, const q
         q4h_ld4(qs + e0, true, q0, q1, q2, q3);
         q4h_ld4(qs + e1, true, q4, q5, q6, q7);
 
+        if (log && t > 0) {
+            float * lg = q4a_gdn_log_at(a, t - 1);
+            if (tid == 0) {
+                lg[h] = eg;
+            }
+            if (h < a.Hk && tid < 128) {
+                lg[a.Hv + (h << 7) + tid] = ks[tid];
+            }
+        }
+
         Q4_UNROLL
         for (int r = 0; r < 4; ++r) {
             const int   j  = g + 32 * r;
@@ -787,7 +815,16 @@ Q4_DEV void q4k_gdn_scan_out_t1(const q4_item & it, unsigned char * lds, const q
             m[r][4] = m[r][4] + k4 * delta; m[r][5] = m[r][5] + k5 * delta;
             m[r][6] = m[r][6] + k6 * delta; m[r][7] = m[r][7] + k7 * delta;
 
-            if (win && t + 1 < T) {
+            if (log && t == 0) {  // the state after the first token stays; a draft's change is noted
+                float *    Mr   = Mbase + (size_t) j * 128u;
+                const bool ma16 = ((uintptr_t) Mr & 15u) == 0u;
+                q4h_st4(Mr + e0, ma16, m[r][0], m[r][1], m[r][2], m[r][3]);
+                q4h_st4(Mr + e1, ma16, m[r][4], m[r][5], m[r][6], m[r][7]);
+            } else if (log) {
+                if (l == 0) {
+                    q4a_gdn_log_at(a, t - 1)[a.Hv + kd + (h << 7) + j] = delta;
+                }
+            } else if (win && t + 1 < T) {
                 float *    Mw   = q4a_gdn_ssm_win(a, t) + (size_t) ((h << 7) + j) * 128u;
                 const bool wa16 = ((uintptr_t) Mw & 15u) == 0u;
                 q4h_st4(Mw + e0, wa16, m[r][0], m[r][1], m[r][2], m[r][3]);
@@ -832,6 +869,9 @@ Q4_DEV void q4k_gdn_scan_out_t1(const q4_item & it, unsigned char * lds, const q
         }
     }
 
+    if (log) {
+        return;
+    }
     Q4_UNROLL
     for (int r = 0; r < 4; ++r) {
         const int  j    = g + 32 * r;
@@ -839,6 +879,50 @@ Q4_DEV void q4k_gdn_scan_out_t1(const q4_item & it, unsigned char * lds, const q
         const bool ma16 = ((uintptr_t) Mr & 15u) == 0u;
         q4h_st4(Mr + e0, ma16, m[r][0], m[r][1], m[r][2], m[r][3]);
         q4h_st4(Mr + e1, ma16, m[r][4], m[r][5], m[r][6], m[r][7]);
+    }
+}
+
+// The drafts of a verify window that stand, taken to the state (q4a_gdn_log): the multiplications and additions of the
+// scans above in their order, so the bits are those of steps of one token.
+// Grid: (Hv * S / 16) blocks, NT = 256 (16 rows of the state each).
+template <int NT>
+Q4_DEV void q4k_gdn_log_apply(const q4_item & it, const q4a_gdn_log & a) {
+    static_assert(NT == 256, "q4k_gdn_log_apply: NT is 256");
+    const int row = it.bx() * 16 + q4_group16(it);
+    const int l   = q4_lane16(it);
+    if (row >= a.Hv * a.S) {
+        return;
+    }
+    const int    h  = row / a.S;
+    const int    kh = h % a.Hk;
+    const int    w  = a.S >= 64 ? 4 : 1;  // values a thread takes at a time, side by side
+    float *      M  = a.ssm + (size_t) row * (size_t) a.S;
+    const bool   al = ((uintptr_t) M & 15u) == 0u;
+    for (int e = l * w; e < a.S; e += 16 * w) {
+        float m[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        if (w == 4) {
+            q4h_ld4(M + e, al, m[0], m[1], m[2], m[3]);
+        } else {
+            m[0] = M[e];
+        }
+        for (int t = 0; t < a.n; ++t) {
+            const float * lg    = reinterpret_cast<const float *>(a.log + (uint64_t) t * a.log_bytes);
+            const float   eg    = lg[h];
+            const float   delta = lg[a.Hv + a.Hk * a.S + row];
+            const float * k     = lg + a.Hv + kh * a.S + e;
+            Q4_UNROLL
+            for (int i = 0; i < 4; ++i) {
+                if (i < w) {
+                    m[i] = m[i] * eg;
+                    m[i] = m[i] + k[i] * delta;
+                }
+            }
+        }
+        if (w == 4) {
+            q4h_st4(M + e, al, m[0], m[1], m[2], m[3]);
+        } else {
+            M[e] = m[0];
+        }
     }
 }
 
@@ -858,6 +942,7 @@ inline bool q4g_gdn_out_pf_supported(const q4a_gdn & a) {
 
 void q4g_gdn_step_t1(q4g_stream_t s, const q4a_gdn & a);
 void q4g_gdn_step_t1_v2(q4g_stream_t s, const q4a_gdn & a, int n_cu);
+void q4g_gdn_log_apply(q4g_stream_t s, const q4a_gdn_log & a);
 void q4g_gdn_conv_prep_pf(q4g_stream_t s, const q4a_gdn & a);
 void q4g_gdn_out_pf(q4g_stream_t s, const q4a_gdn & a);
 void q4g_gdn_fast_check();

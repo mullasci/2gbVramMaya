@@ -65,6 +65,21 @@ struct q4a_gdn {
     uint8_t  z_bf16;        // 1: z holds packed BF16 [T][ld_z] (fast prefill only)
     uint8_t  x_f16;         // 1: x holds packed FP16 [T][cd] (fast prefill WY TC only)
     uint8_t  o_bf16;        // 1: o holds packed BF16 [T][vd] (fast prefill WY TC -> rot_a8 only)
+    // A verify window that notes the factors of its tokens and not the state after each of them (st.win_bytes not 0):
+    // the state goes back to the slot after the first token, which is never a draft, and q4a_gdn_log_apply takes the
+    // drafts that stand to it. Token t's factors lie in snapshot t - 1, log_off bytes from its start.
+    uint8_t  win_log;
+    uint64_t log_off;
+};
+
+// One token's change of a layer's state: M[h][j][i] = M[h][j][i] * eg[h] + k[h % Hk][i] * delta[h][j].
+// Its factors are Hv + Hk*S + Hv*S floats, [Hv] eg | [Hk][S] k | [Hv][S] delta, where the state has Hv*S*S.
+struct q4a_gdn_log {
+    float *         ssm;         // [Hv][S][S]: the state of one layer and sequence
+    const uint8_t * log;         // the first token's factors, the next ones' log_bytes further each
+    uint64_t        log_bytes;
+    int32_t         n;           // tokens
+    int32_t         Hk, Hv, S;
 };
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -96,6 +111,14 @@ Q4A_HD float * q4a_gdn_ssm(const q4a_gdn & a, int32_t s) {
 
 Q4A_HD float * q4a_gdn_conv_win(const q4a_gdn & a, int32_t snap) {
     return reinterpret_cast<float *>(q4a_state_win_at(a.st, snap));
+}
+
+Q4A_HD uint64_t q4a_gdn_log_floats(int32_t Hk, int32_t Hv, int32_t S) {
+    return (uint64_t) Hv + (uint64_t) (Hk + Hv) * (uint64_t) S;
+}
+
+Q4A_HD float * q4a_gdn_log_at(const q4a_gdn & a, int32_t snap) {
+    return reinterpret_cast<float *>(a.st.win + (uint64_t) snap * a.st.win_bytes + a.log_off);
 }
 
 Q4A_HD float * q4a_gdn_ssm_win(const q4a_gdn & a, int32_t snap) {

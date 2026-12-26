@@ -330,6 +330,11 @@ struct q4_state_layout {
 q4_state_layout q4_plan_state(const q4::hparams & hp, int32_t il0, int32_t il1, bool last, bool mtp,
                               uint32_t kv_type);
 
+// A snapshot of a verify window that notes what a draft changes and not the whole state (q4a_gdn_log): laid out as a
+// slot is, but `ssm` are the factors of one token, and there is no unfinished pool (the raw keys have it). 4 MiB for
+// the 35B model, where a slot takes 63.
+q4_state_layout q4_plan_window(const q4::hparams & hp, int32_t il0, int32_t il1, bool last);
+
 // One KV page: page_cells cells of every attention layer of the device (and the MTP layer when it is there): K and V
 // in separate spans. KVarN packs [group][head][slice] tiles, other formats store [cell][head] rows.
 // The QSA indexer uses kv_type independently of the K/V encoding.

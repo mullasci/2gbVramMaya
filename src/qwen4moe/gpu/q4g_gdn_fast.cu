@@ -24,6 +24,10 @@ template <int NT> __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_gdn_scan_out_t1_entry
     q4k_gdn_scan_out_t1<NT>(q4_item(), lds, a);
 }
 
+template <int NT> __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_gdn_log_apply_entry(const q4a_gdn_log a) {
+    q4k_gdn_log_apply<NT>(q4_item(), a);
+}
+
 template <int NT, bool DC4 = false, bool QKV_BF16 = false, bool X_F16 = false>
 __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_gdn_conv_prep_pf_entry(const q4a_gdn a) {
     Q4_DYNAMIC_SMEM(unsigned char, lds);
@@ -95,6 +99,15 @@ void q4g_gdn_step_t1_v2(q4g_stream_t s, const q4a_gdn & a, int n_cu) {
     }
 }
 
+void q4g_gdn_log_apply(q4g_stream_t s, const q4a_gdn_log & a) {
+    if (a.ssm == nullptr || a.log == nullptr || a.n < 1 || a.Hk < 1 || a.Hv < 1 || a.S < 16 || a.S % 16 != 0) {
+        throw q4::error("gdn_log_apply: a state, its factors and heads of a multiple of 16 are expected");
+    }
+    auto * k = &q4k_gdn_log_apply_entry<q4k_gdn_fast_nt>;
+    Q4_LAUNCH(k, dim3((unsigned) (a.Hv * a.S / 16)), dim3((unsigned) q4k_gdn_fast_nt), 0, s, a);
+    Q4G_CHECK(Q4G(GetLastError)());
+}
+
 void q4g_gdn_conv_prep_pf(q4g_stream_t s, const q4a_gdn & a) {
     q4a_check_gdn(a, "conv");
     q4a_check_gdn(a, "prep");
@@ -140,6 +153,7 @@ void q4g_gdn_fast_check() {
     q4g_check_kernel(&q4k_gdn_scan_t1_entry<q4k_gdn_fast_nt>, q4k_gdn_fast_nt, "q4k_gdn_scan_t1<256>");
     q4g_check_kernel(&q4k_gdn_out_t1_entry<q4k_gdn_fast_nt>, q4k_gdn_fast_nt, "q4k_gdn_out_t1<256>");
     q4g_check_kernel(&q4k_gdn_scan_out_t1_entry<512>, 512, "q4k_gdn_scan_out_t1<512>");
+    q4g_check_kernel(&q4k_gdn_log_apply_entry<q4k_gdn_fast_nt>, q4k_gdn_fast_nt, "q4k_gdn_log_apply<256>");
     q4g_check_kernel(&q4k_gdn_conv_prep_pf_entry<q4k_gdn_fast_nt, true, false, false>, q4k_gdn_fast_nt,
                      "q4k_gdn_conv_prep_pf<256, dc4>");
     q4g_check_kernel(&q4k_gdn_conv_prep_pf_entry<q4k_gdn_fast_nt, false, false, false>, q4k_gdn_fast_nt,

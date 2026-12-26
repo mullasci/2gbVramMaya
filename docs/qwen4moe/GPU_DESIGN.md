@@ -911,8 +911,8 @@ Routed experts, decode (T ≤ 8):
     `displaced · k / n_expert`), so in practice a FITQ model keeps its pages in VRAM and a GGUF model moves them where
     it did before;
   - `MAYA_Q4_GPU_HEAD_HOST` (unset: automatic; `0`: never; `1`..`100`: at least this percent of the rows; one CUDA
-    device, GGUF, no MTP block): the last rows of `output.weight` stay in the mapped file and the CPU computes them
-    (`q4_lane_matrix_rows`) while the card computes its own (`run_host_head`). Both sides use the canonical arithmetic
+    device, GGUF, no MTP block with a head of its own): the last rows of `output.weight` stay in the mapped
+    file and the CPU computes them (`q4_lane_matrix_rows`) while the card computes its own (`run_host_head`). Both sides use the canonical arithmetic
     of 5.3, with and without `--repeatable`, so the logits do not depend on the split. Automatic: only where
     `q4_mem_plan` would refuse the start, and as few rows as that takes; when that is not enough (`q4_no_room`) the
     start is planned once more for a small card (`small_card_start`: steps of 128 inputs, or of 64 where those leave no
@@ -1607,6 +1607,19 @@ Q4X_HD float q4x_roundf(float x);    // C roundf (half away from zero): t = trun
   in the trunk's record: `q4_step_builder` has no entry for them yet; G11 adds one (`q4_dev_step.h`, reviewed by G1).
 - Verification is the engine's: `append` of the drafts with `logits_mode::all` (T = drafts + 1 ≤ 8, the GEMV path),
   then a restore point to drop the rejected ones.
+- A verify window (`append_options::verify_window`, `window_keep`) needs no such point: the step keeps the state after
+  each of its inputs but the last. For the recurrent layers that is a copy of 63 MiB each (A35). On a small card's
+  start (`MAYA_Q4_GPU_WINDOW_LOG`) the step keeps notes instead: a token changes a layer's state as `M = M · eg +
+  k · delta`, three factors of 6,176 floats where the state has 524,288. The state goes back to the slot after the
+  step's first input, which is never a draft, and the factors of the others are noted (`q4a_gdn_log`).
+  `q4k_gdn_log_apply` takes those of the drafts that stand to the state, with the scan's operations in their order,
+  so the bits are those of a step a token. The conv windows, the PLE history and `last_h` are kept as they are: 4 MiB
+  a token in all. Whatever reads the state before `window_keep` has named the end first settles the notes
+  (`settle_window`); the window then keeps all of its inputs.
+- With rows of the head on the CPU (`MAYA_Q4_GPU_HEAD_HOST`, a small card) a draft step ends with the head's input. The
+  card computes its rows and the CPU the next ones, up to the prefix of the vocabulary that the recent text needs
+  (`choose_draft_vocab`), and the host picks the draft as `q4k_draft_pick` does. The block's routed experts lie in
+  RAM like the trunk's, and the card reads them.
 
 ## 7. Testing without a GPU
 

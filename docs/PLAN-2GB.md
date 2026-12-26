@@ -203,11 +203,11 @@ The pull requests, in order (each also lands on `planner-2gb`):
 | 11 | Prompts of a small card: experts on the CPU for several tokens at once, two steps at once, the KV pages copied in blocks, steps of 128 or 64 | M5 | unchanged (only the small card's start uses it) |
 | 12 | Pascal: FP16 KV rows read 16 bytes at a time (choosing the cells of a token, its attention); the exact product of one token by the kernel of prompts | M5 | the same bits; speed only |
 | 13 | A small card's long contexts: the indexer's raw keys in RAM with the KV pages | M5 | unchanged |
-| 14 | MTP drafting with the head's rows split | M6 | unchanged |
+| 14 | MTP drafting with the head's rows split; drafts undone from notes and not from copies of the state; Pascal: the exact Q5_K product of one or two tokens, 16 bytes at a time | M6 | unchanged, but for a small card's start; the same bits |
 
 ## Milestones
 
-**Status:** M0 complete; M1 implemented and tested, one criterion open (23 December 2026); M2 complete (24 December 2026): 19.3 to 19.5 tok/s on p1 to p3 after eight fixes, against 19.0; M5 (25 December 2026): the prompts of 32K, 64K and 120K tokens read, the password found every time, in single runs, and in three runs each in stage A; A (26 December 2026): every test run, results in [BENCH-2GB.md](BENCH-2GB.md); M3, M4 and M6 not started.
+**Status:** M0 complete; M1 implemented and tested, one criterion open (23 December 2026); M2 complete (24 December 2026): 19.3 to 19.5 tok/s on p1 to p3 after eight fixes, against 19.0; M5 (25 December 2026): the prompts of 32K, 64K and 120K tokens read, the password found every time, in single runs, and in three runs each in stage A; A (26 December 2026): every test run, results in [BENCH-2GB.md](BENCH-2GB.md); M6 (27 December 2026): drafting works on the card, 21.7 to 23.0 tok/s with one draft a step against 20.3 to 20.4 without, the text the same; M3 and M4 not started.
 
 The same shape as 2gbVramStrata's. "Done when" uses its measured numbers as **reference points**, not as predictions
 for Maya. Every measurement is on the ML350, under the same rules as `BENCH-2GB.md`: clocks set, 3 runs, warm page
@@ -222,7 +222,7 @@ cache, the fork's lock. Results go into this fork's own `docs/BENCH-2GB.md`, not
 | M4 | **Pascal products and the CPU path.** Profile a token. If the card's dense products read well under its bandwidth, write Pascal matrix-vector products for `q4g_p4.cu`, clean-room: 2gbVramStrata's M3 measured that a warp a row reads the large matrices at 90–103 GB/s on this card, and that measurement is the reference, not its code. Tune the CPU lane's IQ/K-quant kernels for AVX2 on this Xeon | decode faster than M2 by a measured amount, the tokens unchanged under `--repeatable` |
 | M5 | **Prompts and long contexts.** Prompt chunks sized for 2 GB; the KV in RAM with a window on the card; Qwen4's sparse-attention indexer within Pascal's 48 KB of shared memory a block; prompts of 32K, 64K and 120K tokens | the long prompts of 2gbVramStrata's M5 read, with the hidden password found in every run; prompt and decode rates recorded beside 2gbVramStrata's (49.6 / 45.1 / 39.0 tok/s prompt reads) |
 | M6 | **MTP drafting on 2 GB.** The MTP block's dense part on the card, its head rows split like the trunk's | drafts accepted; with drafting, the tokens equal plain greedy decoding's; speed against 2gbVramStrata's M6 (UD-IQ2_XS 20.3 / 23.1 / 21.6 tok/s) |
-| A | **The agentic tests** of 2gbVramStrata (A1–F1), against Maya's server | each run; results in this fork's [docs/BENCH-2GB.md](BENCH-2GB.md): done, but for C2, which needs drafting (M6) |
+| A | **The agentic tests** of 2gbVramStrata (A1–F1), against Maya's server | each run; results in this fork's [docs/BENCH-2GB.md](BENCH-2GB.md): done, but for C2, which needed drafting (M6) and has not been run since |
 
 **Order of work:**
 1. M0 needs the ML350 only for building and measuring. Before that, the planner change of M1 can be written and
@@ -1122,6 +1122,49 @@ as they do in the original code ([BENCH-2GB.md, D2](BENCH-2GB.md#d2-the-servers-
 **Next**
 - **M6, drafting.** It is what 2gbVramStrata has ahead where an answer is long.
 - **The short end of a prompt,** about 0.2 s in every request.
+
+## M6's first results: drafting
+
+27 December 2026. The model's own drafter (its MTP block) now runs on the 2 GB card beside the model.
+
+**What was built**
+- **The drafter's output head is shared with the CPU,** like the model's. The card computes its rows, the CPU the next ones, up to
+  the part of the vocabulary that the recent text needs, and the draft is picked from both.
+- **Drafts are undone from notes.** When a draft is refused, the recurrent state must go back. Before, each token checked needed a
+  copy of that state, 63 MiB, for which this card has no room. Now the state is written after the first token only, and for each
+  draft the card notes what it would change, 4 MiB. The drafts kept are then applied from the notes, with the same bits
+  (`q4a_gdn_log`, `MAYA_Q4_GPU_WINDOW_LOG`).
+- **A faster exact Q5_K product on Pascal,** reading 16 bytes at a time, for one or two tokens: a 12,288 x 2,048 matrix takes 227
+  µs instead of 305 for one token, and 284 instead of 503 for two.
+
+**The comparison.** UD-IQ2_XS, a context of 131,072, 128 tokens of p1, p2 and p3, greedy. The median of three runs, tok/s:
+
+| | p1 | p2 | p3 |
+|---|---:|---:|---:|
+| Without drafting | 20.4 | 20.4 | 20.3 |
+| Drafter loaded, not used | 19.7 | 19.7 | 19.7 |
+| **One draft a step** | **22.3** | **23.0** | **21.7** |
+| Up to two | 20.4 | 22.2 | 19.8 |
+| Up to three (the default) | 20.1 | 23.8 | 19.2 |
+| 2gbVramStrata's M6 | 20.3 | 23.1 | 21.6 |
+| Drafts kept, one a step | 56 of 63 | 61 of 65 | 55 of 65 |
+
+- One draft a step is 7 to 13% faster than no drafting. On p1 it is ahead of 2gbVramStrata, on p2 and p3 level with it.
+- With drafting and without, the text is the same, token for token, on the three prompts and for every length of the drafts.
+- **The default of up to three drafts is not right for this card:** slower than no drafting on p1 and p3.
+- The drafter takes room from the output head: 17,280 of its rows are on the card instead of 47,488. That costs 3%.
+- All runs had seven of a token's eight experts on the CPU, with 19 threads. Left to itself, the start once chose five experts and
+  10 threads, and wrote more slowly (17.6 tok/s, on another prompt).
+
+**Tests.** `q4t_window.h` holds windows with notes to windows with whole copies, byte for byte: rows, drafts and states, for every
+number of drafts kept, and with a copy, a restore point, a chat set aside or a new start right after. It runs in the emulation at
+three widths and on the card (`q4_real_window`). `gdn_window` and `q5k_wide` test the new kernels. All 16 bugs planted in the backend
+are caught, and six of seven in the fast kernels; the seventh changes nothing. The whole Qwen4 suite passes: 156 tests on the
+PC, with one skipped that needs the real model, and `q4_golden`, which needs `numpy`, on the ML350. Both card tests pass.
+
+**Next**
+- **A cheaper step of two tokens.** One token takes about 51 ms and a step with a draft about 81, with the drafter's own time.
+- **The length of the drafts and the experts' split** chosen for this card.
 
 ## Decisions
 

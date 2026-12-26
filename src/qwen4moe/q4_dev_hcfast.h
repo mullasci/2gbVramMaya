@@ -117,6 +117,13 @@ inline bool q4_dev_moe_pf_down_bf16(q4_dev_ops & ops, const q4_launch & l, const
     return false;
 }
 
+// Takes the drafts of a verify window that stand to a layer's state (q4a_gdn_log): the backends that can note them.
+class q4_dev_window_log_ops {
+  public:
+    virtual ~q4_dev_window_log_ops() = default;
+    virtual void gdn_log_apply(const q4_launch & l, const q4a_gdn_log & a) = 0;
+};
+
 inline bool q4_dev_gdn_step_t1(q4_dev_ops & ops, const q4_launch & l, const q4a_gdn & g) {
     if (auto * f = dynamic_cast<q4_dev_hcfast_ops *>(&ops)) {
         return f->gdn_step_t1(l, g);

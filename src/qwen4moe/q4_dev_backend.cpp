@@ -35,6 +35,7 @@
 #include "q4_dev_pipeline.h"
 #include "q4_dev_tiers.h"
 #include "q4_dev_windows.h"
+#include "q4_exact.h"
 #include "q4_model.h"
 #include "q4_kv_state.h"
 #include "q4_mixed_history.h"
@@ -501,6 +502,7 @@ class dev_backend final : public q4::backend {
         }
 
         windows_.reset(win_cap_, opt.per_slot_verify ? n_s_ : 1);
+        win_log_ = win_log_ok(false);
 
         // Pipeline depth and hop buffer capacity for multi-GPU prompt pipelining.
         pipe_slots_ = n_dev_ > 1 ? std::min(n_dev_ + 1, 4) : 1;
@@ -1130,6 +1132,7 @@ class dev_backend final : public q4::backend {
         if (src == dst) {
             return;
         }
+        settle_window();
         windows_.invalidate(dst);
         free_pages((int64_t) pages_->n_pages(src) - pages_->n_pages(dst));
         const auto    pairs = pages_->copy(src, dst);
@@ -1229,6 +1232,7 @@ class dev_backend final : public q4::backend {
 
     void seq_write(int32_t seq, std::vector<uint8_t> & out) const override {
         check_seq(seq);
+        settle_window();
         const int64_t n = seqs_[(size_t) seq].cells.size();
         out.reserve(out.size() + (size_t) state_bytes(n));  // (gigabytes in a long chat: no growing step by step)
         st_writer     w{out};
@@ -1262,7 +1266,7 @@ class dev_backend final : public q4::backend {
         if (!reserve_pages(seq, v.n)) {
             throw error("GPU backend: no room in the KV pages for " + std::to_string(v.n) + " inputs");
         }
-        windows_.invalidate(seq);
+        drop_window(seq);
         spare_kv_sync();
         reset_clock(seq);
         pages_->truncate(seq, v.n);
@@ -1292,6 +1296,7 @@ class dev_backend final : public q4::backend {
         if (n <= 0 || !can_park()) {
             return -1;
         }
+        settle_window();
         const dev_part & pt = parts_[0];
         park_t           p;
         p.seq = seqs_[(size_t) seq];
@@ -1405,6 +1410,7 @@ class dev_backend final : public q4::backend {
         for (const auto & e : entries) {
             check_append(e.seq, e.in, e.opt);
         }
+        settle_window();
         try {
             for (const auto & e : entries) {
                 const int64_t end = seqs_[(size_t) e.seq].cells.size() + e.in.n;
@@ -1570,6 +1576,7 @@ class dev_backend final : public q4::backend {
             }
             return res;
         }
+        settle_window();
         windows_.begin_append(seq);
         if (!reserve_pages(seq, len0 + in.n)) {
             throw error("append: no room in the KV pages");
@@ -2014,6 +2021,9 @@ class dev_backend final : public q4::backend {
         upload_pages(false);
         if (opt.verify_window && res.n_done == in.n) {
             windows_.publish(seq, len0, len0 + in.n, win_commit_used ? win_commit_keep : 0);
+            if (win_log_ && in.n > 1) {
+                noted_ = {seq, (int32_t) in.n - 1};
+            }
         }
         if (res.n_done == in.n && opt.argmax_out != nullptr && want_argmax) {
             *opt.argmax_out = std::move(argmax_rows);
@@ -2044,6 +2054,7 @@ class dev_backend final : public q4::backend {
         if (len <= 0) {
             throw error("rp_take: the sequence is empty");
         }
+        settle_window();
         rp_t r;
         r.pos = len;
         save_tails(seq, len, r.tails);
@@ -2094,7 +2105,7 @@ class dev_backend final : public q4::backend {
         if (S.cells.size() < it->second.pos) {
             throw error("seq_restore: the sequence holds fewer inputs than the restore point");
         }
-        windows_.invalidate(seq);
+        drop_window(seq);
         load_tails(seq, it->second.pos, it->second.tails.data());
         for (int d = 0; d < n_dev_; ++d) {
             const dev_part & pt = parts_[(size_t) d];
@@ -2139,15 +2150,22 @@ class dev_backend final : public q4::backend {
         check_seq(seq);
         const auto w = windows_.consume(seq, len, seqs_[(size_t) seq].cells.size());
         const int64_t len0 = w.start;
+        if (win_log_) {
+            noted_.n = (int32_t) (len - len0) - 1;  // (the drafts that stand; the first input was never one)
+            settle_window();
+        }
         if (len == w.end) {
             return;
         }
         if (len != w.committed) {
             const int64_t snap = len - len0 - 1;
             for (const dev_part & pt : parts_) {
-                ops_->copy(pt.L, slot_ptr(pt, seq),
-                           windows_.base(pt.win_storage, pt.sl.slot_bytes, seq) + (uint64_t) snap * pt.sl.slot_bytes,
-                           (size_t) pt.sl.slot_bytes);
+                const uint8_t * const from = win_base(pt, seq) + (uint64_t) snap * win_bytes(pt);
+                if (win_log_) {
+                    copy_window_rest(pt, slot_ptr(pt, seq), from);
+                } else {
+                    ops_->copy(pt.L, slot_ptr(pt, seq), from, (size_t) pt.sl.slot_bytes);
+                }
             }
             const int64_t kp = (int64_t) m_.hp().kpool;
             const int64_t r  = kp > 0 ? len % kp : 0;
@@ -2404,12 +2422,14 @@ class dev_backend final : public q4::backend {
             pages_->truncate(seq, len);
             upload_pages(false);
         };
-        const int32_t v_draft = choose_draft_vocab(S, last, (int32_t) V);
+        // (with rows of the head on the CPU: at least all those of the card)
+        const int32_t v_draft =
+            std::max(choose_draft_vocab(S, last, (int32_t) V), host_head_ ? plan_.head_dev_rows : (int32_t) 0);
         struct draft_vocab_guard {
             int32_t & field;
             explicit draft_vocab_guard(int32_t & f, int32_t v) : field(f) { field = v; }
             ~draft_vocab_guard() { field = 0; }
-        } dvg(hp_dev.f.draft_vocab, v_draft < (int32_t) V ? v_draft : 0);
+        } dvg(hp_dev.f.draft_vocab, v_draft < (int32_t) V && !host_head_ ? v_draft : 0);
         try {
             float *        h0 = q4_dev_mtp_h(hp_dev.f, 0);
             const uint64_t D  = m_.hp().hc_dim();
@@ -2440,7 +2460,14 @@ class dev_backend final : public q4::backend {
                 ha.tokens  = reinterpret_cast<int32_t *>(draft_buf_ + 16);
                 ha.p_top   = reinterpret_cast<float *>(draft_buf_ + 32);
                 ha.scratch = reinterpret_cast<q4a_top *>(draft_buf_ + 128);
-                if (!run_mtp_step(hp_dev, st, i & 1, &ha)) {
+                int32_t stop_v = 0, pick_tok = 0;
+                float   pick_p = 0.0f;
+                if (host_head_) {
+                    run_mtp_step(hp_dev, st, i & 1);
+                    draft_row_.resize((size_t) V);
+                    run_host_head(1, draft_row_.data(), v_draft);
+                    pick_p = pick_draft(draft_row_.data(), v_draft, pick_tok);
+                } else if (!run_mtp_step(hp_dev, st, i & 1, &ha)) {
                     ops_->fill(hp_dev.L, draft_buf_, 0, sizeof(int32_t));
                     ops_->draft_pick(hp_dev.L, ha);
                 }
@@ -2452,7 +2479,12 @@ class dev_backend final : public q4::backend {
                 const bool fast_mtp_read = is_wsl2_sycl_ && swap_on_ && !use_paused_ && tiers_ && tiers_->n_ram() > 0 &&
                                            sel_pin_ != nullptr && draft_pin_ != nullptr && !lend_check_ &&
                                            !hp_dev.scratch_out && m_.hp().n_layer < m_.hp().n_layer_all;
-                if (fast_mtp_read) {
+                if (host_head_) {
+                    const double took =
+                        std::chrono::duration<double>(std::chrono::steady_clock::now() - t_step).count();
+                    lane_note(1, 1, took);
+                    use_step(1, took);
+                } else if (fast_mtp_read) {
                     const int64_t k0     = m_.hp().n_expert_used.empty() ? 1 : m_.hp().n_expert_used[0];
                     const size_t  il_mtp = (size_t) m_.hp().n_layer;
                     small_scope   layout(hp_dev, true);
@@ -2477,11 +2509,11 @@ class dev_backend final : public q4::backend {
                         use_step(1, took);
                     }
                 }
-                int32_t stop_v = 0, pick_tok = 0;
-                float   pick_p = 0.0f;
-                std::memcpy(&stop_v, res_h, 4);
-                std::memcpy(&pick_tok, res_h + 16, 4);
-                std::memcpy(&pick_p, res_h + 32, 4);
+                if (!host_head_) {
+                    std::memcpy(&stop_v, res_h, 4);
+                    std::memcpy(&pick_tok, res_h + 16, 4);
+                    std::memcpy(&pick_p, res_h + 32, 4);
+                }
                 if (stop_v != 0 || pick_p < p_min) {
                     break;
                 }
@@ -2521,6 +2553,7 @@ class dev_backend final : public q4::backend {
         q4_kv_layout          kl;
         q4_fwd                f;
         uint8_t *             win_storage = nullptr;
+        q4_state_layout       wl;  // of a verify window's snapshot that notes the drafts' changes (win_log_)
         std::vector<uint64_t> kraw_off;
         uint64_t              kraw_slot = 0;
         uint64_t              kraw_need = 0;
@@ -2725,6 +2758,65 @@ class dev_backend final : public q4::backend {
         return di.caps.attn_slots(min_nkv > 0 ? min_nkv : 1, q4a_attn_slots);
     }
 
+    // ---- the verify window's snapshots ---------------------------------------------------------------------------
+
+    // Notes in place of whole states: asked for (MAYA_Q4_GPU_WINDOW_LOG=1), or on a small card's start (unless =0).
+    bool win_log_ok(bool small) const {
+        const char * const v = std::getenv("MAYA_Q4_GPU_WINDOW_LOG");
+        const bool         on = v == nullptr || *v == 0 ? small : std::atoi(v) != 0;
+        return on && win_cap_ >= 2 && n_dev_ == 1 && !opt_.per_slot_verify &&
+               (parts_[0].di.backend == "cuda" || parts_[0].di.backend == "emu") &&
+               dynamic_cast<const q4_dev_window_log_ops *>(ops_.get()) != nullptr;
+    }
+    uint64_t win_bytes(const dev_part & pt) const { return win_log_ ? pt.wl.slot_bytes : pt.sl.slot_bytes; }
+    uint8_t * win_base(const dev_part & pt, int32_t seq) const {
+        return windows_.base(pt.win_storage, win_bytes(pt), seq);
+    }
+
+    // The noted drafts' changes go to the state: before anything reads it or another step begins. (A window whose end
+    // nobody named keeps all of its inputs.)
+    void settle_window() const {
+        const noted_t w = noted_;
+        noted_          = {};
+        if (w.n <= 0) {
+            return;
+        }
+        const dev_part & pt  = parts_[0];
+        auto * const     ops = dynamic_cast<q4_dev_window_log_ops *>(ops_.get());
+        for (int32_t il : gdn_layers_) {
+            q4a_gdn_log a{};
+            a.ssm       = reinterpret_cast<float *>(slot_ptr(pt, w.seq) + pt.sl.ssm[(size_t) il]);
+            a.log       = win_base(pt, w.seq) + pt.wl.ssm[(size_t) il];
+            a.log_bytes = pt.wl.slot_bytes;
+            a.n         = w.n;
+            a.Hk        = (int32_t) m_.hp().ssm_n_group;
+            a.Hv        = (int32_t) m_.hp().ssm_dt_rank;
+            a.S         = (int32_t) m_.hp().ssm_d_state;
+            ops->gdn_log_apply(pt.L, a);
+        }
+    }
+    void drop_window(int32_t seq) {
+        windows_.invalidate(seq);
+        if (noted_.seq == seq) {
+            noted_ = {};
+        }
+    }
+
+    // The rest of a noted snapshot, which holds the values themselves: back into the slot.
+    void copy_window_rest(const dev_part & pt, uint8_t * slot, const uint8_t * from) {
+        const q4::hparams & hp  = m_.hp();
+        const auto          one = [&](uint64_t to, uint64_t at, uint64_t floats) {
+            if (to != q4_none && floats > 0) {
+                ops_->copy(pt.L, slot + to, from + at, (size_t) floats * sizeof(float));
+            }
+        };
+        for (int32_t il : gdn_layers_) {
+            one(pt.sl.conv[(size_t) il], pt.wl.conv[(size_t) il], hp.gdn_conv_state_floats());
+        }
+        one(pt.sl.ple_hist, pt.wl.ple_hist, hp.ple_state_floats());
+        one(pt.sl.last_h, pt.wl.last_h, hp.hc_dim());
+    }
+
     // the second, small set of scratch a lending backend keeps for short steps (0 when it does not lend)
     uint64_t small_set_bytes(bool has_mtp, bool has_ple, int32_t attn_slots) const {
         if (!lend_on_ || Tc_ <= q4_sel_log_rows) {
@@ -2811,9 +2903,10 @@ class dev_backend final : public q4::backend {
         n.t_cap          = Tc_;
         n.n_seq = std::max<int32_t>(1, n_s_);
         n.chunk_reads = prefill_ != 0 && !opt_.repeatable && q4_dev_forward_tables_batched(m_);
-        const uint64_t win_bytes = windows_.bytes(pt.sl.slot_bytes);
+        const uint64_t window = windows_.bytes(win_bytes(pt));
         n.head_row = pt.has_head ? 4 * std::min<uint64_t>(64, T) : 0;
-        n.fixed = rec_bytes * (uint64_t) pipe_slots_ + (pt.sl.slot_bytes + pt.kl.clock_slot_bytes + pt.kl.ring_slot_bytes) * n_s_ + win_bytes +
+        n.fixed = rec_bytes * (uint64_t) pipe_slots_ + window +
+                  (pt.sl.slot_bytes + pt.kl.clock_slot_bytes + pt.kl.ring_slot_bytes) * n_s_ +
                   (pt.has_attn ? 4 * (uint64_t) n_s_ * (uint64_t) max_pg_ : 0) +
                   4 * (uint64_t) q4_dev_forward_ints(m_, Tc_, opt_.n_ctx) +
                   (pt.has_attn ? 12 * (uint64_t) n_s_ * (uint64_t) opt_.n_ctx : 0) + 4 * T * k0 +
@@ -3418,6 +3511,7 @@ class dev_backend final : public q4::backend {
                 return false;
             }
             small_card_ = true;
+            win_log_    = win_log_ok(true);
             attn_batch_ = fb_->set_attn_batch(q4_sel_log_rows) ? q4_sel_log_rows : 0;
         }
         const int32_t chunk = k_small_chunks[again ? 1 : 0];
@@ -3789,6 +3883,7 @@ class dev_backend final : public q4::backend {
                 }
             }
             pt.sl             = q4_plan_state(hp, pt.il0, pt.il1, pt.has_head, pt.has_mtp, kv_type_);
+            pt.wl             = q4_plan_window(hp, pt.il0, pt.il1, pt.has_head);
             pt.kl             = plan_kv(pt.il0, pt.il1, pt.has_mtp);
             total_slot_bytes_ += pt.sl.slot_bytes;
 
@@ -3955,8 +4050,8 @@ class dev_backend final : public q4::backend {
                                     (ht->fq != nullptr && ht->fq->n_slices() == 1 &&
                                      ht->fq->slice(0).code == q4::FITQ_PLAIN8 && ht->fq->slice(0).rot_out == 1 &&
                                      ht->fq->slice(0).rows_map == nullptr));
-            mtp_head_prefix_ok_ = mtp_ && kernels2_on && !opt_.repeatable && draft_vocab_env_ != 0 && row_indep &&
-                                  hp.n_vocab >= 512;
+            mtp_head_prefix_ok_ = mtp_ && (kernels2_on || plan_.head_dev_rows > 0) && !opt_.repeatable &&
+                                  draft_vocab_env_ != 0 && row_indep && hp.n_vocab >= 512;
             if (mtp_head_prefix_ok_) {
                 std::vector<int32_t> ttype;
                 if (m_.file().get_arr("tokenizer.ggml.token_type", ttype) && !ttype.empty()) {
@@ -4088,7 +4183,7 @@ class dev_backend final : public q4::backend {
             pt.kv_vram_bytes      += b_state;
             ops_->fill(pt.L, pt.f.state, 0, (size_t) b_state);
             if (win_cap_ >= 2) {
-                const uint64_t b_win = windows_.bytes(pt.sl.slot_bytes);
+                const uint64_t b_win = windows_.bytes(win_bytes(pt));
                 pt.win_storage       = static_cast<uint8_t *>(take(pt, b_win, "the verify window snapshots"));
                 ops_->fill(pt.L, pt.win_storage, 0, (size_t) b_win);
             }
@@ -4595,6 +4690,7 @@ class dev_backend final : public q4::backend {
                 take(pt, (uint64_t) out_cap_ * (uint64_t) hp.n_embd * sizeof(float), "the output head's input"));
             pt.f.head_cur     = pt.head_cur;
             pt.f.skip_head_mm = true;
+            pt.f.head_on_host = true;
             head_pin_rows_    = std::min<int32_t>(out_cap_, 8);
             head_pin_         = static_cast<float *>(
                 ops_->alloc(head_dev_, (size_t) head_pin_rows_ * ((size_t) hp.n_embd + (size_t) pt.head_nr) * sizeof(float),
@@ -6275,7 +6371,8 @@ class dev_backend final : public q4::backend {
         small_scope scratch(pt, small);
         // The graph key includes st.slot. Forward and fused commit capture the same snapshot range.
         if (st.flags & q4_step_window) {
-            pt.f.win = windows_.base(pt.win_storage, pt.sl.slot_bytes, st.slot);
+            pt.f.win = win_base(pt, st.slot);
+            pt.f.wl  = win_log_ ? &pt.wl : nullptr;
         }
         auto        emit_win_commit = [&]() {
             if (!do_win_commit) {
@@ -6478,11 +6575,13 @@ class dev_backend final : public q4::backend {
     // The head with its first rows on the card and the others on the CPU: the head's input comes to the host, and the
     // CPU computes its rows while the card computes and sends its own. Both sides use the canonical arithmetic, with
     // and without --repeatable, so the logits do not depend on how many rows the card had room for.
-    void run_host_head(int32_t n_out, float * host_dst) {
+    // v_end: only the rows before it (a draft's, choose_draft_vocab), not fewer than the card has; 0: all.
+    void run_host_head(int32_t n_out, float * host_dst, int32_t v_end = 0) {
         const dev_part & pt    = parts_[(size_t) head_dev_];
         const int64_t    E     = (int64_t) info_.n_embd;
         const int64_t    V     = (int64_t) info_.n_vocab;
         const int64_t    nr    = pt.head_nr;
+        const int32_t    r1    = v_end > 0 ? v_end : (int32_t) V;
         float * const    x_pin = head_pin_;
         float * const    y_pin = head_pin_ + (int64_t) head_pin_rows_ * E;
         fb_->set_kernels2(false);
@@ -6507,10 +6606,10 @@ class dev_backend final : public q4::backend {
             q4_dev_wait(*ops_, ev);
             ops_->event_free(ev);
             if (pt.f.share != nullptr) {  // the threads that computed the experts, which are looking for work
-                q4_lane_matrix_rows(plan_.host.output, (int32_t) nr, (int32_t) V, x_pin, E, n, dst, V,
+                q4_lane_matrix_rows(plan_.host.output, (int32_t) nr, r1, x_pin, E, n, dst, V,
                                     pt.f.share->pool());
             } else {
-                q4_lane_matrix_rows(plan_.host.output, (int32_t) nr, (int32_t) V, x_pin, E, n, dst, V,
+                q4_lane_matrix_rows(plan_.host.output, (int32_t) nr, r1, x_pin, E, n, dst, V,
                                     head_pool_.get());
             }
             ops_->sync(pt.L);
@@ -6518,6 +6617,34 @@ class dev_backend final : public q4::backend {
                 std::memcpy(dst + (int64_t) r * V, y_pin + (int64_t) r * nr, (size_t) nr * sizeof(float));
             }
         }
+    }
+
+    // The draft of a row of logits as q4k_draft_pick has it: the likeliest id (the lower one of two alike) and its
+    // probability among the ten likeliest.
+    static float pick_draft(const float * row, int32_t n, int32_t & tok) {
+        const auto before = [](const q4a_top & a, const q4a_top & b) {
+            const bool an = std::isnan(a.v), bn = std::isnan(b.v);
+            return an || bn ? (an != bn ? bn : a.id < b.id) : a.v > b.v || (a.v == b.v && a.id < b.id);
+        };
+        q4a_top best[Q4A_DRAFT_K];
+        int32_t k = 0;
+        for (int32_t i = 0; i < n; ++i) {
+            const q4a_top x{row[i], i};
+            if (k == Q4A_DRAFT_K && !before(x, best[k - 1])) {
+                continue;
+            }
+            int32_t at = k < Q4A_DRAFT_K ? k++ : k - 1;
+            for (; at > 0 && before(x, best[at - 1]); --at) {
+                best[at] = best[at - 1];
+            }
+            best[at] = x;
+        }
+        float sum = 0.0f;
+        for (int32_t j = 0; j < k; ++j) {
+            sum += q4x_expf(best[j].v - best[0].v);
+        }
+        tok = k > 0 ? best[0].id : 0;
+        return 1.0f / sum;
     }
 
     void run_sharded_head(int32_t n_out, float * host_dst) {
@@ -7263,7 +7390,7 @@ class dev_backend final : public q4::backend {
     }
 
     void clear(int32_t s) {
-        windows_.invalidate(s);
+        drop_window(s);
         seqs_[(size_t) s].cells.clear();
         if (mixed_) {
             mixed_->reset(0);
@@ -7395,6 +7522,14 @@ class dev_backend final : public q4::backend {
     int                              pipe_slots_ = 1, pipe_mb_env_ = -1;
     int32_t                          Tc_ = 1, hop_cap_ = 0, n_s_ = 1, page_cells_ = 256, max_pg_ = 1, out_cap_ = 1;
     int32_t                          win_cap_  = 0;
+    // Verify windows that note what each draft changes in the recurrent state (q4a_gdn_log), where the snapshots of
+    // whole states have no room: after such a step the state is that after its first input, and `noted_` says how many
+    // drafts' changes are still to be taken to it (settle_window).
+    bool                             win_log_  = false;
+    struct noted_t {
+        int32_t seq = -1, n = 0;
+    };
+    mutable noted_t                  noted_;
     q4_dev_windows                   windows_;
     uint32_t                         kv_type_   = q4::T_F16;
     uint32_t                         fast_mask_ = 0;
@@ -7513,6 +7648,7 @@ class dev_backend final : public q4::backend {
     std::unique_ptr<q4_expert_tiers> tiers_;
     std::unique_ptr<q4_kv_pages>     pages_;
     std::unique_ptr<q4::thread_pool> step_pool_;
+    std::vector<float>               draft_row_;           // a draft's logits, with rows of the head on the CPU
     std::unique_ptr<q4::thread_pool> head_pool_;           // the CPU's rows of the output head (run_host_head)
     bool                             host_head_  = false;  // the CPU computes the head's last rows (sharded_head_ too)
     bool                             small_card_ = false;  // planned for a card without room (small_card_start)

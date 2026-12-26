@@ -855,6 +855,12 @@ if(MAYA_QWEN4MOE)
             endif()
             add_test(NAME ${_tg} COMMAND ${_tg} WORKING_DIRECTORY "${_q4_root}")
             set_tests_properties(${_tg} PROPERTIES SKIP_RETURN_CODE 77)
+            if(_n STREQUAL "test_tiers")  # drafting on a card without room (q4t_window.h), a model a run
+              foreach(_m sparse full)
+                add_test(NAME ${_tg}_window_${_m} COMMAND ${_tg} --window q4tiny-${_m} WORKING_DIRECTORY "${_q4_root}")
+                set_tests_properties(${_tg}_window_${_m} PROPERTIES ENVIRONMENT "Q4T_QUICK=1" TIMEOUT 900)
+              endforeach()
+            endif()
             if(_n STREQUAL "test_same_bits")  # many starts of small models
               set_tests_properties(${_tg} PROPERTIES TIMEOUT 3600)
             endif()
@@ -954,6 +960,15 @@ if(MAYA_QWEN4MOE)
       target_link_libraries(q4_real_aside PRIVATE ${_q4_backend_libs} q4_core)
       add_test(NAME q4_gpu_test_aside_device COMMAND q4_real_aside --skip-if-no-device WORKING_DIRECTORY "${_q4_root}")
       set_tests_properties(q4_gpu_test_aside_device PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
+    endif()
+    # verify windows that note the drafts' changes, drafts with the CPU's rows of the head: tests/qwen4moe/q4t_window.h
+    if(MAYA_ENABLE_CUDA AND UNIX AND
+       EXISTS "${_q4_root}/tests/qwen4moe/gpu_real/q4_real_window.cpp")
+      add_executable(q4_real_window "${_q4_root}/tests/qwen4moe/gpu_real/q4_real_window.cpp")
+      target_include_directories(q4_real_window PRIVATE "${_q4_root}/tests/qwen4moe")
+      target_link_libraries(q4_real_window PRIVATE ${_q4_backend_libs} q4_core)
+      add_test(NAME q4_gpu_test_window_device COMMAND q4_real_window --skip-if-no-device WORKING_DIRECTORY "${_q4_root}")
+      set_tests_properties(q4_gpu_test_window_device PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
     endif()
     # the verify step's top-k lists (row_top) on the card: tests/qwen4moe/q4t_row_top.h's full set, no model file
     if((MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP) AND UNIX AND EXISTS "${_q4_root}/tests/qwen4moe/gpu_real/q4_real_row_top.cpp")

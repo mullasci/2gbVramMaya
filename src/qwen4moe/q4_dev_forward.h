@@ -226,6 +226,8 @@ struct q4_fwd {
     bool                    kernels2 = false;  // rebuilt shared kernels (MAYA_Q4_GPU_KERNELS2; off for GGUF in auto)
     bool                    is_sm70  = false;  // true on CUDA sm_70 (Volta) only
     bool                    skip_head_mm = false;  // backend runs sharded lm_head across GPUs after forward_step
+    bool                    head_on_host = false;  // a draft step ends with the head's input in head_cur as well: the
+                                                   // backend computes its rows, here and on the host
     bool                    split_head   = false;  // V.output is repacked in-place as hi4|lo4 split-plane (sm_70)
     bool                    greedy_head  = false;  // step wants device greedy argmax into head_arg_dev (sm_70)
     float *                 head_cur     = nullptr;  // [out_cap][E] head input written by hc_mix when skip_head_mm
@@ -261,6 +263,7 @@ struct q4_fwd {
     uint8_t *       rec = nullptr;        // the step record on the device
     uint8_t *       state = nullptr;      // [n_slots] state blocks of sl->slot_bytes
     uint8_t *       win = nullptr;        // verify-window snapshots [win_cap - 1] blocks of sl->slot_bytes
+    const q4_state_layout * wl = nullptr;  // ... or of this layout, the drafts' changes in place of whole states
     uint8_t *       snap_prev = nullptr;  // optional fused restore-point snapshot at token T-2 (1 block of slot_bytes)
     uint8_t *       pages = nullptr;
     q4_fwd_near     kv_near;              // prompt steps read `pages`, in host memory, through this copy (or none)

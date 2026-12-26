@@ -516,7 +516,8 @@ class q4g_ops final : public q4g_ops_base,
                       public q4_dev_mm_multi_ops,
                       public q4_dev_hcfast_ops,
                       public q4_dev_moe_share_ops,
-                      public q4_dev_near_ops {
+                      public q4_dev_near_ops,
+                      public q4_dev_window_log_ops {
   public:
     explicit q4g_ops(const std::vector<int> & devices, bool repeatable = false)
         : q4g_ops_base(devices), repeatable_(repeatable) {
@@ -2395,6 +2396,7 @@ class q4g_ops final : public q4g_ops_base,
         }
         return false;
     }
+    void gdn_log_apply(const q4_launch & l, const q4a_gdn_log & a) override { q4g_gdn_log_apply(st(l), a); }
     bool gdn_step_t1(const q4_launch & l, const q4a_gdn & g) override {
         if (gdnfast_ && any_fast_.load(std::memory_order_relaxed) && q4g_gdn_fast_supported(g)) {
             const int sched = gpu_caps(l.dev).sched_units();

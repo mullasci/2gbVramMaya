@@ -7,6 +7,7 @@
 
 #include "q4_dev_step.h"
 
+#include "gpu/q4a_gdn.h"
 #include "q4_dev.h"
 #include "q4_dev_ple.h"
 #include "q4_gguf.h"
@@ -961,6 +962,36 @@ q4_state_layout q4_plan_state(const q4::hparams & hp, int32_t il0, int32_t il1, 
         } else if (hp.is_qsa(il)) {
             // the raw keys of the unfinished pool, in the KV type (3.6, 3.7)
             L.pool[il] = part_bytes((uint64_t) hp.kpool * q4_kv_row_bytes(kv_type, (int32_t) hp.indexer_head_size));
+        }
+        ple = ple || (il < hp.is_ple.size() && hp.is_ple[il] && hp.has_ple());
+    }
+    if (ple) {
+        L.ple_hist = part(hp.ple_state_floats());
+    }
+    if (last) {
+        L.last_h = part(hp.hc_dim());
+    }
+    L.slot_bytes = std::max<uint64_t>(at, 256);
+    return L;
+}
+
+q4_state_layout q4_plan_window(const q4::hparams & hp, int32_t il0, int32_t il1, bool last) {
+    q4_state_layout L;
+    L.conv.assign(hp.n_layer_all, q4_none);
+    L.ssm.assign(hp.n_layer_all, q4_none);
+    L.pool.assign(hp.n_layer_all, q4_none);
+    uint64_t   at   = 0;
+    const auto part = [&](uint64_t floats) {
+        const uint64_t off = at;
+        at                 = align_up(at + floats * 4, 256);
+        return off;
+    };
+    bool ple = false;
+    for (uint32_t il : device_layers(hp, il0, il1, false)) {
+        if (hp.is_recr[il]) {
+            L.conv[il] = part(hp.gdn_conv_state_floats());
+            L.ssm[il]  = part(q4a_gdn_log_floats((int32_t) hp.ssm_n_group, (int32_t) hp.ssm_dt_rank,
+                                                 (int32_t) hp.ssm_d_state));
         }
         ple = ple || (il < hp.is_ple.size() && hp.is_ple[il] && hp.has_ple());
     }

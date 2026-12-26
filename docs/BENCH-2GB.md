@@ -24,7 +24,8 @@ beside Maya's here, each with its date, because both engines still change. In A3
 | Three hours of the tool loop | 360 turns, no error | 147 turns, no error (21 December, an older and slower build) |
 
 - **Maya reads faster, 2gbVramStrata writes faster.** Reading is most of the wait in a tool loop. Where an answer is long, as in
-  the coding tasks, 2gbVramStrata's drafts win. Maya does not draft on this card yet.
+  the coding tasks, 2gbVramStrata's drafts win. Maya did not draft on this card then; it does since 27 December
+  ([M6](PLAN-2GB.md#m6s-first-results-drafting)).
 - **The tests found seven weak spots** in Maya's engine and server. All are mended ([below](#what-the-tests-changed)).
 - **Two of the 85 modules of the server's own tests fail on this machine.** They fail in the original code too
   ([D2](#d2-the-servers-own-tests)).
@@ -189,7 +190,8 @@ C1 asks three short questions, greedy and sampled (temperature 1.0, top-k 20, to
 C3 is a long answer with a thinking budget of 6,000 tokens: 6,891 tokens at 18.1 tok/s, the same in all three runs. 2gbVramStrata
 wrote its long answers, 7,739 to 8,192 tokens, at 18.1 to 18.3 tok/s (22 December).
 
-C2 asks whether drafting changes what a sampled answer may be. It does not apply: Maya does not draft on this card yet.
+C2 asks whether drafting changes what a sampled answer may be. It was not run: Maya did not draft on this card
+then. It does since 27 December ([M6](PLAN-2GB.md#m6s-first-results-drafting)).
 
 ### D1 and E3: Claude Code
 
@@ -280,6 +282,7 @@ The turns of B1, and a new chat whenever one has passed 100,000 tokens. One run:
 
 ## What is left
 
-- **Drafting (M6).** It is what 2gbVramStrata has ahead: 1.1 to 1.2 times the speed of writing behind long prompts.
+- **These tests with drafting.** 2gbVramStrata writes 1.1 to 1.2 times as fast behind long prompts, with drafts. Maya drafts since
+  27 December ([M6](PLAN-2GB.md#m6s-first-results-drafting)), but these tests were not run again, nor was C2.
 - **The short end of a prompt.** Its last tokens are read in two steps of their own, so that the next request can go on from there.
   That takes about 0.2 s in every request, whatever its length.

@@ -451,8 +451,8 @@ std::string q4_head_host_why(const q4::model & m, const q4w_options & wo, const 
     if (di.backend != "cuda" && di.backend != "emu") {
         return "the " + di.backend + " backend has no such step";
     }
-    if (wo.mtp) {
-        return "drafting with the MTP block needs the whole head on the card";
+    if (wo.mtp && m.w().mtp_output != o) {
+        return "the MTP block has a head of its own, which must be on the card whole";
     }
     if (o == nullptr || m.w().output_tied) {
         return "the head shares its matrix with the token embedding";
@@ -498,7 +498,7 @@ q4_mem_split q4_mem_plan(const q4::model & m, q4w_options wo, const q4_dev_info 
     // pass 1: every expert in VRAM; what the weights take besides the routed experts, and the experts as slots
     const bool is_pascal    = (di.backend == "cuda" && di.cc >= 60 && di.cc < 70);
     const bool is_wsl2_sycl = (mi.wsl == 2 && di.backend == "sycl");
-    wo.pin_mtp_vram         = (k.mtp_vram >= 0) ? (k.mtp_vram == 1) : is_pascal;
+    wo.pin_mtp_vram         = (k.mtp_vram >= 0) ? (k.mtp_vram == 1) : is_pascal && wo.head_host_rows == 0;
     wo.drop_mmap            = (k.drop_mmap >= 0) ? (k.drop_mmap == 1) : (is_pascal || is_wsl2_sycl);
     wo.budget.clear();
     wo.ram_experts = UINT64_MAX;
