@@ -868,18 +868,10 @@ class FakeInstall(TempDir):
 
 
 class Docs(unittest.TestCase):
-    """The README's Qwen4 row names the FITQ quant first, with no speeds; docs/qwen4moe/FITQ.md says how it is
-    recommended and names no PC of ours."""
+    """docs/qwen4moe/FITQ.md says how the FITQ quant is recommended and names no PC of ours."""
 
-    def test_readme_and_docs(self):
-        readme = (ROOT / "README.md").read_text(encoding="utf-8")
-        if not S.FITQ_LIVE:                            # (the README's row goes in with the switch, the release commit)
-            self.assertNotIn("qwen4-fitq-4.0bpw", readme)
-        else:
-            row = next(line for line in readme.splitlines() if "qwen4-fitq-4.0bpw" in line)
-            self.assertLess(readme.index("qwen4-fitq-4.0bpw"), readme.index("qwen4-ud-q4_k_xl"))
-            self.assertIn(REPO, row)
-            self.assertNotIn("tok/s", row)
+    def test_docs(self):
+        # (this fork's README is about one GGUF quant on one card: it has no table of the quants)
         doc = (ROOT / "docs" / "qwen4moe" / "FITQ.md").read_text(encoding="utf-8")
         for want in ("recommended", "qwen4-fitq-4.0bpw", "--repeatable", "MAYA_Q4_GPU_FITQ_FAST"):
             self.assertIn(want, doc)
