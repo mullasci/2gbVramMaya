@@ -104,20 +104,22 @@ bool check_shape(const shape & s, bool wide) {
         a.ldx         = s.n_in;
         a.y           = dy.ptr;
         a.ldy         = ldy;
-        a.T           = 1;
-        double us[2];
-        for (int k = 0; k < 2; ++k) {
-            constexpr int runs = 100;
-            q4g_gemv_exact(nullptr, a, 0, 0, false, 0, k != 0);
-            Q4G_CHECK(cudaDeviceSynchronize());
-            const auto start = std::chrono::steady_clock::now();
-            for (int i = 0; i < runs; ++i) {
+        for (a.T = 1; a.T <= 2; ++a.T) {
+            double us[2];
+            for (int k = 0; k < 2; ++k) {
+                constexpr int runs = 100;
                 q4g_gemv_exact(nullptr, a, 0, 0, false, 0, k != 0);
+                Q4G_CHECK(cudaDeviceSynchronize());
+                const auto start = std::chrono::steady_clock::now();
+                for (int i = 0; i < runs; ++i) {
+                    q4g_gemv_exact(nullptr, a, 0, 0, false, 0, k != 0);
+                }
+                Q4G_CHECK(cudaDeviceSynchronize());
+                const auto end = std::chrono::steady_clock::now();
+                us[k]          = std::chrono::duration<double, std::micro>(end - start).count() / runs;
             }
-            Q4G_CHECK(cudaDeviceSynchronize());
-            us[k] = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count() / runs;
+            std::printf("  T %d: %.1f us, with wide loads %.1f us\n", a.T, us[0], us[1]);
         }
-        std::printf("  one column: %.1f us, with wide loads %.1f us\n", us[0], us[1]);
     }
     return true;
 }

@@ -126,6 +126,7 @@ matrix to_matrix(const q4_wdesc & w) {
 //     factors and the weight are exact (at most 23 significant bits), so one fused operation gives the weight itself;
 //   - the rows ahead are asked for in small portions throughout. Asked for in one go, or left to the hardware, which
 //     does not follow four rows at a time, they make a thread wait for memory and compute by turns.
+// Two inputs at once, a token and a draft to verify, share the weights (q6k_pair_avx2).
 #if defined(__x86_64__) || defined(_M_X64)
 #    define Q4_LANE_AVX2 1
 #    if defined(__GNUC__) || defined(__clang__)
@@ -279,6 +280,48 @@ Q4_LANE_INLINE void q6k_group_avx2(const q6k_block (&w)[q6k_rows][2], const floa
     chain[4] = a2, chain[5] = b2, chain[6] = a3, chain[7] = b3;
 }
 
+// The same for two inputs, x and x + k: the weights, most of the work, are made once. Rows R and R + 1 only, so that
+// the chains of both inputs have registers: chain[2 r] and chain[2 r + 1] are the first input's, chain[8 + ..] the
+// second's. A line of the rows ahead is asked for at every other step: two such calls make a group.
+template <int R>
+Q4_LANE_INLINE void q6k_pair_avx2(const q6k_block (&w)[q6k_rows][2], const float * x, int64_t k, __m256 * chain,
+                                  uintptr_t & ahead) {
+    const __m256i  c42 = _mm256_set1_epi8(0x42), top = _mm256_set1_epi32((int) 0xffff0000u);
+    __m256 * const c0 = chain + 2 * R, * const c1 = c0 + 8;
+    __m256         a0 = c0[0], b0 = c0[1], a1 = c0[2], b1 = c0[3];  // the first input's
+    __m256         d0 = c1[0], e0 = c1[1], d1 = c1[2], e1 = c1[3];  // the second's
+// two places of the eight lanes of block B of row ROW, whose inputs lie at `at`: P for the first input, S for the other
+#    define Q4_LANE_PLACES(P, S, ROW, B, UNPACK)                                                        \
+        {                                                                                               \
+            const float * at = x + 16 * B;                                                              \
+            const __m256i c  = UNPACK(_mm256_load_si256(&w[ROW][B].codes[h][j]), c42);                  \
+            const __m256  s2 = w[ROW][B].two_s[h], off = w[ROW][B].off[h];                              \
+            const __m256  w0 = _mm256_fmsub_ps(_mm256_castsi256_ps(_mm256_slli_epi32(c, 16)), s2, off); \
+            const __m256  w1 = _mm256_fmsub_ps(_mm256_castsi256_ps(_mm256_and_si256(c, top)), s2, off); \
+            P                = _mm256_fmadd_ps(w0, _mm256_load_ps(at), P);                              \
+            S                = _mm256_fmadd_ps(w0, _mm256_load_ps(at + k), S);                          \
+            P                = _mm256_fmadd_ps(w1, _mm256_load_ps(at + 8), P);                          \
+            S                = _mm256_fmadd_ps(w1, _mm256_load_ps(at + k + 8), S);                      \
+        }
+#    define Q4_LANE_STEP(UNPACK)                   \
+        Q4_LANE_PLACES(a0, d0, R, 0, UNPACK)       \
+        Q4_LANE_PLACES(a1, d1, R + 1, 0, UNPACK)   \
+        Q4_LANE_PLACES(b0, e0, R, 1, UNPACK)       \
+        Q4_LANE_PLACES(b1, e1, R + 1, 1, UNPACK)   \
+        x += 32;
+    for (int h = 0; h < 2; ++h) {
+        for (int j = 0; j < 4; ++j) {
+            q6k_ask(ahead);
+            Q4_LANE_STEP(_mm256_unpacklo_epi8)
+            Q4_LANE_STEP(_mm256_unpackhi_epi8)
+        }
+    }
+#    undef Q4_LANE_STEP
+#    undef Q4_LANE_PLACES
+    c0[0] = a0, c0[1] = b0, c0[2] = a1, c0[3] = b1;
+    c1[0] = d0, c1[1] = e0, c1[2] = d1, c1[3] = e1;
+}
+
 // dot[t * 4 + r] = row r . x_t for the four rows and t < T, k values a row; xt: the activations as q6k_order_x leaves
 // them, 32-byte aligned; chains: room for 8 T registers. What follows the rows in memory is asked for ahead.
 Q4_LANE_TARGET void q6k_rows_avx2(const uint8_t * const (&row)[q6k_rows], int64_t k, const float * xt, int32_t T,
@@ -296,8 +339,16 @@ Q4_LANE_TARGET void q6k_rows_avx2(const uint8_t * const (&row)[q6k_rows], int64_
             q6k_decode_avx2(row[r] + 420 * g, w[r][0]);
             q6k_decode_avx2(row[r] + 420 * g + 210, w[r][1]);
         }
-        q6k_group_avx2<true>(w, xt + 512 * g, chains, ahead);
-        for (int32_t t = 1; t < T; ++t) {
+        int32_t t = 0;
+        if (T >= 2) {
+            q6k_pair_avx2<0>(w, xt + 512 * g, k, chains, ahead);
+            q6k_pair_avx2<2>(w, xt + 512 * g, k, chains, ahead);
+            t = 2;
+        } else {
+            q6k_group_avx2<true>(w, xt + 512 * g, chains, ahead);
+            t = 1;
+        }
+        for (; t < T; ++t) {
             q6k_group_avx2<false>(w, xt + (int64_t) t * k + 512 * g, chains + 8 * t, ahead);
         }
     }

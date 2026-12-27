@@ -35,7 +35,13 @@ __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_gemvx_q6k_t1_entry(const q4a_mm a) {
 template <int NT>
 __global__ void Q4_LAUNCH_BOUNDS(NT, 5) q4k_gemvx_q6k_wide_entry(const q4a_mm a) {
     Q4_DYNAMIC_SMEM(unsigned char, lds);
-    q4k_gemvx_q6k_wide<NT>(q4_item(), lds, a);
+    q4k_gemvx_q6k_wide<NT, 1>(q4_item(), lds, a);
+}
+
+template <int NT>
+__global__ void Q4_LAUNCH_BOUNDS(NT) q4k_gemvx_q6k_wide2_entry(const q4a_mm a) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_gemvx_q6k_wide<NT, 2>(q4_item(), lds, a);
 }
 
 template <int NT, int TC>
@@ -253,9 +259,11 @@ __global__ void Q4_LAUNCH_BOUNDS(256) q4k_gemvx_q8_4096_entry(const q4a_mm a) {
 
 // A launch that q4x_wide_takes, for one that q4k_gemvx_q6k_t1<256, 4> would run.
 void q4g_gemvx_q6k_wide(q4g_stream_t s, const q4a_mm & a) {
-    void (*k)(const q4a_mm) = &q4k_gemvx_q6k_wide_entry<q4x_wide_nt>;
-    Q4_LAUNCH(k, dim3((unsigned) (a.w.n_out / q4x_wide_rows), (unsigned) a.T), dim3((unsigned) q4x_wide_nt),
-              q4x_wide_lds(a), s, a);
+    const int tc = q4x_wide_cols(a), nt = tc == 1 ? q4x_wide_nt : q4x_wide_nt2;
+    void (*k)(const q4a_mm) =
+        tc == 1 ? &q4k_gemvx_q6k_wide_entry<q4x_wide_nt> : &q4k_gemvx_q6k_wide2_entry<q4x_wide_nt2>;
+    Q4_LAUNCH(k, dim3((unsigned) (a.w.n_out / (nt / 16)), (unsigned) ((a.T + tc - 1) / tc)), dim3((unsigned) nt),
+              q4x_wide_lds(a, tc), s, a);
     Q4G_CHECK(Q4G(GetLastError)());
 }
 
@@ -503,6 +511,7 @@ void q4g_gemv_exact_check() {
     q4g_check_kernel(&q4k_gemvx_q6k_t1_entry<Q4_GEMV_NT, 2>, Q4_GEMV_NT, "q4k_gemvx_q6k_t1<256, 2>");
     q4g_check_kernel(&q4k_gemvx_q6k_t1_entry<Q4_GEMV_NT, 4>, Q4_GEMV_NT, "q4k_gemvx_q6k_t1<256, 4>");
     q4g_check_kernel(&q4k_gemvx_q6k_wide_entry<q4x_wide_nt>, q4x_wide_nt, "q4k_gemvx_q6k_wide<128>");
+    q4g_check_kernel(&q4k_gemvx_q6k_wide2_entry<q4x_wide_nt2>, q4x_wide_nt2, "q4k_gemvx_q6k_wide2<256>");
 #define Q4_CHK_Q4K(G)                                                                                      q4g_check_kernel(&q4k_gemvx_q4k_entry<Q4_GEMV_NT, G, 1>, Q4_GEMV_NT, "q4k_gemvx_q4k<256, " #G ", 1>");     q4g_check_kernel(&q4k_gemvx_q4k_entry<Q4_GEMV_NT, G, 2>, Q4_GEMV_NT, "q4k_gemvx_q4k<256, " #G ", 2>");     q4g_check_kernel(&q4k_gemvx_q4k_entry<Q4_GEMV_NT, G, 4>, Q4_GEMV_NT, "q4k_gemvx_q4k<256, " #G ", 4>");     q4g_check_kernel(&q4k_gemvx_q4k_entry<Q4_GEMV_NT, G, 8>, Q4_GEMV_NT, "q4k_gemvx_q4k<256, " #G ", 8>");
     Q4_CHK_Q4K(1) Q4_CHK_Q4K(2) Q4_CHK_Q4K(4)
 #undef Q4_CHK_Q4K

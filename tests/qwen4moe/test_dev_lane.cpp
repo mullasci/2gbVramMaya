@@ -639,6 +639,7 @@ Q4T_CASE(matrix) {
         check_matrix_rows(n + ", T 1", s.desc(), 0, 300, x.data(), k, 1, nullptr);
         check_matrix_rows(n + ", T 1, a pool, 299 rows", s.desc(), 1, 300, x.data(), k, 1, &pool);
         check_matrix_rows(n + ", T 1, a pool, the first 130 rows", s.desc(), 0, 130, x.data(), k, 1, &pool);
+        check_matrix_rows(n + ", T 2, a pool", s.desc(), 0, 299, x.data(), k, 2, &pool);
         check_matrix_rows(n + ", T 2, 2 rows", s.desc(), 10, 12, x.data(), k, 2, nullptr);
         check_matrix_rows(n + ", T 1, 1 row", s.desc(), 7, 8, x.data(), k, 1, nullptr);
         std::vector<uint8_t> moved(s.b.size() + 1);

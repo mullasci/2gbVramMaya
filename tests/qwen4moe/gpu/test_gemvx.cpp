@@ -407,7 +407,7 @@ Q4T_CASE(q6k_wide) {
     size_t                           lead   = 8;
     std::vector<std::pair<int, int>> shapes = {{1024, 8}, {2048, 24}, {3072, 8}, {4096, 48}, {8192, 16}};
     if (sanitized()) {
-        shapes = {{1024, 8}, {4096, 8}};
+        shapes = {{1024, 8}, {4096, 16}};
     }
     for (const auto & s : shapes) {
         const int n_in = s.first, n_out = s.second, ldx = n_in + 4, ldy = n_out + 3;
@@ -433,12 +433,14 @@ Q4T_CASE(q6k_wide) {
                 const std::string name = "q6_K wide " + std::to_string(n_in) + " x " + std::to_string(n_out) +
                                          (odd ? ", odd factors, " : ", ") + what;
                 Q4T_CHECK(q4x_wide_takes(m), "%s: not taken", name.c_str());
+                const int cols_at_once = m.T > 1 && n_in <= 4096 && n_out % 16 == 0 ? 2 : 1;
+                Q4T_CHECK(q4x_wide_cols(m) == cols_at_once, "%s: %d columns at once", name.c_str(), q4x_wide_cols(m));
                 const auto want = run(d, [&] { q4g_gemv_exact((q4g_stream_t) 0, m); });
                 q4t::check_bits(name, run(d, [&] { q4g_gemvx_q6k_wide((q4g_stream_t) 0, m); }), want);
                 q4t::check_bits(name + ", through the launcher",
                                 run(d, [&] { q4g_gemv_exact((q4g_stream_t) 0, m, 0, 0, false, 0, true); }), want);
             };
-            for (int T : {1, 3, 8}) {
+            for (int T : {1, 2, 3, 8}) {
                 a.T = T;
                 if (T != 3 || !sanitized()) {
                     both("T " + std::to_string(T), a);

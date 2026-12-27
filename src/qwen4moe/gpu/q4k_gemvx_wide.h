@@ -3,13 +3,16 @@
 // gpu/q4k_gemvx_wide.h - the exact fast GEMV of a Q6_K weight with 8-byte loads: the bits of q4k_gemvx_q6k_t1<256, 4>
 // (gpu/q4k_gemvx.h), for the shapes that kernel is launched with at four 32-lane groups a row.
 //
-//   q4k_gemvx_q6k_wide<NT>   grid (n_out / 8, T), NT = 128: 8 rows of one column, 16 threads each
+//   q4k_gemvx_q6k_wide<NT, TC>   grid (n_out / (NT / 16), T / TC): rows of 16 threads each. NT = 128 for one column,
+//                                8 rows; NT = 256 for two, 16 rows
 //
 // Why: a thread of q4k_gemvx_q6k_t1 runs one lane, with a load for every byte: 15 loads and 148 instructions for its 8
 // values of a block. A GTX 1050 can neither start so many loads (a multiprocessor about 11 threads' a cycle, of one
 // byte as of four) nor issue so many instructions, and reads the weights at 25 GB/s where its memory gives 104. Here a
 // thread runs eight lanes: it loads 8 bytes at a time and decodes the four codes of a word together, 374 instructions
 // for its 64 values.
+// With two columns, a token and a draft to verify, the weights are read and decoded once: 4096 x 2048 takes 111 us
+// instead of 163. The inputs of two columns need twice the group-local memory, so 16 rows share them, not 8.
 //
 // Which bytes, and why the bits stay the same
 //   - Group gi (0 .. 3) of a row has the blocks gi, gi + 4, ... of 210 bytes each, so every one of them starts 2 gi
@@ -45,6 +48,7 @@
 
 constexpr int q4x_wide_nt   = 128;
 constexpr int q4x_wide_rows = q4x_wide_nt / 16;
+constexpr int q4x_wide_nt2  = 256;  // with two columns
 
 // Read-only global memory, 8 and 16 bytes at a time. Pascal keeps such loads in L1 where it takes plain ones past it.
 struct q4x_w2 {
@@ -112,32 +116,22 @@ struct q4x_q6k_scale {
     float s, lo, hi;
 };
 
-// u[i] = fma(weight i, input i, u[i]) for the four codes of a word at bits 0 .. 5 of its bytes (the others are ignored)
-Q4_DEV void q4x_q6k_low(uint32_t t, const q4x_q6k_scale & c, const float * x, float (&u)[4]) {
+// the weights of the four codes of a word at bits 0 .. 5 of its bytes (the others are ignored)
+Q4_DEV void q4x_q6k_low(uint32_t t, const q4x_q6k_scale & c, float (&w)[4]) {
     const uint32_t r = q4x_funnel(t, t, 16);  // the outer bytes go to where the inner ones are, bits 8 and 16
-    const q4f_w4   v = q4f_ld16(x);
-    const float    f0 = q4_as_f32(q4x_mask_or(r, 0x003f0000u, 0x43000000u));  // 2^7 + code
-    const float    f1 = q4_as_f32(q4x_mask_or(t, 0x00003f00u, 0x47000000u));  // 2^15 + code
-    const float    f2 = q4_as_f32(q4x_mask_or(t, 0x003f0000u, 0x43000000u));
-    const float    f3 = q4_as_f32(q4x_mask_or(r, 0x00003f00u, 0x47000000u));
-    u[0] = q4_fma(q4_fma(f0, c.s, -c.hi), q4_as_f32(v.v[0]), u[0]);
-    u[1] = q4_fma(q4_fma(f1, c.s, -c.lo), q4_as_f32(v.v[1]), u[1]);
-    u[2] = q4_fma(q4_fma(f2, c.s, -c.hi), q4_as_f32(v.v[2]), u[2]);
-    u[3] = q4_fma(q4_fma(f3, c.s, -c.lo), q4_as_f32(v.v[3]), u[3]);
+    w[0] = q4_fma(q4_as_f32(q4x_mask_or(r, 0x003f0000u, 0x43000000u)), c.s, -c.hi);  // 2^7 + code
+    w[1] = q4_fma(q4_as_f32(q4x_mask_or(t, 0x00003f00u, 0x47000000u)), c.s, -c.lo);  // 2^15 + code
+    w[2] = q4_fma(q4_as_f32(q4x_mask_or(t, 0x003f0000u, 0x43000000u)), c.s, -c.hi);
+    w[3] = q4_fma(q4_as_f32(q4x_mask_or(r, 0x00003f00u, 0x47000000u)), c.s, -c.lo);
 }
 
 // the same for codes at bits 2 .. 7
-Q4_DEV void q4x_q6k_high(uint32_t t, const q4x_q6k_scale & c, const float * x, float (&u)[4]) {
+Q4_DEV void q4x_q6k_high(uint32_t t, const q4x_q6k_scale & c, float (&w)[4]) {
     const uint32_t r = t >> 16;
-    const q4f_w4   v = q4f_ld16(x);
-    const float    f0 = q4_as_f32(q4x_mask_or(t, 0x000000fcu, 0x4a000000u));  // 2^21 + code
-    const float    f1 = q4_as_f32(q4x_mask_or(t, 0x0000fc00u, 0x46000000u));  // 2^13 + code
-    const float    f2 = q4_as_f32(q4x_mask_or(r, 0x000000fcu, 0x4a000000u));
-    const float    f3 = q4_as_f32(q4x_mask_or(r, 0x0000fc00u, 0x46000000u));
-    u[0] = q4_fma(q4_fma(f0, c.s, -c.lo), q4_as_f32(v.v[0]), u[0]);
-    u[1] = q4_fma(q4_fma(f1, c.s, -c.hi), q4_as_f32(v.v[1]), u[1]);
-    u[2] = q4_fma(q4_fma(f2, c.s, -c.lo), q4_as_f32(v.v[2]), u[2]);
-    u[3] = q4_fma(q4_fma(f3, c.s, -c.hi), q4_as_f32(v.v[3]), u[3]);
+    w[0] = q4_fma(q4_as_f32(q4x_mask_or(t, 0x000000fcu, 0x4a000000u)), c.s, -c.lo);  // 2^21 + code
+    w[1] = q4_fma(q4_as_f32(q4x_mask_or(t, 0x0000fc00u, 0x46000000u)), c.s, -c.hi);  // 2^13 + code
+    w[2] = q4_fma(q4_as_f32(q4x_mask_or(r, 0x000000fcu, 0x4a000000u)), c.s, -c.lo);
+    w[3] = q4_fma(q4_as_f32(q4x_mask_or(r, 0x0000fc00u, 0x46000000u)), c.s, -c.hi);
 }
 
 // what a thread reads of a block: its word of every run of 32 values in a plane (four of low bits, two of high bits),
@@ -172,16 +166,18 @@ Q4_HD constexpr int q4x_wide_pair(int pair, int gi) {  // the place, in floats, 
     return 4 * q4x_wide_word(slots >> 1, gi) + 2 * (slots & 1);
 }
 
-template <int NT>
+template <int NT, int TC>
 Q4_DEV void q4k_gemvx_q6k_wide(const q4_item & it, unsigned char * lds, const q4a_mm & a) {
-    static_assert(NT == q4x_wide_nt, "q4k_gemvx_q6k_wide: NT is 128 (8 rows of 16 threads)");
+    static_assert(NT == (TC == 1 ? q4x_wide_nt : q4x_wide_nt2) && (TC == 1 || TC == 2),
+                  "q4k_gemvx_q6k_wide: NT is 128 for one column, 256 for two");
     const int n    = a.w.n_in;
     const int nb   = n / 1024;  // the blocks of a group
     const int tid  = it.tid();
     const int part = tid & 1, half = (tid >> 1) & 1, gi = (tid >> 2) & 3, rho = tid >> 4;
-    const int r    = it.bx() * q4x_wide_rows + rho;
-    float *   xs   = reinterpret_cast<float *>(lds);
-    float *   red  = xs + n;  // [rows][8]
+    const int r    = it.bx() * (NT / 16) + rho;
+    const int t0   = it.by() * TC;
+    float *   xs   = reinterpret_cast<float *>(lds);  // [TC][n]
+    float *   red  = xs + TC * n;                     // [TC][rows][8]
     // the slots that the word after the half has: the first 2 gi bytes, all of them part 0's
     const bool     wraps = part == 0 && gi > 0;
     const uint32_t from0 = !wraps ? 0u : gi == 1 ? 0x0000ffffu : 0xffffffffu;
@@ -193,18 +189,21 @@ Q4_DEV void q4k_gemvx_q6k_wide(const q4_item & it, unsigned char * lds, const q4
     q4x_q6k_words   b;
     q4x_q6k_load(words, tail, wraps, b);  // on its way while the inputs are staged
 
-    // Values 4 i .. 4 i + 3, two pairs. The places in a half repeat after four blocks, two turns of the work-group.
-    const float * x = a.x + (int64_t) q4k_mm_col(a, it.by()) * a.ldx;
+    // Values 4 i .. 4 i + 3, two pairs. The places in a half repeat after four blocks, 256 such i.
     Q4_UNROLL
-    for (int e = 0; e < 2; ++e) {
-        const int     i  = tid + e * NT, g = (i >> 6) & 3, q = 2 * (i & 3);
-        const float * xi = x + 4 * i;
-        float *       to = xs + 16 * (i >> 2);
-        const int     p0 = q4x_wide_pair(q, g), p1 = q4x_wide_pair(q + 1, g);
-        for (int k = 0; k < nb; ++k) {
-            const float4 v = q4x_rd16(xi + 1024 * k);
-            *reinterpret_cast<float2 *>(to + 1024 * k + p0) = make_float2(v.x, v.y);
-            *reinterpret_cast<float2 *>(to + 1024 * k + p1) = make_float2(v.z, v.w);
+    for (int c = 0; c < TC; ++c) {
+        const float * x = a.x + (int64_t) q4k_mm_col(a, t0 + c < a.T ? t0 + c : t0) * a.ldx;
+        Q4_UNROLL
+        for (int e = 0; e < 256 / NT; ++e) {
+            const int     i  = tid + e * NT, g = (i >> 6) & 3, q = 2 * (i & 3);
+            const float * xi = x + 4 * i;
+            float *       to = xs + c * n + 16 * (i >> 2);
+            const int     p0 = q4x_wide_pair(q, g), p1 = q4x_wide_pair(q + 1, g);
+            for (int k = 0; k < nb; ++k) {
+                const float4 v = q4x_rd16(xi + 1024 * k);
+                *reinterpret_cast<float2 *>(to + 1024 * k + p0) = make_float2(v.x, v.y);
+                *reinterpret_cast<float2 *>(to + 1024 * k + p1) = make_float2(v.z, v.w);
+            }
         }
     }
     q4_sync(it);
@@ -212,10 +211,13 @@ Q4_DEV void q4k_gemvx_q6k_wide(const q4_item & it, unsigned char * lds, const q4
     const float * xb[2] = {xs + 256 * gi + 16 * half + 4 * q4x_wide_word(2 * part, gi),
                            xs + 256 * gi + 16 * half + 4 * q4x_wide_word(2 * part + 1, gi)};
     const int     shift = 16 * (gi & 1) + 8 * half;  // to this half's scales, from a 4-byte boundary
-    float         acc[2][4];
+    float         acc[TC][2][4];
     Q4_UNROLL
-    for (int i = 0; i < 4; ++i) {
-        acc[0][i] = acc[1][i] = 0.0f;
+    for (int z = 0; z < TC; ++z) {
+        Q4_UNROLL
+        for (int i = 0; i < 4; ++i) {
+            acc[z][0][i] = acc[z][1][i] = 0.0f;
+        }
     }
     for (int k = 0; k < nb; ++k) {
         uint32_t v[6][2], t[5];
@@ -235,7 +237,7 @@ Q4_DEV void q4k_gemvx_q6k_wide(const q4_item & it, unsigned char * lds, const q4
             q4x_q6k_load(words, tail, wraps, b);
         }
         const float d = q4_f16_to_f32((uint16_t) ((t[4] >> (16 * (gi & 1))) & 0xffffu));
-        float       u[2][4];
+        float       u[TC][2][4];
         Q4_UNROLL
         for (int h = 0; h < 2; ++h) {  // values 128 h .. 128 h + 127 of the block
             q4x_q6k_scale c[4];
@@ -250,18 +252,30 @@ Q4_DEV void q4k_gemvx_q6k_wide(const q4_item & it, unsigned char * lds, const q4
             Q4_UNROLL
             for (int w = 0; w < 2; ++w) {
                 const uint32_t l0 = v[2 * h][w], l1 = v[2 * h + 1][w], q = v[4 + h][w];
-                const float *  xw = xb[w] + 128 * h;
-                float          y[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-                q4x_q6k_low(q4x_pick(l0, q << 4, 0x0f0f0f0fu), c[0], xw, y);
-                q4x_q6k_low(q4x_pick(l1, q << 2, 0x0f0f0f0fu), c[1], xw + 32, y);
-                q4x_q6k_low(q4x_pick(l0 >> 4, q, 0x0f0f0f0fu), c[2], xw + 64, y);
-                q4x_q6k_high(q4x_pick(l1 >> 2, q, 0x3c3c3c3cu), c[3], xw + 96, y);
+                float          f[4][4];
+                q4x_q6k_low(q4x_pick(l0, q << 4, 0x0f0f0f0fu), c[0], f[0]);
+                q4x_q6k_low(q4x_pick(l1, q << 2, 0x0f0f0f0fu), c[1], f[1]);
+                q4x_q6k_low(q4x_pick(l0 >> 4, q, 0x0f0f0f0fu), c[2], f[2]);
+                q4x_q6k_high(q4x_pick(l1 >> 2, q, 0x3c3c3c3cu), c[3], f[3]);
                 Q4_UNROLL
-                for (int i = 0; i < 4; ++i) {
-                    if (h == 0) {
-                        u[w][i] = y[i];
-                    } else {
-                        acc[w][i] = q4_fma(d, u[w][i] + y[i], acc[w][i]);
+                for (int z = 0; z < TC; ++z) {
+                    const float * xw   = xb[w] + z * n + 128 * h;
+                    float         y[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                    Q4_UNROLL
+                    for (int j = 0; j < 4; ++j) {
+                        const q4f_w4 in = q4f_ld16(xw + 32 * j);
+                        Q4_UNROLL
+                        for (int i = 0; i < 4; ++i) {
+                            y[i] = q4_fma(f[j][i], q4_as_f32(in.v[i]), y[i]);
+                        }
+                    }
+                    Q4_UNROLL
+                    for (int i = 0; i < 4; ++i) {
+                        if (h == 0) {
+                            u[z][w][i] = y[i];
+                        } else {
+                            acc[z][w][i] = q4_fma(d, u[z][w][i] + y[i], acc[z][w][i]);
+                        }
                     }
                 }
             }
@@ -272,24 +286,30 @@ Q4_DEV void q4k_gemvx_q6k_wide(const q4_item & it, unsigned char * lds, const q4
 
     // q4_sum16 over the half's slots: 8 apart are the two parts, then 4, 2 and 1 within a part
     Q4_UNROLL
-    for (int i = 0; i < 4; ++i) {
-        const float s0 = acc[0][i] + q4_shfl_xor(it, acc[0][i], 1);
-        const float s1 = acc[1][i] + q4_shfl_xor(it, acc[1][i], 1);
-        acc[0][i]      = s0 + s1;
-    }
-    const float sum = (acc[0][0] + acc[0][2]) + (acc[0][1] + acc[0][3]);
-    if (part == 0) {
-        red[tid >> 1] = sum;
+    for (int z = 0; z < TC; ++z) {
+        float s[4];
+        Q4_UNROLL
+        for (int i = 0; i < 4; ++i) {
+            const float s0 = acc[z][0][i] + q4_shfl_xor(it, acc[z][0][i], 1);
+            const float s1 = acc[z][1][i] + q4_shfl_xor(it, acc[z][1][i], 1);
+            s[i]           = s0 + s1;
+        }
+        if (part == 0) {
+            red[z * (NT / 2) + (tid >> 1)] = (s[0] + s[2]) + (s[1] + s[3]);
+        }
     }
     q4_sync(it);
-    if ((tid & 15) == 0) {  // a row's eight halves in order
-        const float * s = red + 8 * rho;
-        float         y = s[0];
-        Q4_UNROLL
-        for (int i = 1; i < 8; ++i) {
-            y = y + s[i];
+    Q4_UNROLL
+    for (int z = 0; z < TC; ++z) {
+        if ((tid & 15) == 0 && t0 + z < a.T) {  // a row's eight halves in order
+            const float * s = red + z * (NT / 2) + 8 * rho;
+            float         y = s[0];
+            Q4_UNROLL
+            for (int i = 1; i < 8; ++i) {
+                y = y + s[i];
+            }
+            q4k_mm_store<q4::T_Q6_K>(a, r, t0 + z, y);
         }
-        q4k_mm_store<q4::T_Q6_K>(a, r, it.by(), y);
     }
 }
 
@@ -400,8 +420,12 @@ inline bool q4x_q5k_wide_takes(const q4a_mm & a) {
            a.w.data != nullptr && ((uintptr_t) a.w.data & 15u) == 0u && ((uintptr_t) a.x & 15u) == 0u && a.ldx % 4 == 0;
 }
 
-inline size_t q4x_wide_lds(const q4a_mm & a) {
-    return (size_t) (a.w.n_in + 8 * q4x_wide_rows) * sizeof(float);
+inline size_t q4x_wide_lds(const q4a_mm & a, int cols = 1) {
+    return (size_t) (cols * (a.w.n_in + 8 * (cols == 1 ? q4x_wide_nt : q4x_wide_nt2) / 16)) * sizeof(float);
+}
+// How many columns of such a launch one work-group takes: two where they fit in group-local memory (48 KB on Pascal).
+inline int q4x_wide_cols(const q4a_mm & a) {
+    return a.T > 1 && a.w.n_in <= 4096 && a.w.n_out % (q4x_wide_nt2 / 16) == 0 ? 2 : 1;
 }
 
 // A launch this kernel can take: Q6_K rows of up to 8192 values in whole sets of four blocks, whole tiles of 8 rows,
