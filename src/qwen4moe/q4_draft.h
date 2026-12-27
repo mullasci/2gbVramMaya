@@ -84,7 +84,8 @@ struct draft_params {
     float   cum          = 0.0f;   // GEN spec_cum: the cumulative floor, 0..1 (0: off)
     int32_t lookup_min   = 2;      // the shortest suffix the lookup matches (GEN suffix_draft=<n> above 1)
     bool    lookup_trust = false;  // GEN lookup_trust
-    bool    adapt        = false;  // GEN spec_adapt: opt-in adaptive MTP draft length by measured worth (1: on)
+    int32_t adapt        = -1;     // GEN spec_adapt: MTP draft length by measured worth, 1: on, 0: off, -1 (not given):
+                                   // off, but for a backend whose drafts_cost_time, with draft_len_by_rate
 
     bool on() const { return window > 1 && (mtp || lookup); }
 };
@@ -94,6 +95,12 @@ struct draft_params {
 // suffix_draft, lookup_trust, spec_adapt=0|1, and the engine's own spec_mtp=0|1 (the MTP head off / on for this
 // request).
 bool draft_key(const std::string & key, const std::string & value, draft_params & p, std::string & err);
+
+// The number of MTP drafts, 0 .. n, that writes the most tokens a second where a refused draft costs only its own time
+// (a verify window). keep[i]: how often draft i is kept when those before it were; step_ms[T], T = 1 .. n + 1: the time
+// of a step of T inputs; draft_ms: of one draft. A step with L drafts writes 1 + k0 + k0 k1 + ... tokens in
+// step_ms[1 + L] + L draft_ms.
+int32_t draft_len_by_rate(const double * keep, const double * step_ms, double draft_ms, int32_t n);
 
 // "off", "mtp", "lookup" or "mtp+lookup": INFO spec=
 const char * draft_choice_name(bool mtp, bool lookup);
@@ -306,6 +313,7 @@ class spec_decoder {
     void   cut(draft_proposal & p, bool trusted) const;
     // The MTP drafts a round offers at most, of n: positions while each is worth its cost (prepare's note)
     int32_t mtp_len(int32_t n) const;
+    int32_t mtp_len_by_rate(int32_t n) const;  // the same by draft_len_by_rate
     void    note_append(size_t T, double ms);  // an append's time, by its inputs (mtp_len's costs)
 
     decode_setup s_;

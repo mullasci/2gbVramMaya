@@ -97,6 +97,8 @@ struct backend_info {
     bool        embd_input         = false;  // append() takes embedding rows (pictures)
     bool        mtp                = false;  // draft() works
     int32_t     verify_window      = 0;      // max inputs of one on-device verify-window append (0: none)
+    bool        drafts_cost_time   = false;  // a draft more adds much to a step: drafts by what they are worth, unless
+                                             // the request says otherwise (draft_params::adapt)
     bool        fast_greedy_argmax = false;  // append() can return exact greedy argmax IDs without copying full logits
 };
 

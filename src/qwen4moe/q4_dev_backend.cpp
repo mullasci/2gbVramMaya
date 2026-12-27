@@ -832,6 +832,7 @@ class dev_backend final : public q4::backend {
         info_.embd_input         = true;
         info_.mtp                = mtp_;
         info_.verify_window      = win_cap_;
+        info_.drafts_cost_time   = small_card_ && win_cap_ >= 2;
         // A sharded head skips the local logits projection. Only the split
         // head has a greedy reduction across its shards.
         info_.fast_greedy_argmax =

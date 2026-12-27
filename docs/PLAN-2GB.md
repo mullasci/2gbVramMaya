@@ -203,11 +203,11 @@ The pull requests, in order (each also lands on `planner-2gb`):
 | 11 | Prompts of a small card: experts on the CPU for several tokens at once, two steps at once, the KV pages copied in blocks, steps of 128 or 64 | M5 | unchanged (only the small card's start uses it) |
 | 12 | Pascal: FP16 KV rows read 16 bytes at a time (choosing the cells of a token, its attention); the exact product of one token by the kernel of prompts | M5 | the same bits; speed only |
 | 13 | A small card's long contexts: the indexer's raw keys in RAM with the KV pages | M5 | unchanged |
-| 14 | MTP drafting with the head's rows split; drafts undone from notes and not from copies of the state; Pascal: the exact Q5_K product of one or two tokens, 16 bytes at a time | M6 | unchanged, but for a small card's start; the same bits |
+| 14 | MTP drafting with the head's rows split; drafts undone from notes and not from copies of the state; Pascal: the exact Q5_K product of one or two tokens, 16 bytes at a time, and Q6_K of two; the CPU's head rows for two tokens at once; the number of drafts by their worth on a small card | M6 | unchanged, but for a small card's start; the same bits |
 
 ## Milestones
 
-**Status:** M0 complete; M1 implemented and tested, one criterion open (23 December 2026); M2 complete (24 December 2026): 19.3 to 19.5 tok/s on p1 to p3 after eight fixes, against 19.0; M5 (25 December 2026): the prompts of 32K, 64K and 120K tokens read, the password found every time, in single runs, and in three runs each in stage A; A (26 December 2026): every test run, results in [BENCH-2GB.md](BENCH-2GB.md); M6 (27 December 2026): drafting works on the card, 21.7 to 23.0 tok/s with one draft a step against 20.3 to 20.4 without, the text the same; M3 and M4 not started.
+**Status:** M0 complete; M1 implemented and tested, one criterion open (23 December 2026); M2 complete (24 December 2026): 19.3 to 19.5 tok/s on p1 to p3 after eight fixes, against 19.0; M5 (25 December 2026): the prompts of 32K, 64K and 120K tokens read, the password found every time, in single runs, and in three runs each in stage A; A (26 December 2026): every test run, results in [BENCH-2GB.md](BENCH-2GB.md); M6 (27 December 2026): drafting works on the card, 23.0 to 24.3 tok/s against 20.3 to 20.4 without, the text the same; M3 and M4 not started.
 
 The same shape as 2gbVramStrata's. "Done when" uses its measured numbers as **reference points**, not as predictions
 for Maya. Every measurement is on the ML350, under the same rules as `BENCH-2GB.md`: clocks set, 3 runs, warm page
@@ -1162,9 +1162,48 @@ three widths and on the card (`q4_real_window`). `gdn_window` and `q5k_wide` tes
 are caught, and six of seven in the fast kernels; the seventh changes nothing. The whole Qwen4 suite passes: 156 tests on the
 PC, with one skipped that needs the real model, and `q4_golden`, which needs `numpy`, on the ML350. Both card tests pass.
 
+**Next:** a cheaper step of two tokens (below), and the length of the drafts chosen for this card.
+
+## M6's second results: a cheaper step of two tokens
+
+27 December 2026. A step that checks one draft computes two tokens. It took 75 ms, where one token takes 50. Of the 23 to 25 ms that
+the second token adds, the experts on the CPU take 8.5, the CPU's rows of the output head took 5, and the card the rest.
+
+**What was built**
+- **The CPU's rows of the head for two tokens at once** (`q6k_pair_avx2`, `src/qwen4moe/q4_dev_lane.cpp`). The weights were read
+  once but made into numbers once for each token. Now that is done once: 10.1 ms instead of 13.3 for 231,040 rows, the same bits.
+- **The Q6_K product for two tokens at once on Pascal** (`q4k_gemvx_q6k_wide`): 4096 x 2048 takes 113 µs instead of about 165.
+- **The number of drafts by what they are worth** (`draft_len_by_rate`, `src/qwen4moe/q4_draft.cpp`). By default the engine offers
+  more drafts after each success, whatever they cost, and here a third token costs 32 ms. On a small card it now takes the number
+  that writes the most tokens a second, from the measured times and how often each draft is kept.
+
+**Measured** as before, both engines in one slot, the median of three runs, tok/s:
+
+| | p1 | p2 | p3 |
+|---|---:|---:|---:|
+| One draft a step, before | 22.4 | 23.0 | 21.9 |
+| **One draft a step, now** | **23.6** | **24.3** | **23.0** |
+| The default, before | 20.1 | 23.7 | 19.2 |
+| **The default, now** | **23.7** | **24.3** | **23.0** |
+| 2gbVramStrata's M6 | 20.3 | 23.1 | 21.6 |
+
+- A step of two tokens is 4.4 to 4.8 ms shorter, so about 70 ms instead of 75 (from the time of whole answers).
+- The text is the same as before, token for token. One token alone takes as long as before.
+- Against no drafting (20.4, 20.4 and 20.3) the default is now 13 to 19% faster.
+- With the experts' split left to the engine it chose six on the CPU, with 19 threads: 23.1, 24.1 and 22.6 tok/s.
+
+**Looked at and left**
+- **Another split of the experts for two tokens.** Seven of eight on the CPU is best for one token and for two; six is as good
+  within 1%, five and eight cost 8 to 11% more time.
+
+**Tests.** `q6k_wide` (`test_gemvx`) covers two columns, `matrix` (`test_dev_lane`) two inputs, `test_draft` the choice of the
+number and that no answer depends on it. Of 21 bugs planted, 19 are caught; the other two only make the CPU take its slow path,
+which has the same bits. The whole Qwen4 suite passes: 156 tests on the PC, one of them skipped for want of the real model, and
+`q4_golden` on the ML350. Both card tests pass.
+
 **Next**
-- **A cheaper step of two tokens.** One token takes about 51 ms and a step with a draft about 81, with the drafter's own time.
-- **The length of the drafts and the experts' split** chosen for this card.
+- **The drafter's step,** 7 ms: it waits for the CPU's rows of the head before it starts. The card could begin with its own
+  best guess.
 
 ## Decisions
 

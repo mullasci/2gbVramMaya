@@ -860,8 +860,9 @@ the turn token itself.
   offered whatever their confidence; `spec_min_p=<0..1>` the floor of one MTP draft; `spec_cum=<0..1>` the floor of the
   drafts' joint confidence (0: off); `suffix_draft=0|1|<2..64>` the prompt lookup off / on / on with that shortest
   suffix (default 2); `lookup_trust=0|1` a lookup proposal offered whole; `spec_adapt=0|1` opt-in adaptive MTP draft
-  length held to each position's measured worth (default 0: off); `spec_mtp=0|1` the MTP block off / on. A
-  request can turn a source off, never on one the start did not choose.
+  length held to each position's measured worth (default 0: off; a card too small for the model's experts chooses the
+  length that writes the most tokens a second instead, up to `spec`, and `0` turns that off too); `spec_mtp=0|1` the MTP
+  block off / on. A request can turn a source off, never on one the start did not choose.
 - A round appends the last written token and its drafts in one step and reads every row; a token is written from the
   row at its own position, through the same sampler calls as without drafts, so a greedy request, or one whose drafts
   are point masses, ends a request (an end id, `max_new`, a stop id, the thinking budget, STOP / PAUSE / WRAP) at the

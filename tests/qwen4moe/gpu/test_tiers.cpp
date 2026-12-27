@@ -489,6 +489,7 @@ void test_head_host_run(const std::string & name) {
         try {
             auto       b     = q4::make_gpu_backend(*m, go);
             const bool small = b->info().description.find("small card") != std::string::npos;
+            CHECK(b->info().drafts_cost_time == small, "%s: small card %d, a draft's time", name.c_str(), (int) small);
             CHECK(small || n_small == 0, "%llu MiB: the usual start on a smaller card than a small one",
                   (unsigned long long) cap);
             if (small && n_small == 0) {

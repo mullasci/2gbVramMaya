@@ -203,11 +203,13 @@ class draft_fake final : public q4::backend {
   public:
     q4test::fake_backend inner;
     int                  wrong_every = 0;
+    uint64_t             wrong_until = UINT64_MAX;  // the proposals after this one are right
     bool                 ngram       = false;
     bool                 nan_wrong   = false;  // the row read after a spoiled draft is NaN (its row is never used)
     uint64_t             drafted = 0, draft_calls = 0;
     std::set<std::pair<size_t, int32_t>> spoiled;  // (position, token) of every spoiled draft
     q4::backend_info     info_;
+    double               ms_first = 0.0, ms_more = 0.0;  // the time an append takes: its first input, each further one
     uint64_t             win_calls = 0;
     uint64_t             rp_calls  = 0;
     int32_t              win_seq   = -1;
@@ -272,6 +274,12 @@ class draft_fake final : public q4::backend {
     q4::restore_point rp_read(const uint8_t * d, size_t n) override { return inner.rp_read(d, n); }
 
     q4::append_result append(int32_t seq, const q4::seq_input & in, const q4::append_options & opt) override {
+        if (ms_first > 0.0) {
+            const auto end = std::chrono::steady_clock::now() +
+                             std::chrono::duration<double, std::milli>(ms_first + ms_more * (double) (in.n - 1));
+            while (std::chrono::steady_clock::now() < end) {
+            }
+        }
         if (win_rp >= 0) {
             inner.rp_free(win_rp);
             win_rp = -1;
@@ -341,7 +349,7 @@ class draft_fake final : public q4::backend {
                 }
             }
             ++drafted;
-            if (wrong_every > 0 && drafted % (uint64_t) wrong_every == 0) {
+            if (wrong_every > 0 && drafted % (uint64_t) wrong_every == 0 && drafted <= wrong_until) {
                 best = 4 + (best + 7) % (int32_t) (V - 4);
                 spoiled.insert({h.size(), best});
             }
@@ -1201,12 +1209,66 @@ void test_tap() {
     }
 }
 
+// the number of drafts by what they are worth: the choice itself, then a backend that asks for it
+void test_len_by_rate() {
+    const double ms[] = {0.0, 50.3, 75.0, 107.0, 129.8};  // measured on a GTX 1050 (docs/PLAN-2GB.md, M6), a draft 7 ms
+    struct {
+        double  keep[3];
+        int32_t n, want;
+    } const cases[] = {{{0.89, 0.59, 0.36}, 3, 1}, {{0.85, 0.50, 0.41}, 3, 1}, {{0.95, 0.93, 0.93}, 3, 3},
+                       {{0.95, 0.93, 0.93}, 2, 1}, {{0.40, 0.90, 0.90}, 3, 0}, {{0.0, 1.0, 1.0}, 3, 0},
+                       {{1.0, 1.0, 1.0}, 1, 1},    {{1.0, 1.0, 1.0}, 0, 0}};
+    for (const auto & c : cases) {
+        const int32_t got = q4::draft_len_by_rate(c.keep, ms, 7.0, c.n);
+        CHECKF(got == c.want, "kept %.2f %.2f %.2f, up to %d: %d drafts, not %d", c.keep[0], c.keep[1], c.keep[2], c.n,
+               got, c.want);
+    }
+    const ids_t p = {10, 20, 30, 40, 50, 60, 11, 21, 31};
+    const auto  ask = [&](bool costly, int wrong, const std::string & keys, double more = 0.3) {
+        draft_fake be(q4test::fake_options(), 8);
+        be.wrong_every            = wrong;
+        be.info_.drafts_cost_time = costly;
+        be.ms_first               = 0.4;
+        be.ms_more                = more;
+        q4::serve_options so      = fake_opts(true, false);
+        session           s(be, so);
+        const reply       r = s.ask(gen_line(60, p, "logit_bias=1:-100,2:-100 " + keys));
+        CHECK(r.ok && r.err.empty() && r.T.size() == 60);
+        return r;
+    };
+    const reply plain = ask(false, 1, "");
+    const reply none  = ask(true, 1, ""), off = ask(true, 1, "spec_adapt=0"), least = ask(true, 1, "spec_n_min=1");
+    const reply all   = ask(true, 0, "", 0.02), dear = ask(true, 0, "", 0.39);  // (further inputs almost free, or not)
+    CHECK(none.T == plain.T && off.T == plain.T && least.T == plain.T && all.T == plain.T && dear.T == plain.T);
+    CHECKF(plain.offered() >= 59 && off.offered() == plain.offered(), "%lld and %lld drafts, none kept",
+           (long long) plain.offered(), (long long) off.offered());
+    CHECKF(none.offered() > 0 && none.offered() < 20, "none kept, by worth: %lld drafts", (long long) none.offered());
+    CHECKF(least.offered() >= 58, "spec_n_min=1: %lld drafts", (long long) least.offered());
+    CHECKF(all.kept() > 40, "all right, by worth: %lld drafts kept", (long long) all.kept());
+    CHECKF(dear.kept() <= 32, "all right and dear, by worth: %lld drafts kept", (long long) dear.kept());
+    // drafts that are right after six wrong ones: a try now and then finds out
+    draft_fake late(q4test::fake_options(), 8);
+    late.wrong_every            = 1;
+    late.wrong_until            = 6;
+    late.info_.drafts_cost_time = true;
+    late.ms_first               = 1.0;
+    late.ms_more                = 0.7;
+    q4::serve_options so        = fake_opts(true, false);
+    session           s(late, so);
+    const reply       r = s.ask(gen_line(400, p, "logit_bias=1:-100,2:-100"));
+    CHECKF(r.ok && r.kept() > 60, "right from the seventh on: %lld of %lld kept",
+           (long long) r.kept(), (long long) r.offered());
+    std::printf("drafts by worth: %lld offered where none is kept (%lld without), %lld kept where all are right\n",
+                (long long) none.offered(), (long long) plain.offered(), (long long) all.kept());
+}
+
 }  // namespace
 
 int main() {
     const auto t0 = std::chrono::steady_clock::now();
     test_batched_rows();
     test_fake_mtp();
+    test_len_by_rate();
     test_fake_points();
     test_fake_nan();
     test_fake_lookup();
