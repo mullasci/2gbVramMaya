@@ -1280,6 +1280,24 @@ All 11 bugs planted in the new code are caught. All 11 card tests pass, and `q4_
 One timing check of `test_draft` had been left without three tries and failed once on a busy machine. Now it has them, and asks for
 more than 15 drafts kept instead of 60: an idle machine gives 84, and 0 when the engine never tries again.
 
+## M6: a correction of llama.cpp's that does not help here
+
+28 December 2026. llama.cpp's #33778 changed how Qwen4's drafter normalises the model's state: all four parts together
+(8,192 values) and no longer each part alone. It says that vLLM and SGLang do the same, and that more drafts are kept from the
+second draft on. Maya does it part by part, as llama.cpp did at `c1ba741d`. A temporary engine had both ways, and noted at every
+written token what the drafter would propose. The same texts, the drafts that would be kept:
+
+| | Part by part | Together | Difference |
+|---|---:|---:|---:|
+| C1 greedy, first draft (617 tokens) | 84.1% | 83.5% | -0.6 ± 0.6 points |
+| C1 sampled, first draft (600) | 85.8% | 85.2% | -0.6 ± 0.3 |
+| C3 at a fifth, first draft (1,635) | 71.8% | 70.6% | **-1.1 ± 0.2** |
+| C3 at a fifth, second draft after a kept one (879) | 65.8% | 65.2% | -0.6 ± 0.2 |
+
+Writing p1, p2 and p3 with the default lengths: 23.7, 24.2 and 23.0 tok/s part by part, 23.3, 24.1 and 22.5 together. **So Maya's
+way stays.** Why llama.cpp saw a gain is not known; it measured three drafts in a row, Q4_K_M and another card. The third draft was
+not measured on its own here.
+
 ## Decisions
 
 | Question | Decision (22 December 2026) |
