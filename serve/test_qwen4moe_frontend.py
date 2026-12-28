@@ -1031,6 +1031,44 @@ class ValueText(unittest.TestCase):
                     self.assertEqual(json.loads(streamed), want[0])
                     self.assertNotIn("\\r", streamed)          # (a line end is never the value's text)
 
+    def test_an_empty_value(self):
+        """An empty value written with one line end, two or none, first, in the middle or last: it is empty, and the
+        parameters after it are read.  (With one, the newline that opens the value is also its end's.)"""
+        tools = [{"name": "edit", "parameters": {"type": "object", "properties": {
+            "a": {"type": "string"}, "b": {"type": "string"}, "c": {"type": "string"},
+            "u": {"type": ["string", "integer"]}}}}]
+        pairs = {"a": "x.py", "b": "old\n\n  text", "c": "last"}
+        for empty in ("a", "b", "c", "u", "free"):
+            for gap in ("", "\n", "\n\n"):
+                want = {("free" if k == "b" else k) if empty == "free" else ("u" if k == "b" else k)
+                        if empty == "u" else k: v for k, v in pairs.items()}
+                want[empty] = ""
+                body = "".join(f"<parameter={k}>{gap if k == empty else chr(10) + v + chr(10)}</parameter>\n"
+                               for k, v in want.items())
+                call = f"<tool_call>\n<function=edit>\n{body}</function>\n</tool_call>"
+                for text in (call, call.replace("\n", "\r\n")):
+                    crlf = "\r" in text
+                    exact = {k: v.replace("\n", "\r\n") if crlf else v for k, v in want.items()}
+                    for step in (0, 1, 2, 3, 5, 7):
+                        with self.subTest(empty=empty, gap=gap, crlf=crlf, step=step):
+                            p = OutputParser(thinking=False, tools=tools, stream_tools=True, qwen4=True)
+                            events = []
+                            for i in range(0, len(text), step or len(text)):
+                                events += p.feed(text[i:i + step or None])
+                            events += p.finish()
+                            self.assertEqual([e.call.arguments for e in events if e.kind == "tool_call"], [exact])
+                            streamed = "".join(e.text for e in events if e.kind == "tool_args")
+                            self.assertEqual(json.loads(streamed), exact)
+
+    def test_a_value_that_only_looks_empty(self):
+        """A value that starts like an end tag, or holds one inside a line, keeps its text."""
+        for value in ("</parameter", "</parameter> x", "</param\ny", "<", "\nx", "\n", "</parameter>x\ny"):
+            call = f"<tool_call>\n<function=f>\n<parameter=s>\n{value}\n</parameter>\n</function>\n</tool_call>"
+            for step in (0, 1, 2, 3, 5):
+                with self.subTest(value=value, step=step):
+                    self.assertEqual([e.call.arguments for e in self.parse(call, step) if e.kind == "tool_call"],
+                                     [{"s": value}])
+
     def test_a_surrogate_call_fails_the_request(self):
         """Through the server: the answer's request fails (the server's chunk reader turns the error into its
         server_error event) instead of a call whose arguments cannot be written going out."""

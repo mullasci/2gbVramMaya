@@ -48,6 +48,8 @@ VALUE_END = "\n</parameter>\n"                      # a parameter value ends her
 VALUE_ENDS = (VALUE_END, "\n</parameter>\r\n")
 # ... and while the value streams, a trailing "\r" may be the start of one of those ends: held back with them
 VALUE_HOLDS = VALUE_ENDS + tuple("\r" + end for end in VALUE_ENDS)
+# an empty value, whole: with no line end before </parameter>, or one (it opens the value and is its end's as well)
+EMPTY_VALUES = tuple(lead + end[1:] for lead in ("", "\n", "\r\n") for end in VALUE_ENDS)
 
 
 def value_end(text: str) -> tuple[int, int]:
@@ -64,6 +66,15 @@ def value_end(text: str) -> tuple[int, int]:
     if best > 0 and text[best - 1] == "\r":
         return best - 1, size + 1
     return best, size
+
+
+def empty_value(text: str) -> int:
+    """Whether the value that starts at `text`, right after its <parameter=...>, is empty: the length of its end (with
+    the line end before it), 0 when it is not empty, -1 while more text has to tell."""
+    for end in EMPTY_VALUES:
+        if text.startswith(end):
+            return len(end)
+    return -1 if any(end.startswith(text) for end in EMPTY_VALUES) else 0
 
 
 class UnencodableValue(ValueError):

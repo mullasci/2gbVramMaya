@@ -898,6 +898,9 @@ parsed is the generation prompt followed by the generated text.
    order, then optional ones. A string-typed argument is the raw text up to newline + `</parameter>` + newline; a
    non-string one is JSON; a mixed-type one is tried as JSON first and kept as a string otherwise. tool_choice
    required demands at least one call.
+   Maya also reads an empty value that is written with one newline or none before its `</parameter>` + newline
+   (`empty_value` in `serve/qwen4moe_chat.py`). At `c1ba741d` such a value ran on into the next argument; llama.cpp
+   has read the form with one newline since its #33772.
 4. With a response format (lines 98-104): the think block is consumed and the rest must be JSON of the schema.
 5. When a grammar applies (tools or a response format), it constrains sampling from the first token
    (lines 201-207).

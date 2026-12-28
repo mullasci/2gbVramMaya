@@ -2689,8 +2689,16 @@ class OutputParser:
                     return out          # a tag still arriving (or trailing text): wait
             elif self.ss == "str":
                 if not self.sval_started:
-                    if not rest or (self.q4 is not None and rest == "\r"):
-                        return out               # (Qwen4: a lone \r may be the first half of the value's line end)
+                    if not rest:
+                        return out
+                    empty = 0 if self.q4 is None else qwen4moe_chat.empty_value(rest)
+                    if empty < 0:
+                        return out               # (Qwen4: a line end, or the start of an empty value's end tag)
+                    if empty > 0:
+                        args('"')
+                        self.sp += empty
+                        self.ss = "between"
+                        continue
                     if self.q4 is not None and rest.startswith("\r\n"):
                         self.sp += 2             # (the value's leading line end is not part of it, Windows or not)
                         rest = rest[2:]
@@ -2752,6 +2760,9 @@ class OutputParser:
                 return out
             elif self.ss == "raw":
                 end, end_len = self._value_end(rest)
+                empty = 0 if self.q4 is None else qwen4moe_chat.empty_value(rest)
+                if empty > 0:                        # (Qwen4: an empty value, whatever stands before its end tag)
+                    end, end_len = 0, empty
                 seen = rest if end < 0 else rest[:end]
                 cut, known = (_implied_value_end(seen, self.sopen, final=end >= 0 or self.sfinal,
                                                  accept=_complete_before, start=self.sskip)
