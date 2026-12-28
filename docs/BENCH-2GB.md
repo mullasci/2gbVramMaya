@@ -357,7 +357,8 @@ One of ten is low, 0.013. The 500 seeds of its drafted side were run again witho
 
 ## What is left
 
-- **When to draft.** Many steps of long answers have no draft. Whether the rule gives up too soon is the next thing to look at.
+- **When to draft:** looked at on 28 December 2026 ([PLAN-2GB.md](PLAN-2GB.md#m6s-third-results-when-to-draft)). The steps without
+  a draft are mostly right to have none. A few slow steps could end the drafts for a while, which is mended.
 - **The drafter's reading of prompts,** 5 to 8% of the time.
 - **The two faults above.**
 - **The short end of a prompt.** Its last tokens are read in two steps of their own, so that the next request can go on from there.

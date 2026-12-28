@@ -1202,12 +1202,41 @@ which has the same bits. The whole Qwen4 suite passes: 156 tests on the PC, one 
 `q4_golden` on the ML350. Both card tests pass.
 
 **Next**
-- **When to draft.** The agentic tests ran again with drafting on 27 December 2026
+- **When to draft:** done on 28 December 2026 ([below](#m6s-third-results-when-to-draft)). The agentic tests ran again with
+  drafting on 27 December 2026
   ([BENCH-2GB.md](BENCH-2GB.md#the-same-tests-with-drafting)): the text is the same, writing 5 to 19% faster, reading 5 to 8%
   slower. In long answers more than half of the steps had no draft.
 - **The drafter's reading of prompts:** those 5 to 8%.
 - **The drafter's step,** 7 ms: it waits for the CPU's rows of the head before it starts. The card could begin with its own
   best guess.
+
+## M6's third results: when to draft
+
+28 December 2026. In long answers more than half of the steps had no draft. A temporary engine noted, for each token of real
+answers, what the drafter would propose, how sure it was, and how likely the draft was to be kept. Every rule could then be
+worked out from the same answers.
+
+- **The rule is close to the best there is.** A step with a draft takes about 82 ms in short answers and 90 ms in the long one,
+  drafting included, where a step without takes 50 to 52. In the long answer 71% of the first drafts would be kept. By those
+  costs other floors for the drafter's confidence change little, and even knowing each draft's chance in advance would gain
+  about 5% at most. Faster writing has to come from a cheaper second token or a cheaper draft.
+- **It gave up after a few slow steps.** The engine kept a moving average of each step's time. A slow step with a draft raised it,
+  the drafts stopped, and only every 16th step tried again. Now it takes the middle one of the last five times
+  (`middle_time`, `src/qwen4moe/q4_draft.cpp`), and tries every 4th step while it has few times.
+- **Drafts drawn from the drafter's own probabilities** (`draft_row`, which the card's backend lacks) were built, measured and left
+  out: no clear gain, and a sampled answer would no longer be the one written without drafting.
+
+**Measured:** C1 and C3 at a fifth of its length, two seeds, two rounds, 19 threads, tok/s over all tokens:
+
+| | Before, round 1 | Now, round 1 | Before, round 2 | Now, round 2 |
+|---|---:|---:|---:|---:|
+| C3, first seed | 19.6 | 19.9 | 19.9 | 20.0 |
+| C3, second seed | **18.1** | **20.0** | 19.9 | 19.9 |
+
+In the bad run the old rule offered 688 drafts, otherwise 834. So a normal run is as fast as before, and the bad ones go away.
+
+**Tests.** `test_draft` has a backend whose steps with a draft are slow now and then: the old rule keeps 23 drafts, the new one
+197. The checks that measure real time now have three tries, as a busy machine could fail them.
 
 ## Decisions
 

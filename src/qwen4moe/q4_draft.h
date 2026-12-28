@@ -102,6 +102,10 @@ bool draft_key(const std::string & key, const std::string & value, draft_params 
 // step_ms[1 + L] + L draft_ms.
 int32_t draft_len_by_rate(const double * keep, const double * step_ms, double draft_ms, int32_t n);
 
+// The middle one of n times (of an even number the lower of the two; 0 for none; n <= 16): one time far off does not
+// move it, where an average would keep the drafts away for many rounds.
+double middle_time(const double * ms, size_t n);
+
 // "off", "mtp", "lookup" or "mtp+lookup": INFO spec=
 const char * draft_choice_name(bool mtp, bool lookup);
 
@@ -343,6 +347,12 @@ class spec_decoder {
     // an append of T inputs (a moving average, 0: none yet) and of one MTP draft step
     uint32_t mtp_seen_[SPEC_MAX] = {}, mtp_kept_[SPEC_MAX] = {};
     double   append_ms_[SPEC_MAX + 1] = {};
+    // mtp_len_by_rate's: the last times of an append of T inputs and of a draft step, and how many there were
+    static constexpr uint32_t TIMES = 5;
+    double   append_last_[SPEC_MAX + 1][TIMES] = {};
+    uint32_t append_seen_[SPEC_MAX + 1] = {};
+    double   draft_last_[TIMES] = {};
+    uint32_t draft_seen_ = 0;
     double   draft_step_ms_ = 0.0;
     uint64_t mtp_rounds_    = 0;
 
