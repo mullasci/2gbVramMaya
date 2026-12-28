@@ -5,7 +5,7 @@ agent, through Maya's own server. The results are in [docs/BENCH-2GB.md](../../.
 
 | File | What it is |
 |---|---|
-| `agent_tests.py` | the tests a1, a2, a3, b1, b2, c1, c3 and f1, a server for clients on other machines (`serve`), and the tables (`tables`). It runs on the machine with the card, with Python's standard library and Maya's `serve/`; each test starts and stops its own server. Its first lines say what each test does |
+| `agent_tests.py` | the tests a1, a2, a3, b1, b2, c1, c2, c3 and f1, a server for clients on other machines (`serve`), and the tables (`tables`). It runs on the machine with the card, with Python's standard library and Maya's `serve/`; each test starts and stops its own server. Its first lines say what each test does |
 | `test_agent_tests.py` | the script against a stand-in for the engine: no card and no model, 15 seconds |
 
 ```bash
@@ -28,6 +28,11 @@ Claude Code asks for the thinking level "high", which Qwen4 has as a level of it
 turns it into the highest, "xhigh"; Maya's passes on what the client says. For the same prompts on both, D1 and E3 run with
 `CLAUDE_CODE_EFFORT_LEVEL=xhigh` in Claude Code's environment. It is also the better level for this model as an agent:
 [docs/BENCH-2GB.md](../../../docs/BENCH-2GB.md), "D1 and E3".
+
+With and without drafting: `--drafting off` and `--drafting mtp`, and the same `--mark` for both, so that b1 and b2 send the same
+prompts. Each line of the results has `text_sum`, a checksum of the text written: greedy answers have to agree. c2 compares sampled
+answers, 500 for each question and side unless `--samples` says otherwise. On 27 December 2026 Claude Code 2.1.358 ran with
+`--tools "Read,Edit,Write,Glob,Grep"`, because otherwise it looked for a shell through subagents.
 
 `serve` has no key and answers everybody who reaches its port: only for a network of your own, and only while the tests run.
 

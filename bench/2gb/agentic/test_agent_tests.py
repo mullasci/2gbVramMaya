@@ -9,6 +9,8 @@ goes on from the one before, and the kept conversations are there after a side r
 """
 import importlib.util
 import json
+import random
+import statistics
 import subprocess
 import sys
 import tempfile
@@ -63,6 +65,28 @@ class AgentTests(unittest.TestCase):
                            ("side request", False), ("next turn after it", True), ("one more turn", True)):
             share = rows[step]["reused"] / rows[step]["prompt"]       # (the first words of all prompts are the same)
             self.assertTrue(share > 0.9 if held else share < 0.5, f"{step}: {share:.2f} of the prompt still held")
+
+    def test_sampled_answers_with_and_without_drafting(self):
+        out = self.dir / "c2.jsonl"
+        self.python(SCRIPT, "c2", "--engine", self.engine, "--model", self.dir / "q4tiny-full.gguf", "--out", out,
+                    "--samples", 5, "--backend", "none", "--port", 18098)
+        rows = [json.loads(line) for line in out.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual([r["step"] for r in rows], ["animals", "story"])
+        for r in rows:
+            self.assertEqual([len(side) for side in r["answers"]], [5, 5])
+        self.assertIn("| animals | 5 |", self.python(SCRIPT, "tables", out))
+
+    def test_what_chance_explains_and_what_it_does_not(self):
+        spec = importlib.util.spec_from_file_location("agent_tests", SCRIPT)
+        t = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(t)
+        rnd = random.Random(3)
+        def draw(n, weights): return rnd.choices("abcd", weights, k=n)
+        same = [t.by_chance(draw(500, (5, 3, 1, 1)), draw(500, (5, 3, 1, 1)), 300) for _ in range(20)]
+        self.assertLess(sum(p < 0.05 for p in same), 5, same)
+        self.assertGreater(statistics.mean(same), 0.3)
+        self.assertLess(t.by_chance(draw(500, (5, 3, 1, 1)), draw(500, (4, 4, 1, 1)), 300), 0.02)
+        self.assertEqual(t.by_chance(["a"] * 9, ["a"] * 9, 50), 1.0)
 
     def test_a_new_chat_after_a_restart(self):
         rows = {r["step"]: r for r in self.rows("a3", "a3")}
