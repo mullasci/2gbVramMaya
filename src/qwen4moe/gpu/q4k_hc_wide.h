@@ -32,10 +32,28 @@ constexpr int q4h_rank   = 256;
 constexpr int q4h_hc     = 4;
 constexpr size_t q4h_lds = (size_t) q4h_rank * q4m_cols * sizeof(float);
 
-#define Q4H_TYPES(X) X(Q6_K) X(Q8_0) X(BF16)
+#define Q4H_TYPES(X) X(Q4_K) X(Q6_K) X(Q8_0) X(BF16)
 
 // A lane's 16 values of a gate row, eight at a time (see q4m_segment).
 template <uint32_t TYPE> struct q4h_lane;
+
+template <> struct q4h_lane<q4::T_Q4_K> : q4m_segment<q4::T_Q4_K> {
+    const uint8_t * at;  // the lane's 16 codes
+
+    Q4_DEV void begin(const uint8_t * row, int lane, const place &) {
+        const int s = lane >> 1;
+        q4m_k4_factors(row, s, dl, ml);
+        ns = 4 * (s & 1);
+        at = row + 16 + 32 * (s >> 1) + 16 * (lane & 1);
+        w  = q4x_rd8(at);
+    }
+    Q4_DEV void take(const uint8_t *, int oct, const place &) {
+        codes();
+        if (oct == 0) {
+            w = q4x_rd8(at + 8);
+        }
+    }
+};
 
 template <> struct q4h_lane<q4::T_Q6_K> : q4m_segment<q4::T_Q6_K> {
     struct place {

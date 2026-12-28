@@ -359,7 +359,9 @@ One of ten is low, 0.013. The 500 seeds of its drafted side were run again witho
 
 - **When to draft:** looked at on 28 December 2026 ([PLAN-2GB.md](PLAN-2GB.md#m6s-third-results-when-to-draft)). The steps without
   a draft are mostly right to have none. A few slow steps could end the drafts for a while, which is mended.
-- **The drafter's reading of prompts,** 5 to 8% of the time.
+- **The drafter's reading of prompts:** mended on 28 December 2026
+  ([PLAN-2GB.md](PLAN-2GB.md#m6s-fourth-results-reading-with-the-drafter)). It costs 0.5% now instead of 7.3%, on a prompt of 7,623
+  tokens. The tables above are from before, so their waits with drafting are too long.
 - **The two faults above.**
 - **The short end of a prompt.** Its last tokens are read in two steps of their own, so that the next request can go on from there.
   That takes about 0.2 s in every request, whatever its length.

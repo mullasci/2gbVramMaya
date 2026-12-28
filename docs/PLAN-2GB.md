@@ -203,7 +203,7 @@ The pull requests, in order (each also lands on `planner-2gb`):
 | 11 | Prompts of a small card: experts on the CPU for several tokens at once, two steps at once, the KV pages copied in blocks, steps of 128 or 64 | M5 | unchanged (only the small card's start uses it) |
 | 12 | Pascal: FP16 KV rows read 16 bytes at a time (choosing the cells of a token, its attention); the exact product of one token by the kernel of prompts | M5 | the same bits; speed only |
 | 13 | A small card's long contexts: the indexer's raw keys in RAM with the KV pages | M5 | unchanged |
-| 14 | MTP drafting with the head's rows split; drafts undone from notes and not from copies of the state; Pascal: the exact Q5_K product of one or two tokens, 16 bytes at a time, and Q6_K of two; the CPU's head rows for two tokens at once; the number of drafts by their worth on a small card | M6 | unchanged, but for a small card's start; the same bits |
+| 14 | MTP drafting with the head's rows split; drafts undone from notes and not from copies of the state; Pascal: the exact Q5_K product of one or two tokens, 16 bytes at a time, and Q6_K of two, and the products of prompts for Q4_K; the CPU's head rows for two tokens at once; the number of drafts by their worth on a small card | M6 | unchanged, but for a small card's start; the same bits |
 
 ## Milestones
 
@@ -1206,7 +1206,7 @@ which has the same bits. The whole Qwen4 suite passes: 156 tests on the PC, one 
   drafting on 27 December 2026
   ([BENCH-2GB.md](BENCH-2GB.md#the-same-tests-with-drafting)): the text is the same, writing 5 to 19% faster, reading 5 to 8%
   slower. In long answers more than half of the steps had no draft.
-- **The drafter's reading of prompts:** those 5 to 8%.
+- **The drafter's reading of prompts:** done on 28 December 2026 ([below](#m6s-fourth-results-reading-with-the-drafter)).
 - **The drafter's step,** 7 ms: it waits for the CPU's rows of the head before it starts. The card could begin with its own
   best guess.
 
@@ -1237,6 +1237,48 @@ In the bad run the old rule offered 688 drafts, otherwise 834. So a normal run i
 
 **Tests.** `test_draft` has a backend whose steps with a draft are slow now and then: the old rule keeps 23 drafts, the new one
 197. The checks that measure real time now have three tries, as a busy machine could fail them.
+
+## M6's fourth results: reading with the drafter
+
+28 December 2026. The drafter reads every prompt along with the model, and that made reading 5 to 8% slower. Now it costs 0.5%.
+
+**Where the time went.** A temporary engine left out parts of the drafter's reading. A prompt of 7,623 tokens, medians:
+
+| | Seconds |
+|---|---:|
+| Without drafting | 58.2 |
+| With drafting | 62.0 |
+| ... the drafter not reading at all | 58.5 |
+| ... only its first step: each token's embedding joined with the model's state | 61.6 |
+
+So the first step took 3.1 s and the card's memory that the drafter needs cost 0.3 s. That step is one product,
+4,096 x 2,048 for four rows a token. Its weights are Q4_K, a type that UD-IQ2_XS has only in the drafter, and
+[M5's products for prompts](#m5s-first-results-prompts) did not take it.
+
+**What was built.** Those kernels now take Q4_K, the product (`q4k_gemm_wide.h`) and the hyper-connection mix (`q4k_hc_wide.h`).
+The same bits as before. One call on the card:
+
+| Product | Before | After | |
+|---|---:|---:|---:|
+| Token and state (4,096 x 2,048), 32 rows | 4,002 us | **615 us** | 6.5 times |
+| Hyper-connections, down and inject (8,192 x 260), 32 tokens | 1,195 us | **167 us** | 7.2 times |
+| Hyper-connections, mix, 22 tokens | 419 us | **147 us** | 2.9 times |
+
+**Measured,** the same prompt, both engines in one slot, the median of six:
+
+| | Seconds | Against no drafting |
+|---|---:|---:|
+| Without drafting | 57.9 | |
+| With drafting, before | 62.1 | +7.3% |
+| **With drafting, now** | **58.2** | **+0.5%** |
+
+Writing is as fast as before, and p1, p2 and p3 give the same text. Not measured again: longer prompts and the agentic tests.
+
+**Tests.** `test_gemm` (`wide`) and `test_hc` (`mix_wide`) run every type these kernels take, so Q4_K too, against the old
+kernels' bits. On the card `q4_gpu_test_gemm_wide_device` has the drafter's two products and `q4_gpu_test_hc_tile_device` the mix.
+All 11 bugs planted in the new code are caught. All 11 card tests pass, and `q4_golden` on the ML350.
+One timing check of `test_draft` had been left without three tries and failed once on a busy machine. Now it has them, and asks for
+more than 15 drafts kept instead of 60: an idle machine gives 84, and 0 when the engine never tries again.
 
 ## Decisions
 

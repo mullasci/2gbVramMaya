@@ -126,6 +126,8 @@ int main() {
         ok      = check("shared expert, gate", q4::T_Q8_0, 2048, 512) && ok;
         ok      = check("shared expert, down", q4::T_Q8_0, 512, 2048) && ok;
         ok      = check("router", q4::T_F32, 2048, 256) && ok;
+        ok      = check("the drafter, token and state", q4::T_Q4_K, 4096, 2048) && ok;
+        ok      = check("the drafter, down and inject", q4::T_Q4_K, 8192, 260) && ok;
         ok      = check("a BF16 matrix", q4::T_BF16, 2048, 2048) && ok;
         std::printf(ok ? "the same bits for every matrix\n" : "FAILED\n");
         return ok ? 0 : 1;

@@ -20,8 +20,8 @@
 //     lanes with three rows each, and a round is one segment of every lane, as in q4k_gemm.
 //   - A decoded weight is the canonical one (gpu/q4k_decode.h) to the bit. A code u of a packed word becomes the float
 //     2^k + u by one operation on bits, and u by an exact subtraction. For Q6_K and Q8_0 the weight is an exact
-//     product of a factor of at most 18 bits and a code of at most 8. For Q5_K it is dl * u - ml, whose product is
-//     exact (17 bits and 5), so one fused operation rounds once, as the canonical subtraction does.
+//     product of a factor of at most 18 bits and a code of at most 8. For Q4_K and Q5_K it is dl * u - ml, whose
+//     product is exact (17 bits and 5), so one fused operation rounds once, as the canonical subtraction does.
 //   - The inputs of a round are staged in group-local memory, [32 values][2 halves of the columns][16 lanes] of 16
 //     bytes: the 16 lanes read 16 neighbouring places.
 // tests/qwen4moe/gpu/test_gemm.cpp (wide) holds it to q4k_gemm.
@@ -40,7 +40,7 @@ constexpr int q4m_block = q4m_nt / 16 * q4m_rows;  // rows of a work-group
 constexpr int q4m_cols  = 8;
 constexpr int q4m_round = 512;                     // values of a row: 16 segments of 32
 
-#define Q4M_TYPES(X) X(Q5_K) X(Q6_K) X(Q8_0) X(BF16) X(F32)
+#define Q4M_TYPES(X) X(Q4_K) X(Q5_K) X(Q6_K) X(Q8_0) X(BF16) X(F32)
 
 // Eight bytes at a time from places that are only 2-byte aligned, or some bits beside a byte: the words around them are
 // loaded once each. Registers are what this kernel is short of, and a value that has none costs a load and a store of
@@ -90,6 +90,58 @@ struct q4m_no_place {
 // multiprocessor needs the registers.
 template <uint32_t TYPE> struct q4m_segment;
 
+// The factor and the minimum of the s-th 32 values of a Q4_K or Q5_K block, whose first 16 bytes are the same: scales
+// and minima of 6 bits (q4d_k4_scale_min) in four words, the last with the top bits of the first two.
+Q4_DEV void q4m_k4_factors(const uint8_t * b, int s, float & dl, float & ml) {
+    const q4x_w2   f = q4x_rd8(b), m = q4x_rd8(b + 8);
+    const uint32_t wd = f.v[0], a = f.v[1], b0 = m.v[0], b1 = m.v[1];
+    const int      k  = 8 * (s & 3);
+    const uint32_t sc = s < 4 ? (a >> k) & 63u : ((b1 >> k) & 15u) | ((a >> (k + 2)) & 48u);
+    const uint32_t mn = s < 4 ? (b0 >> k) & 63u : ((b1 >> (k + 4)) & 15u) | ((b0 >> (k + 2)) & 48u);
+    dl = q4_f16_to_f32((uint16_t) (wd & 0xffffu)) * (float) (int) sc;
+    ml = q4_f16_to_f32((uint16_t) (wd >> 16)) * (float) (int) mn;
+}
+
+template <> struct q4m_segment<q4::T_Q4_K> {
+    static constexpr int groups = 4;
+    static constexpr int bytes = 2 * 144;  // of a round of a row
+    using place                = q4m_no_place;
+    q4x_w2               w;
+    uint32_t             c[2];
+    float                dl, ml;
+    int                  ns;
+
+    Q4_DEV void begin(const uint8_t * row, int seg, const place &) {
+        q4m_k4_factors(row + 144 * (seg >> 3), seg & 7, dl, ml);
+        ns = 4 * (seg & 1);
+        load(row, seg, 0);
+    }
+    Q4_DEV void load(const uint8_t * row, int seg, int oct) {
+        w = q4x_rd8(row + 144 * (seg >> 3) + 16 + 32 * ((seg & 7) >> 1) + 8 * oct);
+    }
+    Q4_DEV void codes() {
+        c[0] = (w.v[0] >> ns) & 0x0f0f0f0fu;
+        c[1] = (w.v[1] >> ns) & 0x0f0f0f0fu;
+    }
+    Q4_DEV void take(const uint8_t * row, int seg, int oct, const place &) {
+        codes();
+        if (oct < 3) {
+            load(row, seg, oct + 1);
+        }
+    }
+    Q4_DEV float value(int i) const {
+        const uint32_t t = c[i >> 2];
+        float          u;
+        switch (i & 3) {
+            case 0: u = q4_as_f32(q4x_mask_or(t, 0x0000000fu, 0x4b000000u)) - 8388608.0f; break;
+            case 1: u = q4_as_f32(q4x_mask_or(t, 0x00000f00u, 0x47000000u)) - 32768.0f; break;
+            case 2: u = q4_as_f32(q4x_mask_or(t, 0x000f0000u, 0x43000000u)) - 128.0f; break;
+            default: u = q4_as_f32(q4x_mask_or(t >> 8, 0x000f0000u, 0x43000000u)) - 128.0f; break;
+        }
+        return q4_fma(dl, u, -ml);
+    }
+};
+
 template <> struct q4m_segment<q4::T_Q5_K> {
     static constexpr int groups = 4;
     static constexpr int bytes = 2 * 176;  // of a round of a row
@@ -100,16 +152,8 @@ template <> struct q4m_segment<q4::T_Q5_K> {
     int                  ns, rot;
 
     Q4_DEV void begin(const uint8_t * row, int seg, const place &) {
-        const uint8_t * b = row + 176 * (seg >> 3);
-        const int       s = seg & 7;
-        const q4x_w2    f = q4x_rd8(b), m = q4x_rd8(b + 8);
-        // scales and minima of 6 bits (q4d_k4_scale_min): four words, the last with the top bits of the first two
-        const uint32_t wd = f.v[0], a = f.v[1], b0 = m.v[0], b1 = m.v[1];
-        const int      k  = 8 * (s & 3);
-        const uint32_t sc = s < 4 ? (a >> k) & 63u : ((b1 >> k) & 15u) | ((a >> (k + 2)) & 48u);
-        const uint32_t mn = s < 4 ? (b0 >> k) & 63u : ((b1 >> (k + 4)) & 15u) | ((b0 >> (k + 2)) & 48u);
-        dl  = q4_f16_to_f32((uint16_t) (wd & 0xffffu)) * (float) (int) sc;
-        ml  = q4_f16_to_f32((uint16_t) (wd >> 16)) * (float) (int) mn;
+        const int s = seg & 7;
+        q4m_k4_factors(row + 176 * (seg >> 3), s, dl, ml);
         ns  = 4 * (s & 1);
         rot = (s + 28) & 31;  // brings the fifth bits, bit s of every byte, to bit 4
         load(row, seg, 0);

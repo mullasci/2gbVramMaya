@@ -1283,17 +1283,18 @@ void test_len_by_rate() {
         }, [](long long n) { return n > 60; });
     }
     // drafts that are right after six wrong ones: a try now and then finds out
-    draft_fake late(q4test::fake_options(), 8);
-    late.wrong_every            = 1;
-    late.wrong_until            = 6;
-    late.info_.drafts_cost_time = true;
-    late.ms_first               = 1.0;
-    late.ms_more                = 0.7;
-    q4::serve_options so        = fake_opts(true, false);
-    session           s(late, so);
-    const reply       r = s.ask(gen_line(400, p, "logit_bias=1:-100,2:-100"));
-    CHECKF(r.ok && r.kept() > 60, "right from the seventh on: %lld of %lld kept",
-           (long long) r.kept(), (long long) r.offered());
+    tries("kept where all are right from the seventh on", [&] {
+        draft_fake late(q4test::fake_options(), 8);
+        late.wrong_every            = 1;
+        late.wrong_until            = 6;
+        late.info_.drafts_cost_time = true;
+        late.ms_first               = 1.0;
+        late.ms_more                = 0.7;
+        q4::serve_options so        = fake_opts(true, false);
+        session           s(late, so);
+        const reply       r = s.ask(gen_line(400, p, "logit_bias=1:-100,2:-100"));
+        return r.ok ? r.kept() : 0;
+    }, [](long long n) { return n > 15; });  // (84 on an idle machine, and 0 without those tries)
     std::printf("drafts by worth: %lld offered where none is kept (%lld without), %lld kept where all are right\n",
                 (long long) none.offered(), (long long) plain.offered(), (long long) all.kept());
 }
