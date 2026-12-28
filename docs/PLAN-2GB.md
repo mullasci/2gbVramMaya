@@ -222,7 +222,7 @@ cache, the fork's lock. Results go into this fork's own `docs/BENCH-2GB.md`, not
 | M4 | **Pascal products and the CPU path.** Profile a token. If the card's dense products read well under its bandwidth, write Pascal matrix-vector products for `q4g_p4.cu`, clean-room: 2gbVramStrata's M3 measured that a warp a row reads the large matrices at 90–103 GB/s on this card, and that measurement is the reference, not its code. Tune the CPU lane's IQ/K-quant kernels for AVX2 on this Xeon | decode faster than M2 by a measured amount, the tokens unchanged under `--repeatable` |
 | M5 | **Prompts and long contexts.** Prompt chunks sized for 2 GB; the KV in RAM with a window on the card; Qwen4's sparse-attention indexer within Pascal's 48 KB of shared memory a block; prompts of 32K, 64K and 120K tokens | the long prompts of 2gbVramStrata's M5 read, with the hidden password found in every run; prompt and decode rates recorded beside 2gbVramStrata's (49.6 / 45.1 / 39.0 tok/s prompt reads) |
 | M6 | **MTP drafting on 2 GB.** The MTP block's dense part on the card, its head rows split like the trunk's | drafts accepted; with drafting, the tokens equal plain greedy decoding's; speed against 2gbVramStrata's M6 (UD-IQ2_XS 20.3 / 23.1 / 21.6 tok/s) |
-| A | **The agentic tests** of 2gbVramStrata (A1–F1), against Maya's server | each run; results in this fork's [docs/BENCH-2GB.md](BENCH-2GB.md): done, but for C2, which needed drafting (M6) and has not been run since |
+| A | **The agentic tests** of 2gbVramStrata (A1–F1), against Maya's server | each run; results in this fork's [docs/BENCH-2GB.md](BENCH-2GB.md): done, and run again with drafting, C2 too |
 
 **Order of work:**
 1. M0 needs the ML350 only for building and measuring. Before that, the planner change of M1 can be written and
@@ -1202,6 +1202,10 @@ which has the same bits. The whole Qwen4 suite passes: 156 tests on the PC, one 
 `q4_golden` on the ML350. Both card tests pass.
 
 **Next**
+- **When to draft.** The agentic tests ran again with drafting on 27 December 2026
+  ([BENCH-2GB.md](BENCH-2GB.md#the-same-tests-with-drafting)): the text is the same, writing 5 to 19% faster, reading 5 to 8%
+  slower. In long answers more than half of the steps had no draft.
+- **The drafter's reading of prompts:** those 5 to 8%.
 - **The drafter's step,** 7 ms: it waits for the CPU's rows of the head before it starts. The card could begin with its own
   best guess.
 

@@ -24,8 +24,9 @@ beside Maya's here, each with its date, because both engines still change. In A3
 | Three hours of the tool loop | 360 turns, no error | 147 turns, no error (21 December, an older and slower build) |
 
 - **Maya reads faster, 2gbVramStrata writes faster.** Reading is most of the wait in a tool loop. Where an answer is long, as in
-  the coding tasks, 2gbVramStrata's drafts win. Maya did not draft on this card then; it does since 27 December
-  ([M6](PLAN-2GB.md#m6s-first-results-drafting)).
+  the coding tasks, 2gbVramStrata's drafts win. Maya did not draft on this card then.
+- **With drafting, on 27 December, Maya writes 5 to 19% faster and reads 5 to 8% slower;** the text stays the same. It gains where
+  answers are long and loses a little where there is much to read ([the same tests with drafting](#the-same-tests-with-drafting)).
 - **The tests found seven weak spots** in Maya's engine and server. All are mended ([below](#what-the-tests-changed)).
 - **Two of the 85 modules of the server's own tests fail on this machine.** They fail in the original code too
   ([D2](#d2-the-servers-own-tests)).
@@ -190,8 +191,8 @@ C1 asks three short questions, greedy and sampled (temperature 1.0, top-k 20, to
 C3 is a long answer with a thinking budget of 6,000 tokens: 6,891 tokens at 18.1 tok/s, the same in all three runs. 2gbVramStrata
 wrote its long answers, 7,739 to 8,192 tokens, at 18.1 to 18.3 tok/s (22 December).
 
-C2 asks whether drafting changes what a sampled answer may be. It was not run: Maya did not draft on this card
-then. It does since 27 December ([M6](PLAN-2GB.md#m6s-first-results-drafting)).
+C2 asks whether drafting changes what a sampled answer may be. It ran on 27 December:
+[the same tests with drafting](#the-same-tests-with-drafting).
 
 ### D1 and E3: Claude Code
 
@@ -280,9 +281,84 @@ The turns of B1, and a new chat whenever one has passed 100,000 tokens. One run:
   share, a quarter of the free RAM, and the total stays below 36,700 MiB.
 - **A new chat reads its system prompt again,** because each one here begins with a line of its own.
 
+## The same tests with drafting
+
+27 December 2026, after [M6](PLAN-2GB.md#m6s-second-results-a-cheaper-step-of-two-tokens). `--drafting off` against
+`--drafting mtp`: the same engine and the same prompts. **Wherever both sides got the same prompts, they wrote the same text.**
+The card held at most 1,974 MiB with drafting, and no request failed.
+
+| | Without drafting | With drafting |
+|---|---|---|
+| B1, the first turn's wait, s | 212.0 / 212.6 | 226.5 / 226.3 |
+| B1, the other 19 waits together, s | 366 / 369 | 383 / 386 |
+| B1, the first 20 turns' writing, first and last, tok/s | 18.5 → 17.6 | 20.5 → 20.9 |
+| B1, all 21 requests, s | 702 / 910 | 721 / 946 |
+| B2, the first request's wait, s | 133.2 / 135.4 / 133.3 | 144.0 / 144.9 / 141.9 |
+| B2, the waits after it, s | 0.8 to 1.2 | 0.8 to 1.1 |
+| C1, tok/s, without the first question of each start | 19.8 to 20.5 | 21.0 to 24.0 |
+| C3, 6,389 tokens, tok/s | 18.7 / 18.7 | 19.6 / 19.5 |
+| D1, ten trivial edits, three times | 29 of 30, median 27.7 s | 29 of 30, median 26.5 s |
+| E3, ten small coding tasks, three times | 30 of 30, median 143.8 s | 30 of 30, median 126.8 s |
+| E1, the quality gate | 21 of 22 (stage A) | 21 of 22, the same one missed |
+
+- **Writing gains, reading loses.** The drafter reads each prompt too. By B1's times drafting pays when fewer than about 16
+  tokens are read for each one written. B1 is beyond that and takes 3 to 4% longer. Claude Code's tasks read 1.7 tokens for each
+  one written, and there drafting saves about 5%, reckoned for the same requests.
+- **Long answers gain least.** In C3 fewer than half of the steps had a draft. 1,585 of 2,093 drafts were kept.
+- **D1 and E3 cannot be compared with stage A's times.** Claude Code was 2.1.358 instead of 2.1.261 and had only its five file
+  tools, on both sides. Between the two sides the tasks take different ways, so single times differ widely. D1's one failure on
+  each side is the same task, `comment`: two blank lines too many.
+- **How it ran.** B1's columns are the first and the third round. In the second the engine chose 10 threads with drafting and 19
+  without, which is no fair pair. From the third round on, both had `--cpu-threads 19`. The runs before D1 and E3 used an engine
+  with two print lines left in it; one without them, timed in the same slot, was as fast and wrote the same.
+
+**Long prompts** (A2, one run with drafting; stage A's means beside it). The password was found in all five.
+
+| Prompt, tokens | First word after, s: stage A | With drafting | Writing, tok/s: stage A | With drafting |
+|---:|---:|---:|---:|---:|
+| 4,176 | 32.5 | 34.8 | 18.4 | 21.1 |
+| 16,464 | 128.5 | 137.6 | 18.1 | 21.4 |
+| 32,848 | 264.9 | 283.8 | 17.6 | 20.7 |
+| 65,616 | 562.8 | 601.5 | 17.1 | 20.0 |
+| 122,960 | 1,170.9 | 1,239.2 | 16.0 | 19.1 |
+
+B2 with a system prompt of 100,000 tokens: 976.8 s for the first word, then 1.2 to 1.7 s for the next turns, and 17.2 to 20.6 tok/s.
+A3, one run: 220.9 s for the first request, 0.6 s for a new chat, 1.3 s after a restart.
+
+**C2: drafting does not change what a sampled answer may be.** Two open questions, 500 sampled answers each with and without
+drafting, with seeds of their own on each side. The number is how likely chance alone makes the two sides differ as much as they
+did, by the answers' first words.
+
+| First words compared | 1 | 2 | 3 | 4 | 6 |
+|---|---:|---:|---:|---:|---:|
+| Name an animal | 0.97 | 0.09 | 0.46 | 0.60 | 0.59 |
+| Begin a story | 0.01 | 0.07 | 0.45 | 0.50 | 0.29 |
+
+One of ten is low, 0.013. The 500 seeds of its drafted side were run again without drafting: the first word was the same in 500 of
+500. So drafting did not make that difference.
+
+**F1: three hours with drafting.** One run: **350 turns in ten chats, no error.** Stage A's run did 360.
+
+| | Stage A | With drafting |
+|---|---:|---:|
+| A new chat's first wait, about 28,000 tokens, s | 210.6 to 227.6 | 225.0 to 242.5 |
+| Later turns: wait, mean and most, s | 21 / 35.8 | 22 / 35.7 |
+| Writing, tok/s | 18.3 falling to 16.1 | 18.9 to 21.5, median 20.9 |
+| Card, MiB | 1,942 | 1,974 |
+| RAM at most, MiB | 36,684 | 35,308 |
+
+9,537 of 10,227 drafts were kept. RAM grew up to the fourth chat and then stayed level.
+
+**Found on the way, not mended yet**
+- **Going back may read far too much.** In B1's third round "five turns back" read 28,907 tokens and took 261 s, with drafting
+  and without. In the other rounds it read 3,764 and 5,705, and took 40 and 56 s. The restore points near that place were gone.
+- **The start does not always choose the same number of threads:** in a few of 24 starts 10 instead of 19, which is about 10%
+  slower.
+
 ## What is left
 
-- **These tests with drafting.** 2gbVramStrata writes 1.1 to 1.2 times as fast behind long prompts, with drafts. Maya drafts since
-  27 December ([M6](PLAN-2GB.md#m6s-first-results-drafting)), but these tests were not run again, nor was C2.
+- **When to draft.** Many steps of long answers have no draft. Whether the rule gives up too soon is the next thing to look at.
+- **The drafter's reading of prompts,** 5 to 8% of the time.
+- **The two faults above.**
 - **The short end of a prompt.** Its last tokens are read in two steps of their own, so that the next request can go on from there.
   That takes about 0.2 s in every request, whatever its length.

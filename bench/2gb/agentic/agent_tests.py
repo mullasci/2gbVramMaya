@@ -21,6 +21,8 @@ engines can be compared on the same card.  This script is written for Maya; noth
       goes five turns back and asks something else
   b2  what is read again after the last message was edited, and after a side request between two turns
   c1  the speed of writing, greedy and sampled
+  c2  does drafting change what a sampled answer may be: --samples short answers without it and as many with it, each
+      with a seed of its own, and how likely chance alone makes the two sets differ as much
   c3  long answers with a budget for thinking: the speed of writing as the answer grows
   f1  b1's turns for --hours hours, a new chat past 100,000 tokens: speed and memory over time
 (d1 and e3 are Claude Code against `serve`; d2, e1 and e2 need no server of ours: docs/BENCH-2GB.md says how they ran.)
@@ -31,6 +33,8 @@ all of them smaller, for a try.  Only Python's standard library and serve/ are n
 from __future__ import annotations
 
 import argparse
+import collections
+import hashlib
 import http.client
 import json
 import os
@@ -59,6 +63,9 @@ SAMPLED = {"temperature": 1.0, "top_p": 0.95, "top_k": 20}   # the model's own s
 SHORT = {"sky": "Why is the sky blue? Answer in a short paragraph.",
          "code": "Write a Python function that returns the n-th Fibonacci number, with a docstring.",
          "tcp": "Explain the difference between TCP and UDP for a beginner."}
+OPEN = {"animals": "Name five animals, separated by commas, and nothing else.",   # c2
+        "story": "Write the first sentence of a story, and nothing else."}
+C2_WORDS = (1, 2, 3, 4, 6)      # c2 compares the answers' first words, so many of them
 PLAN = ("Plan in detail how to move a C++ program that runs neural networks to a new kind of graphics card: the "
         "kernels it needs, their tests, what can go wrong, and a schedule by weeks. Think it through first.")
 
@@ -150,7 +157,8 @@ class Maya:
     """`with Maya(o, "b1") as maya:` - Maya's server and its engine for one test, stopped at the end."""
 
     def __init__(self, o: argparse.Namespace, name: str, context: int = LONG, keep: int | None = None,
-                 kept_file_mib: int = 1, host: str = "127.0.0.1"):
+                 kept_file_mib: int = 1, host: str = "127.0.0.1", drafting: str | None = None):
+        self.drafting = drafting or o.drafting
         self.o, self.name, self.port, self.host, self.proc = o, name, o.port, host, None
         self.dir = Path(o.logs)
         self.dir.mkdir(parents=True, exist_ok=True)
@@ -163,7 +171,7 @@ class Maya:
             env = {"MAYA_Q4_SLOT_KEEP": str(int(keep > 0)), "MAYA_Q4_SLOT_CAP": str(max(1, keep)),
                    "MAYA_Q4_SLOT_FILE": str(self.slots), "MAYA_Q4_SLOT_FILE_MIB": str(kept_file_mib)}
         env.update(x.split("=", 1) for x in o.set)
-        args = ["--model", str(o.model), "--max-context", str(context), "--drafting", o.drafting]
+        args = ["--model", str(o.model), "--max-context", str(context), "--drafting", self.drafting]
         args += (["--backend", o.backend] if o.backend != "none" else []) + o.engine_arg
         self.config = self.dir / f"{name}.json"
         self.config.write_text(json.dumps({
@@ -291,6 +299,7 @@ class Maya:
                   "first_s": round(first - t0, 2) if first else None, "wall_s": round(t1 - t0, 2),
                   "read_ms": s.get("prompt_ms"), "wrote": s.get("output_tokens"), "write_ms": s.get("decode_ms"),
                   "write_tok_s": s.get("decode_tok_s"), "stop": stop,
+                  "offered": s.get("drafts_offered"), "kept": s.get("drafts_accepted"),
                   "others": round((cpu1[0] - cpu0[0] - cpu1[1] + cpu0[1]) / max(t1 - t0, 0.1), 2)}
         if clock:
             answer["times"] = times
@@ -330,6 +339,12 @@ def words_of(blocks: list) -> str:
     return " ".join(b.get("text") or json.dumps(b.get("input", "")) for b in blocks if b["type"] != "thinking")
 
 
+def text_sum(blocks: list) -> str:
+    """A checksum of all the model wrote; the calls' ids, which the server makes up, are not in it."""
+    wrote = [[b["type"], b.get("text"), b.get("thinking"), b.get("name"), b.get("input")] for b in blocks]
+    return hashlib.sha256(json.dumps(wrote, sort_keys=True).encode()).hexdigest()[:12]
+
+
 def then(messages: list, blocks: list, words: str) -> list:
     """The chat with the model's answer and the user's next words; a call the model made gets a result first."""
     results = [{"type": "tool_result", "tool_use_id": b["id"], "content": "(not run)"} for b in blocks
@@ -353,15 +368,16 @@ class Runs:
         row = {"at": time.strftime("%Y-%m-%d %H:%M:%S"), "test": test, "run": run, "step": step,
                "model": Path(self.o.model).name, **({"note": self.o.note} if self.o.note else {})}
         if maya is not None:
-            row.update(build=maya.build, keep=maya.keep)
+            row.update(build=maya.build, keep=maya.keep, drafting=maya.drafting)
         answer = dict(answer or {})
         row.update(more)
         row.update((k, v) for k, v in answer.items() if k not in ("blocks", "times"))
         if "blocks" in answer:
             row["words"] = words_of(answer["blocks"])[:300]
+            row["text_sum"] = text_sum(answer["blocks"])
         self.file.write(json.dumps(row, ensure_ascii=False) + "\n")
         self.file.flush()
-        hidden = ("at", "test", "run", "step", "model", "build", "words", "rates")
+        hidden = ("at", "test", "run", "step", "model", "build", "words", "rates", "text_sum", "answers")
         shown = {k: v for k, v in row.items() if k not in hidden and v is not None}
         print(f"{row['at'][11:]} {test} {run} {step}: " + " ".join(f"{k}={v}" for k, v in shown.items())
               + (f" | {row['words'][:60]!r}" if row.get("words") else ""), flush=True)
@@ -476,6 +492,47 @@ def test_c1(o, texts, runs):
                     runs(maya, "c1", run, f"{how} {name}", maya.ask([user(question)], limit=256, sampling=sampling))
 
 
+def apart(a: collections.Counter, b: collections.Counter) -> float:
+    """Chi-squared of two samples; what came fewer than ten times in both together counts as one kind."""
+    n, m, rare = sum(a.values()), sum(b.values()), [0, 0]
+    pairs = []
+    for k in a.keys() | b.keys():
+        if a[k] + b[k] >= 10:
+            pairs.append((a[k], b[k]))
+        else:
+            rare = [rare[0] + a[k], rare[1] + b[k]]
+    return sum((x * m - y * n) ** 2 / (n * m * (x + y)) for x, y in [*pairs, rare] if x + y)
+
+
+def by_chance(a: list, b: list, rounds: int = 2000) -> float:
+    """The share of random splits of all answers into two such sets that lie at least as far apart as a and b do.  Near
+    0: the sets differ by more than chance."""
+    rnd, both = random.Random(1), a + b
+    seen, far = apart(collections.Counter(a), collections.Counter(b)), 0
+    for _ in range(rounds):
+        rnd.shuffle(both)
+        far += apart(collections.Counter(both[:len(a)]), collections.Counter(both[len(a):])) >= seen - 1e-9
+    return (far + 1) / (rounds + 1)
+
+
+def test_c2(o, texts, runs):
+    drafting, got = "mtp" if o.drafting == "off" else o.drafting, {}
+    for side, mode in enumerate(("off", drafting)):     # (seeds of their own: the two sets are independent)
+        with Maya(o, f"c2-{mode}", drafting=mode) as maya:
+            for name, question in OPEN.items():
+                for i in range(o.samples):
+                    a = maya.ask([user(question)], limit=12, sampling=dict(SAMPLED, seed=1 + i + side * o.samples))
+                    got.setdefault((name, side), []).append((words_of(a["blocks"]).split(), a))
+    for name in OPEN:
+        plain, drafts = got[name, 0], got[name, 1]
+        chance = {}
+        for n in C2_WORDS:
+            chance[n] = round(by_chance([" ".join(w[:n]) for w, _ in plain], [" ".join(w[:n]) for w, _ in drafts]), 4)
+        runs(None, "c2", 1, name, samples=o.samples, drafting=drafting, by_chance=chance,
+             offered=sum(a["offered"] or 0 for _, a in drafts), kept=sum(a["kept"] or 0 for _, a in drafts),
+             answers=[[" ".join(w) for w, _ in side] for side in (plain, drafts)])
+
+
 def test_c3(o, texts, runs):
     with Maya(o, "c3") as maya:
         for run in range(1, o.runs + 1):
@@ -499,8 +556,8 @@ def test_f1(o, texts, runs):
                     break
 
 
-TESTS = {"a1": test_a1, "a2": test_a2, "a3": test_a3, "b1": test_b1, "b2": test_b2, "c1": test_c1, "c3": test_c3,
-         "f1": test_f1}
+TESTS = {"a1": test_a1, "a2": test_a2, "a3": test_a3, "b1": test_b1, "b2": test_b2, "c1": test_c1, "c2": test_c2,
+         "c3": test_c3, "f1": test_f1}
 
 
 def serve(o) -> None:
@@ -533,6 +590,11 @@ def speed(rows: list) -> str:
     return f"{1000 * sum(r['read'] for r in rows) / ms:.1f}" if ms else "-"
 
 
+def share_kept(rows: list) -> str:
+    offered = sum(r.get("offered") or 0 for r in rows)
+    return f"{100 * sum(r.get('kept') or 0 for r in rows) / offered:.0f}%" if offered else "-"
+
+
 def tables(paths: list) -> None:
     lines = [line for p in paths for line in Path(p).read_text(encoding="utf-8").splitlines() if line.strip()]
     rows = [json.loads(line) for line in lines]
@@ -543,8 +605,14 @@ def tables(paths: list) -> None:
             "f1": "| Chat | Started at minute | Turns | Prompt, first and last turn | First turn's wait, s "
                   "| Later turns: wait, mean and most, s | Later turns: read, tok/s | Writing, first and last turn, "
                   "tok/s | RAM, MiB |"}
+    if "c2" in by:
+        print("\n**c2**\n\n| Question | Answers each | Drafts kept | Chance alone, by the first words compared |\n"
+              "|---|---:|---:|---|")
+        for r in (r for rs in by.pop("c2").values() for r in rs if "error" not in r):
+            chance = ", ".join(f"{n}: {p:.3f}" for n, p in r["by_chance"].items())
+            print(f"| {r['step']} | {r['samples']} | {r['kept']} of {r['offered']} | {chance} |")
     usual = ("| Step | Prompt / still held / read, tokens | First token, each run, s | Mean, s | Reading, tok/s | "
-             "Writing, tok/s |")
+             "Writing, tok/s | Drafts kept |")
     for test, steps in by.items():
         if test == "f1":
             print(f"\n**{test}**\n\n{head['f1']}\n|---:|---:|---:|---|---:|---|---:|---|---|")
@@ -561,7 +629,7 @@ def tables(paths: list) -> None:
                       f"{c[-1].get('ram_mib', 0):,} |")
             continue
         print(f"\n**{test}**\n\n{head.get(test, usual)}")
-        print("|---:|---|---|---:|---:|---:|" if test == "a1" else "|---|---|---|---:|---:|---:|")
+        print("|---:|---|---|---:|---:|---:|" if test == "a1" else "|---|---|---|---:|---:|---:|---:|")
         for step, rs in steps.items():
             ok = [r for r in rs if "error" not in r]
             if test == "a1":
@@ -569,7 +637,8 @@ def tables(paths: list) -> None:
                       f"{mean(ok, 'ram_mib', 0)} | {mean(ok, 'ram_own_mib', 0)} |")
             elif ok and "prompt" in ok[0]:
                 print(f"| {step} | {mean(ok, 'prompt', 0)} / {mean(ok, 'reused', 0)} / {mean(ok, 'read', 0)} | "
-                      f"{each(ok, 'first_s')} | {mean(ok, 'first_s')} | {speed(ok)} | {mean(ok, 'write_tok_s')} |")
+                      f"{each(ok, 'first_s')} | {mean(ok, 'first_s')} | {speed(ok)} | {mean(ok, 'write_tok_s')} | "
+                      f"{share_kept(ok)} |")
         if test == "a2":
             print(f"\nThe password was found in {sum(bool(r.get('found')) for r in rows if r['test'] == 'a2')} of "
                   f"{sum(r['test'] == 'a2' for r in rows)}.")
@@ -590,6 +659,8 @@ def main() -> int:
     p.add_argument("--hours", type=float, default=3.0, help="how long f1 and serve go on (default 3)")
     p.add_argument("--keep", type=int, help="chats kept in RAM besides the live one, 0: none (default: the engine's "
                                             "own choice; a3: 4, as it needs their file)")
+    p.add_argument("--samples", type=int, default=500, help="c2: the answers to each question, without drafting and "
+                                                            "with it (default 500)")
     p.add_argument("--system", type=int, help="b2: the tokens of its system prompt (default 16384)")
     p.add_argument("--scale", type=float, default=1.0, help="multiplies the prompts' sizes, for a try (default 1)")
     p.add_argument("--backend", default="cuda", help="the engine's --backend (default cuda); none: not given")
