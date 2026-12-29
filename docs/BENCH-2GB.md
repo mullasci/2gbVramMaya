@@ -27,6 +27,8 @@ beside Maya's here, each with its date, because both engines still change. In A3
   the coding tasks, 2gbVramStrata's drafts win. Maya did not draft on this card then.
 - **With drafting, on 27 December, Maya writes 5 to 19% faster and reads 5 to 8% slower;** the text stays the same. It gains where
   answers are long and loses a little where there is much to read ([the same tests with drafting](#the-same-tests-with-drafting)).
+- **Since 28 December reading costs next to nothing more with drafting**
+  ([once more](#the-same-tests-once-more-with-the-cheaper-reading)).
 - **The tests found seven weak spots** in Maya's engine and server. All are mended ([below](#what-the-tests-changed)).
 - **Two of the 85 modules of the server's own tests fail on this machine.** They fail in the original code too
   ([D2](#d2-the-servers-own-tests)).
@@ -357,12 +359,45 @@ One of ten is low, 0.013. The 500 seeds of its drafted side were run again witho
 - **The start did not always choose the same number of threads:** in a few of 24 starts 10 instead of 19, which is about 10%
   slower. It now measures for longer when something disturbs it.
 
+## The same tests once more, with the cheaper reading
+
+28 and 29 December 2026, engine and server of `5b84859e` with `--drafting mtp --cpu-threads 19`: the drafter's cheaper reading, the
+steadier drafting rule, the tool-call fix and Project Maya 1.2.45 are in it, the two repairs above are not. No request failed.
+The prompts of A2, B1, B2 and F1 are made of the project's files, which have changed since, so their texts cannot be compared.
+**Where the prompts were the same, in C1, C2 and C3, so were the texts.**
+
+| | 27 December, with drafting | Now |
+|---|---|---|
+| B1, the first turn's wait, s | 226.5 / 226.3 | 211.9 / 212.0 / 212.1 |
+| B1, the other 19 waits together, s | 383 / 386 | 361 / 367 / 368 |
+| B2, the first request's wait, s | 144.0 / 144.9 / 141.9 | 133.3 / 133.0 / 133.1 |
+| B2 with 100,000 tokens, the first wait, s | 976.8 | 923.7 |
+| A2, 122,960 tokens, the first word after, s | 1,239.2 | 1,171.5 |
+| A2, writing after it, tok/s | 19.1 | 20.2 |
+| A3, the first request; a new chat; after a restart, s | 220.9; 0.6; 1.3 | 199.8; 0.6; 2.2 |
+| C3, 6,389 tokens, tok/s | 19.6 / 19.5 | 19.4 / 19.4 |
+| F1, three hours | 350 turns, no error | 359 turns, no error |
+| F1, a new chat's first wait, s | 225.0 to 242.5 | 212.2 to 229.4 |
+| F1, writing, median, tok/s | 20.9 | 20.9 |
+| F1, card and RAM at most, MiB | 1,974 and 35,308 | 1,974 and 35,331 |
+| D1, ten trivial edits, three times | 29 of 30, median 26.5 s | 30 of 30, median 26.9 s |
+| E3, ten small coding tasks, three times | 30 of 30, median 126.8 s | 28 of 30, median 137.3 s |
+| E1, the quality gate | 21 of 22 | 21 of 22, the same one missed |
+
+- **Reading with drafting is now as fast as stage A's without it.** Writing has not changed.
+- **E3's two failures are the model's own mistakes,** `intervals` and `rle` in the first round. It has no shell in these tests and
+  could not run its code. In one it went on editing a right solution until the turns were used up. Both passed in the other two
+  rounds.
+- **Drafting is not the reason.** On 27 December 7 of 30 E3 tasks with drafting used up their turns, and none of 30 without. So 30
+  recorded requests of Claude Code were asked again with fixed seeds, without drafting and with it: the same text in 30 of 30,
+  4,436 tokens, 2,258 drafts offered.
+
 ## What is left
 
 - **When to draft:** looked at on 28 December 2026 ([PLAN-2GB.md](PLAN-2GB.md#m6s-third-results-when-to-draft)). The steps without
   a draft are mostly right to have none. A few slow steps could end the drafts for a while, which is mended.
 - **The drafter's reading of prompts:** mended on 28 December 2026
   ([PLAN-2GB.md](PLAN-2GB.md#m6s-fourth-results-reading-with-the-drafter)). It costs 0.5% now instead of 7.3%, on a prompt of 7,623
-  tokens. The tables above are from before, so their waits with drafting are too long.
+  tokens. The tables of 27 December are from before; [the later ones](#the-same-tests-once-more-with-the-cheaper-reading) show it.
 - **The short end of a prompt.** Its last tokens are read in two steps of their own, so that the next request can go on from there.
   That takes about 0.2 s in every request, whatever its length.
