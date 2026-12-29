@@ -259,6 +259,9 @@ run each.
 | Maya, prompt steps of 128 (what it uses on this card) | 0.0119 | 96.4% |
 | Maya, one token at a time | 0.0121 | 96.4% |
 
+Measured again on 29 December 2026 with the engine of `6ecf5531`, without drafting: both of Maya's rows are the same to the last
+digit. The changes since 26 December have not moved it away from llama.cpp.
+
 ### F1: three hours
 
 The turns of B1, and a new chat whenever one has passed 100,000 tokens. One run: **360 turns, no error.**
