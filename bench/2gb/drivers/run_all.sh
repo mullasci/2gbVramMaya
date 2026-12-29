@@ -4,11 +4,12 @@
 # and the stages after it are not started.
 #   run_all.sh            M1 .. M7
 #   run_all.sh M3 M5      only those, in that order
+#   RUN_M8=1 run_all.sh   M8 after them: llama.cpp's own speed with llama-bench, as a reference (off by default)
 # Then lib/summary.sh prints the totals of the latest run of every stage.
 set -u
 D="$(cd "$(dirname "$0")" && pwd)"
 : "${MB:=$HOME/maya-bench}"
-stages=("$@"); [ ${#stages[@]} -gt 0 ] || stages=(M1 M2 M3 M4 M5 M6 M7)
+stages=("$@"); [ ${#stages[@]} -gt 0 ] || { stages=(M1 M2 M3 M4 M5 M6 M7); [ "${RUN_M8:-0}" = 1 ] && stages+=(M8); }
 for s in "${stages[@]}"; do
     n=$(echo "$s" | tr 'M' 'm')
     [ -x "$D/$n.sh" ] || { echo "no driver $D/$n.sh" >&2; exit 2; }

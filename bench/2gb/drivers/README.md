@@ -1,4 +1,4 @@
-# Drivers for M0 of the 2gbVramMaya plan and stages M1–M7 of the Maya test plan
+# Drivers for M0 of the 2gbVramMaya plan, stages M1–M7 of the Maya test plan, and M8
 
 These scripts run section 7b of `maya-qwen4-cpu-test-plan.md`: every test in the Project Maya repository that can
 run on the ML350 with a CPU-only build. The inventory of those tests is `maya-test-inventory.md`.
@@ -31,6 +31,7 @@ lib/llama_quantize.sh       # once (recommended), then: export LLAMA_QUANTIZE=~/
 nohup ./m0.sh > m0.out 2>&1 &   # M0: waits until the server is free, then runs (uses the GTX 1050)
 ./run_all.sh                # M1 .. M7 in order; stops at the first stage that does not complete
 ./run_all.sh M5 M6          # some stages only
+RUN_M8=1 ./run_all.sh       # M1 .. M7, then M8: llama.cpp's own speed (off by default)
 ./m3.sh                     # one stage
 lib/summary.sh              # the latest result of each stage
 ```
@@ -47,6 +48,7 @@ M6 uses the engine M1 builds, so run M1 first.
 | M5 | `m5.sh` | the 25 "CPU only" steps of Maya's CI (`.github/workflows/tests.yml`), each exactly as written there |
 | M6 | `m6.sh` | the 6 script checks of Maya's CI, including the serve contract on M1's engine |
 | M7 | `m7.sh` | every Python test folder: `serve/`, `tools/` (as Maya's CI runs them), then `tools/*/`, `tests/`, `tests/qwen4moe/`, `tests/nemochonk/`; `tests/inkling2_ref_test.py` only when `M7_INKLING_PYTHONPATH` is set |
+| M8 | `m8.sh` | **Off by default.** llama.cpp's own speed on this machine, as a reference beside Maya's: `llama-bench` on Qwen4 UD-IQ2_XS with the card hidden, reading 512 tokens and writing 64, three times each. It does not test Maya, which `llama-bench` cannot run, and its result changes only with llama.cpp, the model file or the machine. It comes last, since the other stages end VOID when they see a `llama-bench`. About 4 to 7 minutes: 80 seconds for the benchmark, the rest for the idle check and for reading the 24 GB file into memory |
 
 ## What every stage does
 
@@ -62,7 +64,7 @@ M6 uses the engine M1 builds, so run M1 first.
    - any swap-in or swap-out;
    - `MemAvailable` under 4 GiB;
    - a clock setting changing;
-   - a Strata or llama.cpp process appearing.
+   - a Strata or llama.cpp process appearing that the stage did not start itself.
 7. Runs failed tests once more, alone, and records that result in the `rerun` column.
 
 Results go in `~/maya-bench/results/<stage>/<date-time>/`, with `latest` pointing to the newest run:
@@ -76,6 +78,7 @@ Results go in `~/maya-bench/results/<stage>/<date-time>/`, with `latest` pointin
 | `configure.log`, `build.log` | the build |
 | `ctest.log`, `junit.xml`, `ctest-rerun.log`, `rerun.xml` | the CTest stages |
 | `NN.log`, `NN-rerun.log`, `steps/` | M5 and M6: each step's output; M5 keeps the scripts taken from the workflow |
+| `llama-bench.json`, `llama-bench.log`, `speeds.txt` | M8: what `llama-bench` wrote, and the two speeds in words |
 | `py/<suite>/` | M7: one `.json` (every test's result) and one `.log` per module, `modules.csv`, `rerun/` |
 
 These results belong to the separate Maya report (plan, section 10). Nothing here writes to the fork's
@@ -98,6 +101,9 @@ These results belong to the separate Maya report (plan, section 10). Nothing her
 | `M1_SKIP_BUILD` | 0 | M1: reuse the build tree as it is (recorded) |
 | `M7_SUITES` | all | M7: only these folders, e.g. `"serve tools"` (recorded) |
 | `M7_INKLING_PYTHONPATH` | unset | M7: run `tests/inkling2_ref_test.py` with this `PYTHONPATH` |
+| `RUN_M8` | 0 | `run_all.sh` without stage names: 1 runs M8 after M7 |
+| `M8_LLAMA_BENCH`, `M8_MODEL` | `~/2gbvram/llama.cpp/build-sm61/bin/llama-bench`; `Qwen4-35B-A3B-UD-IQ2_XS-llama.gguf` in `~/2gbvram/models` | M8: the program, and the model in one file with the tensor names llama.cpp reads |
+| `M8_THREADS`, `M8_PROMPT`, `M8_GEN`, `M8_REPS`, `M8_TIMEOUT` | the physical cores, 512, 64, 3, 1800 | M8: the threads, the tokens read and written, the repetitions, the time limit in seconds |
 | `WAIT_FOR_FREE`, `FREE_QUIET` | 1 for M0, 0 for the others; 600 | wait until the server is free instead of refusing: no Strata, llama.cpp or Maya engine process and the load under 1.0 for `FREE_QUIET` seconds, then the lock if it is free; the lock is never held while waiting, so your own drivers can still start. The clock check still refuses |
 | `M0_MODELS`, `M0_MODEL_DIR`, `M0_PROMPT`, `M0_REF` | the fork's four Qwen4 files in `~/2gbvram/models`; `~/2gbvram/m5/p2.ids` and `ref-p2.ids` | M0's model files, prompt and reference tokens |
 | `MAYA_DRYRUN_OFF_HOST` | 0 | **only for trying the drivers on another machine**: skips the clock and load checks and marks every result `NOT VALID`. Never set it on the ML350 |

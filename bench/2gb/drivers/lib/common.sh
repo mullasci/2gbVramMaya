@@ -1,5 +1,5 @@
 # shellcheck shell=bash
-# lib/common.sh - shared by the stage drivers m1.sh .. m7.sh (sourced, not run).
+# lib/common.sh - shared by the stage drivers m1.sh .. m8.sh (sourced, not run).
 #
 # What every stage does, in this order (test plan, sections 2, 6, 8 and 10):
 #   1. runs in a session of its own (setsid), so an abort stops the stage and everything it started, including
@@ -179,7 +179,7 @@ record_env() {
         echo "c++: $(c++ --version 2>/dev/null | head -1)"
         echo "python (tests): $("$PY" --version 2>&1)"
         echo "settings: BUILD_JOBS=$BUILD_JOBS CTEST_JOBS=$CTEST_JOBS CTEST_TIMEOUT=$CTEST_TIMEOUT"
-        env | grep -E '^(MAYA_|Q4_|CTEST_REGEX|M[0-7]_|KEEP_GOING|WAIT_FOR_FREE|FREE_QUIET|GPU_EXPECTED|CUDA)' | sort | sed 's/^/env: /'
+        env | grep -E '^(MAYA_|Q4_|CTEST_REGEX|M[0-8]_|KEEP_GOING|WAIT_FOR_FREE|FREE_QUIET|GPU_EXPECTED|CUDA)' | sort | sed 's/^/env: /'
         # git settings from the environment change what some tests see (serve/test_update.py checks remote URLs)
         env | grep -E '^GIT_CONFIG' | sort | sed 's/^/env (git, affects serve\/test_update.py): /'
         echo "user: $(id -un) (uid $(id -u))"
@@ -187,6 +187,13 @@ record_env() {
 }
 
 # ---- 7. watchdog ----
+not_of_session() {   # not_of_session SID < "PID COMMAND" lines: those of a running process of another session
+    local p rest s
+    while read -r p rest; do
+        s=$(ps -o sid= -p "$p" | tr -d ' ')
+        [ -z "$s" ] || [ "$s" = "$1" ] || echo "$p $rest"
+    done
+}
 start_watch() {
     local pg=$$ r="$R" clocks0="$CLOCKS0" min="$MIN_AVAIL_KIB" dry="$MAYA_DRYRUN_OFF_HOST"
     (
@@ -205,7 +212,8 @@ start_watch() {
                 if [ "$dry" != 1 ]; then
                     c=$(clock_state); [ "$c" != "$clocks0" ] && why="clocks changed: $clocks0 -> $c"
                 fi
-                f=$(pgrep -a -f 'strata-fourgbvram|strata-server|llama-bench|llama-server|llama-cli' || true)
+                # (M8 runs a llama-bench of its own: what the stage started itself is not another's)
+                f=$(pgrep -a -f 'strata-fourgbvram|strata-server|llama-bench|llama-server|llama-cli' | not_of_session "$pg")
                 [ -n "$f" ] && why="another benchmark process: $(echo "$f" | tr '\n' ';')"
             fi
             [ $((n % 60)) = 0 ] && echo "$(date '+%F %T') $(awk '/^MemAvailable/{print "avail_kib="$2}' /proc/meminfo) swap=$sw load=$(cut -d' ' -f1-3 /proc/loadavg)" >> "$r/watch.txt"
