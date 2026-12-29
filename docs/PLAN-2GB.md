@@ -1298,9 +1298,9 @@ Writing p1, p2 and p3 with the default lengths: 23.7, 24.2 and 23.0 tok/s part b
 way stays.** Why llama.cpp saw a gain is not known; it measured three drafts in a row, Q4_K_M and another card. The third draft was
 not measured on its own here.
 
-## After M6: going back in a chat
+## After M6: going back in a chat, and the threads of a start
 
-The fault was found in the agentic tests ([BENCH-2GB.md](BENCH-2GB.md)).
+Both faults were found in the agentic tests ([BENCH-2GB.md](BENCH-2GB.md)).
 
 **Going back a few turns could read half of the chat again.** The engine keeps restore points, and gives up the one that costs
 least to lose: what lies before it, over its distance from the end. That distance was measured from the end of the old text while
@@ -1336,6 +1336,26 @@ prompt is read in. For one prompt of 31,300 tokens, 64 tokens written, the log-p
 | Gone back to a restore point / reached by normal turns | 62nd | 0.031, 0.30 |
 
 With `--repeatable`, where the pieces do not matter, going back and reading from 0 gave the same bits (6,700 tokens).
+
+**A start sometimes chose 10 threads instead of 19.** Each start times the thread counts with every split of the experts, and took
+the fastest of three samples. On the ML350 the system's memory compaction (`kcompactd`) can run for 14 to 20 seconds after a start.
+Meanwhile the CPU's part takes about 1.4 times as long, and it varies from sample to sample. In eight starts with 40 rounds each,
+the four slow ones were those in which the system's compaction counter moved.
+
+- The rounds now go on, up to 12, until the samples of every choice that can still be the best agree within 10%.
+- No choice is left out for a single bad sample.
+- No count is fixed. Each start compares one thread a physical core with all logical CPUs but one. `--cpu-threads N` sets it.
+
+The rule replayed on the recorded samples, beginning at 10 places in each slow start and 16 in each quiet one:
+
+| | Three rounds | Now |
+|---|---:|---:|
+| 10 threads chosen, of 40 during compaction | 3 | 0 |
+| Another split than the best, of the same 40 | 6 | 1 |
+| Either, of 64 on a quiet machine | 0 | 0 |
+
+On the card the new engine chose 19 threads and six experts in all of 12 starts. Two of them were slowed by compaction. A start
+takes 0.3 s longer, and about 1 s when it is disturbed. The old engine was right in its 12 starts too, but none of those was slowed.
 
 ## Decisions
 

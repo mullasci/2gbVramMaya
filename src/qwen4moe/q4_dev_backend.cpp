@@ -6283,14 +6283,10 @@ class dev_backend final : public q4::backend {
     // one a physical core, or all the CPU has but one: two on a core share its units, and with no CPU thread left for
     // the rest of the process and the system, everything waits for the one that is interrupted.
     std::string measure_share(int want) {
-        struct choice {
-            int    threads, m;
-            double s;
-        };
-        dev_part &          pt  = parts_[0];
-        const int           all = share_->k_il();
-        std::vector<int>    counts(1, opt_.lane_threads);
-        std::vector<choice> c;
+        dev_part &                   pt  = parts_[0];
+        const int                    all = share_->k_il();
+        std::vector<int>             counts(1, opt_.lane_threads);
+        std::vector<q4_share_choice> c;
         if (opt_.lane_threads <= 0) {
             counts[0] = std::max(1, q4::physical_core_count());
             if (const int most = (int) std::thread::hardware_concurrency() - 1; most > 0 && most != counts[0]) {
@@ -6322,27 +6318,27 @@ class dev_backend final : public q4::backend {
             ops_->sync(pt.L);
             return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         };
-        const auto faster = [](const choice & a, const choice & b) { return a.s < b.s; };
-        double     alone  = 0.0;
+        double alone = 0.0;
+        size_t best  = 0;
         try {
-            for (int round = 0; round < 3; ++round) {
-                const double limit   = 1.25 * std::min_element(c.begin(), c.end(), faster)->s;
-                int          threads = 0;
-                for (choice & o : c) {
-                    if (round > 0 && o.s > limit) {
-                        continue;  // (too far behind to be the best)
-                    }
+            int  threads = 0;
+            bool first   = true;
+            best         = q4_share_fastest(
+                c,
+                [&](const q4_share_choice & o) {
                     if (o.threads != threads) {
                         threads = o.threads;
                         share_->set_threads(threads);
                         probe(all);  // (wakes them, and the card)
                     }
-                    const double s = probe(o.m);
-                    o.s            = round == 0 ? s : std::min(o.s, s);
-                }
-                const double s = probe(0);
-                alone          = round == 0 ? s : std::min(alone, s);
-            }
+                    return probe(o.m);
+                },
+                [&] {
+                    const double s = probe(0);
+                    alone          = first ? s : std::min(alone, s);
+                    first          = false;
+                    threads        = 0;  // (they slept: woken again)
+                });
         } catch (...) {
             share_->abort();
             throw;
@@ -6353,7 +6349,7 @@ class dev_backend final : public q4::backend {
         if (const char * e = std::getenv("MAYA_Q4_GPU_RAM_EXPERTS_STATS"); e != nullptr && std::atoi(e) != 0) {
             std::string list;
             int         threads = 0;
-            for (const choice & o : c) {
+            for (const q4_share_choice & o : c) {
                 if (o.threads != threads) {
                     threads = o.threads;
                     list += "; " + std::to_string(threads) + " threads:";
@@ -6365,16 +6361,16 @@ class dev_backend final : public q4::backend {
             std::fprintf(stderr, "maya-qwen4moe: a token's MoE layers, by the experts on the CPU, in ms: 0 %.1f%s\n",
                          alone * 1e3, list.c_str());
         }
-        const choice best = *std::min_element(c.begin(), c.end(), faster);
-        const bool   none = want < 0 && alone < best.s;
-        share_->set_threads(best.threads);
+        const q4_share_choice top  = c[best];
+        const bool            none = want < 0 && alone < top.s;
+        share_->set_threads(top.threads);
         // (A prompt's experts all go to the host: it computes the inputs that want the same expert together, for which
         // the device would read it again each time.)
-        share_->set_slots(none ? 0 : best.m, none ? 0 : want < 0 ? all : best.m);
+        share_->set_slots(none ? 0 : top.m, none ? 0 : want < 0 ? all : top.m);
         char say[128];
         std::snprintf(say, sizeof(say), " (%smeasured: a token's MoE layers take %.1f ms, %.1f %s the CPU)",
-                      want < 0 ? "" : "MAYA_Q4_GPU_RAM_EXPERTS; ", (none ? alone : best.s) * 1e3,
-                      (none ? best.s : alone) * 1e3, none ? "with" : "without");
+                      want < 0 ? "" : "MAYA_Q4_GPU_RAM_EXPERTS; ", (none ? alone : top.s) * 1e3,
+                      (none ? top.s : alone) * 1e3, none ? "with" : "without");
         return say;
     }
 

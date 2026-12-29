@@ -25,6 +25,7 @@
 #include "q4_dev_lane_fast.h"
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <vector>
 
@@ -41,6 +42,19 @@ class q4_dev_moe_share_ops {
     virtual void moe_share_send(const q4_launch & l, const q4a_moe_share & a) = 0;
     virtual void moe_share_join(const q4_launch & l, const q4a_moe_share & a) = 0;
 };
+
+// A way to share a token's experts: so many threads of the host, so many experts on it, and the least time it took (s).
+struct q4_share_choice {
+    int32_t threads = 0, m = 0;
+    double  s = 0.0;
+};
+
+// Times the choices with `probe` (seconds) and gives the index of the fastest; every_round is called after each round.
+// Something else on the machine can slow the host's part for many seconds, by a factor that changes from one sample to
+// the next (the system's memory compaction after a start: 1.0 to 2). So the rounds go on until the samples of each
+// choice that can still be the best agree, and none is left out for a single bad one. A quiet machine needs three.
+size_t q4_share_fastest(std::vector<q4_share_choice> & c, const std::function<double(const q4_share_choice &)> & probe,
+                        const std::function<void()> & every_round = {});
 
 class q4_moe_share {
   public:

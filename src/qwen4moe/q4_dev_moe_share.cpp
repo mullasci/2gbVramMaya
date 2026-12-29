@@ -151,6 +151,49 @@ void q4_moe_share::set_slots(int32_t decode, int32_t prompt) {
     m_prompt_ = std::max(0, std::min(prompt, z_.k_il));
 }
 
+size_t q4_share_fastest(std::vector<q4_share_choice> & c, const std::function<double(const q4_share_choice &)> & probe,
+                        const std::function<void()> & every_round) {
+    constexpr int                    k_least = 3, k_most = 12;  // rounds
+    std::vector<std::vector<double>> took(c.size());            // each choice's samples
+    const auto                       least = [&] {
+        double s = c[0].s;
+        for (const q4_share_choice & o : c) {
+            s = std::min(s, o.s);
+        }
+        return s;
+    };
+    for (int round = 0; round < k_most; ++round) {
+        // (the first rounds have too few samples to tell a slow choice from an unlucky one)
+        const double limit  = round == 0 ? 0.0 : (round < k_least ? 2.0 : 1.25) * least();
+        bool         agreed = round >= k_least;
+        for (size_t i = 0; i < c.size() && agreed; ++i) {
+            std::vector<double> t = took[i];
+            const auto          half = t.begin() + (ptrdiff_t) (t.size() / 2);
+            std::nth_element(t.begin(), half, t.end());
+            agreed = c[i].s > limit || *half <= 1.1 * c[i].s;
+        }
+        if (agreed) {
+            break;
+        }
+        for (size_t i = 0; i < c.size(); ++i) {
+            if (round > 0 && c[i].s > limit) {
+                continue;
+            }
+            const double s = probe(c[i]);
+            took[i].push_back(s);
+            c[i].s = round == 0 ? s : std::min(c[i].s, s);
+        }
+        if (every_round) {
+            every_round();
+        }
+    }
+    size_t best = 0;
+    for (size_t i = 1; i < c.size(); ++i) {
+        best = c[i].s < c[best].s ? i : best;
+    }
+    return best;
+}
+
 void q4_moe_share::set_threads(int32_t n) {
     pool_.reset();
     pool_.reset(new q4_lane_pool(n));

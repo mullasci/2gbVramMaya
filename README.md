@@ -87,11 +87,17 @@ ANTHROPIC_DEFAULT_HAIKU_MODEL=qwen4 CLAUDE_CODE_EFFORT_LEVEL=xhigh claude
   ([why](docs/BENCH-2GB.md#d1-and-e3-claude-code)).
 - **This server has no key** and answers everybody who reaches it. It listens on the machine itself only, unless you give `--host`.
 
-### Restore points
+### CPU threads and restore points
 
-Restore points are the places in a chat that the engine can go back to without reading everything again. On such a card it
-keeps 12, of 63 MiB each, in RAM. `MAYA_Q4_SNAPSHOTS=N` in the engine's environment (`--set MAYA_Q4_SNAPSHOTS=N` above) sets
-another number, up to 64. More of them leave less RAM for the chats kept beside the one in use.
+The engine sets both by itself. Nothing needs to be changed for another CPU.
+
+- **CPU threads:** each start times two counts, one thread for each physical core and one for each logical CPU but one, together
+  with the number of experts the CPU computes. It keeps the fastest pair and says it in the log: `6 of the 8 experts of a token
+  are computed on the CPU, 19 threads`. To set the count yourself, start the engine with `--cpu-threads N`. With the command above
+  that is `--engine-arg=--cpu-threads --engine-arg=N`.
+- **Restore points** are the places in a chat that the engine can go back to without reading everything again. On such a card it
+  keeps 12, of 63 MiB each, in RAM. `MAYA_Q4_SNAPSHOTS=N` in the engine's environment (`--set MAYA_Q4_SNAPSHOTS=N` above) sets
+  another number, up to 64. More of them leave less RAM for the chats kept beside the one in use.
 
 All settings of the engine: [docs/qwen4moe/SWITCHES.md](docs/qwen4moe/SWITCHES.md). The tests:
 [bench/2gb/agentic](bench/2gb/agentic/README.md).

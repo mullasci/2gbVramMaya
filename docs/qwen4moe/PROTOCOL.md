@@ -992,7 +992,7 @@ family. Until then a config written with `--model` gets the fallback range, 4,09
 | `--kv FORMAT`, `--k FORMAT`, `--v FORMAT` | Side overrides win over the base in either order. See [formats, tails and build options](../QWEN4.md#choosing-the-gpu-cache). |
 | `--kv-streaming MODE`, `--kv-resident N` | [CUDA host backing and residency controls](../QWEN4.md#streaming-kv-on-cuda). These settings apply to every slot at startup. |
 | `--drafting auto|on|off|mtp|lookup|mtp+lookup` | section 8; `auto` without a record or draft ids is off on the CPU path |
-| `--cpu-threads <N>` | default: the physical cores; INFO `cpu_threads=` |
+| `--cpu-threads <N>` | default: the physical cores; INFO `cpu_threads=`. Where the CPU computes experts beside a small card (`MAYA_Q4_GPU_RAM_EXPERTS`), the default is measured at the start |
 | `--prefill-chunk <N>` (also `--prefill auto|<N>`, GLM's name: `auto` = 512) | prompt tokens per chunk (one PP each; STOP is looked at between chunks); default 512 |
 | `--cal-file <file>` | the calibration store (src/qwen4moe/q4_cal.h): read at start if it is there - `run` gives `--cpu-threads` and `--prefill-chunk` where they are not given, `drafting` gives `auto`'s choice - and written atomically after a measurement; a bad file is a WARNING, never a failure; tools/calibrate_qwen4moe.py fills it |
 | `--ignore-cal` | the store is neither read nor written (the flags' defaults are used) |

@@ -25,6 +25,8 @@
 //              matrix, with and without a pool, against q4c_gemv_row; nothing outside the range is written; Q6_K also
 //              with rows left over, odd addresses, and factors and inputs that are zero or not finite; what it
 //              refuses
+//   share      q4_share_fastest, the start's choice of the host's threads and of its part of the experts: with times
+//              like a GTX 1050's and 10 cores', on a quiet machine and on one that slows the host's part at random
 //   refuse     the shapes, scales and types q4_lane_check rejects, the expert id its bound rejects, and the null and
 //              negative arguments of the call
 //
@@ -35,6 +37,7 @@
 
 #include "q4_canon.h"
 #include "q4_dev_lane.h"
+#include "q4_dev_moe_share.h"
 #include "q4_exact.h"
 #include "q4_gguf.h"
 #include "q4_model.h"
@@ -848,6 +851,42 @@ Q4T_CASE(refuse) {
     l2.down          = fdown.desc();
     Q4T_CHECK(q4_lane_check(l2, 2).empty(), "a 2-D merged gate_up was refused");
     check_same("a 2-D descriptor (expert_stride 0), expert 5 ignored", l2, 5, x.data(), 64, 1, 64);
+}
+
+// The times (ms) of a token's MoE layers: the card has 8 - m of the experts, the host m, and the slower one counts.
+// More threads are faster until the card is the slower one: there the counts are equal, and only the split tells.
+Q4T_CASE(share) {
+    for (const std::vector<int32_t> counts : {std::vector<int32_t>{10, 19}, std::vector<int32_t>{22, 43}}) {
+        for (const double noise : {0.0, 0.9}) {
+            int threads = 0, split = 0, rounds = 0;
+            for (uint32_t seed = 1; seed <= 200; ++seed) {
+                std::vector<q4_share_choice> c;
+                for (int32_t n : counts) {
+                    for (int32_t m = 8; m > 0; --m) {
+                        c.push_back({n, m, 0.0});
+                    }
+                }
+                uint32_t     lcg  = seed * 2654435761u;
+                const size_t best = q4_share_fastest(
+                    c,
+                    [&](const q4_share_choice & o) {
+                        lcg              = lcg * 1664525u + 1013904223u;
+                        const double u   = (lcg >> 8) / 16777216.0;  // 0 .. 1
+                        const double cpu = (3.6 + o.m * (o.threads == counts[1] ? 1.5 : 1.95)) * (1.0 + noise * u);
+                        return 1e-3 * std::max(cpu, 13.85 + 3.55 * (6 - o.m));
+                    },
+                    [&] { ++rounds; });
+                threads += c[best].threads == counts[1];
+                split += c[best].m == 6;
+            }
+            // (chance has a part in it: three rounds alone got 179 and 125 of 200 right with the same noise)
+            Q4T_CHECK(threads >= (noise == 0.0 ? 200 : 194), "noise %.1f: the larger count was chosen %d times of 200", noise,
+                      threads);
+            Q4T_CHECK(split >= (noise == 0.0 ? 200 : 170), "noise %.1f: six experts were chosen %d times of 200", noise,
+                      split);
+            Q4T_CHECK(noise > 0.0 || rounds == 600, "a quiet machine took %d rounds for 200 choices", rounds);
+        }
+    }
 }
 
 }  // namespace
