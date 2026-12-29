@@ -76,7 +76,8 @@ checklist `serve/test_qwen4moe_contract.py` follows.
 - `MAYA_RESERVE_RESTARTED=1` is set on the one restart that follows an `INFO reserve_short=` (server.py:1224-1234).
 - The engine MUST NOT need any variable to be set. Its own knobs SHOULD be `MAYA_Q4_*` and be named on a start line
   in its log (as maya-ling's `ling env:` line, serve/test_ling_contract.py:147). qwen4moe's are the restore points'
-  (7.2): `MAYA_Q4_SNAPSHOTS` (how many are kept, 0..64, default 8), `MAYA_Q4_SNAPSHOT_MIB` (the MiB they may hold
+  (7.2): `MAYA_Q4_SNAPSHOTS` (how many are kept, 0..64, default 8, and 12 on a GPU whose
+  KV pages lie in RAM, where a point does too), `MAYA_Q4_SNAPSHOT_MIB` (the MiB they may hold
   together, default what one sequence holds at the full context; 0 keeps none) and `MAYA_Q4_SNAPSHOT_EVERY` (one
   every N tokens of a long prompt too, default 4096, and 524288, next to never, on a GPU whose KV pages lie in VRAM,
   where a point does too; 0: only the one at its end), all three on the start line
@@ -746,11 +747,13 @@ size whatever p, on every backend; restoring it cuts the K/V, the indexer keys a
   conversation (7.3) that goes further. That gives pattern 1 `len - 1`, pattern 2 `len(follow) - 1`, pattern 3 the
   last written-token point (or the prompt's `len - 1`), pattern 4 the last turn point; a prompt that shares nothing
   reads from 0 with `reused = 0`;
-- they are bounded twice: at most `MAYA_Q4_SNAPSHOTS` / `--prompt-cache` (8) and at most `MAYA_Q4_SNAPSHOT_MIB` MiB
-  together. The budget counts its peak: room is made BEFORE a point is taken (the backend says what a point at a
+- they are bounded twice: at most `MAYA_Q4_SNAPSHOTS` / `--prompt-cache` (8, or 12: 1.2) and at most
+  `MAYA_Q4_SNAPSHOT_MIB` MiB together. The budget counts its peak: room is made BEFORE a point is taken
+  (the backend says what a point at a
   given length will hold), so neither limit is passed at any moment, not even while a prompt is read. Given up first
   is the one that costs least to lose: what lies between it and the point before it, which a prompt that parts behind
-  it reads again, over its distance from the end, as most prompts part near that. So the points lie close together
+  it reads again, over its distance from the end of the prompt being read, as most prompts part near that.
+  So the points lie close together
   near the end and ever further apart before it. The prompt's `len - 1` and last-turn points go after the others, a
   root point last; a point larger than the whole budget is
   not taken, and 0 keeps none (a prompt is then reused from the live state only). The budget's default is what one

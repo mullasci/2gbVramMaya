@@ -180,6 +180,7 @@ struct convo::impl {
     uint64_t             tick      = 0;
     bool                 pinned    = false;
     int64_t              written_n = 0;
+    int64_t              asked     = 0;   // the length of the prompt being answered
     std::vector<int64_t> plan_roots;  // the root points planned for the read in flight
     std::vector<int64_t> plan_prot;   // its len - 1 and last-turn points
 
@@ -245,13 +246,15 @@ struct convo::impl {
 
     // What losing a point costs: a prompt that parts behind it reads again what lies between it and the point before.
     // That counts the less, the further the point is from the end, as most prompts part near it. So the points left lie
-    // close together near the end and ever further apart towards the beginning.
+    // close together near the end and ever further apart towards the beginning. The end is that of the prompt room is
+    // made for, not the live sequence's: next to that lie the last prompt's points, which would outweigh all others.
     double loss(const point & p) const {
         int64_t before = 0;
         for (const point & q : pts) {
             before = q.pos < p.pos ? std::max(before, q.pos) : before;
         }
-        return (double) (p.pos - before) / (double) ((int64_t) live.size() - p.pos + 1);
+        const int64_t end = std::max(asked, (int64_t) live.size());
+        return (double) (p.pos - before) / (double) (end - p.pos + 1);
     }
 
     // gives up the point that costs least to lose: the current prompt's len - 1 and last-turn points only when no other
@@ -558,6 +561,7 @@ struct convo::impl {
             p.prot = false;  // (the last prompt's; plan() marks this one's)
         }
         const int64_t n = (int64_t) ids.size();
+        asked           = n;
 
         int64_t at_live = -1;
         int64_t r_live  = cold ? 0 : reach(live, live_positions(), ids, &at_live);

@@ -1608,8 +1608,9 @@ int run(int argc, char ** argv) {
     }
 
     // the knobs (MAYA_Q4_SNAPSHOT_MIB's default is the backend's: one sequence at the full context)
-    const int     snaps_env = (int) env_i64("MAYA_Q4_SNAPSHOTS", 0, 64, 8);
-    const int     snaps     = a.prompt_cache >= 0 ? a.prompt_cache : snaps_env;  // (--prompt-cache wins)
+    bool          snaps_given = false;
+    const int     snaps_env = (int) env_i64("MAYA_Q4_SNAPSHOTS", 0, 64, 8, &snaps_given);
+    int           snaps     = a.prompt_cache >= 0 ? a.prompt_cache : snaps_env;  // (--prompt-cache wins)
     const int64_t written   = env_i64("MAYA_Q4_SNAPSHOT_WRITTEN", 0, INT32_MAX, 1024);
     const bool    no_reuse  = env_i64("MAYA_Q4_NO_REUSE", 0, 1, 0) == 1;
     bool          keep_given = false;
@@ -1977,7 +1978,11 @@ int run(int argc, char ** argv) {
     const uint64_t one_seq = bm.state_per_seq + (uint64_t) ctx * bm.kv_per_input;
     const int64_t  mib     = mib_given ? mib_env : std::max<int64_t>(1, (int64_t) ((one_seq + (1u << 20) - 1) >> 20));
     // (a point costs a GPU its memory, and next to it reading a few thousand tokens again is nothing; a card so small
-    // that the KV pages lie in RAM has its points there, and reads as slowly as a CPU)
+    // that the KV pages lie in RAM has its points there, and reads as slowly as a CPU. A prompt plans up to five of
+    // them near its end: with twelve in all, the turns before it keep more than a few)
+    if (!snaps_given && a.prompt_cache < 0 && be->parks()) {
+        snaps = 12;
+    }
     const int      every   = every_given ? every_env : bi.name == "cpu" || be->parks() ? 4096 : 524288;
     say(strf("maya-qwen4moe: env MAYA_Q4_SNAPSHOTS=%d MAYA_Q4_SNAPSHOT_MIB=%lld%s MAYA_Q4_SNAPSHOT_EVERY=%d (restore "
              "points: at most %d, holding at most %lld MiB together, those given up first that cost least to lose; "

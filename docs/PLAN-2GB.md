@@ -1298,6 +1298,45 @@ Writing p1, p2 and p3 with the default lengths: 23.7, 24.2 and 23.0 tok/s part b
 way stays.** Why llama.cpp saw a gain is not known; it measured three drafts in a row, Q4_K_M and another card. The third draft was
 not measured on its own here.
 
+## After M6: going back in a chat
+
+The fault was found in the agentic tests ([BENCH-2GB.md](BENCH-2GB.md)).
+
+**Going back a few turns could read half of the chat again.** The engine keeps restore points, and gives up the one that costs
+least to lose: what lies before it, over its distance from the end. That distance was measured from the end of the old text while
+room was made for the new prompt. The last turn's points lie right there, so they seemed worth more than all older ones. Each
+prompt plans four or five points near its end, so after 20 turns all of them but the system prompt's lay in the last 5,000 tokens.
+
+- The distance now counts from the end of the prompt that is about to be read.
+- A card whose KV pages lie in RAM keeps 12 points instead of 8. Each takes 63 MiB of RAM there. More would leave less room for
+  the chats set aside. `MAYA_Q4_SNAPSHOTS` sets another number.
+
+A replay of the rule gives the place where the engine really went on in all four chats that were recorded. For nine chats of the
+three-hour test it says, for going 1 to 8 turns back:
+
+| | 8 points, before | 8 points | 12 points | 16 points |
+|---|---:|---:|---:|---:|
+| Tokens to read again, mean | 11,736 | 4,937 | 1,912 | 1,110 |
+
+On the card, B1 with the prompts of its bad round:
+
+| | Before | Now |
+|---|---:|---:|
+| "Five turns back": tokens read | 28,660 | 2,511 |
+| First word after | 257.5 s | 27.2 s |
+| The waits of turns 2 to 20 together | 367.7 s | 367.6 s |
+
+**Going back does not make an answer worse, but its words may differ.** In the default mode the rounding depends on the pieces a
+prompt is read in. For one prompt of 31,300 tokens, 64 tokens written, the log-probabilities up to the first different token:
+
+| | First different token | Difference, mean and most |
+|---|---:|---:|
+| Read from 0 / reached by normal turns: no restore point in either | 5th | 0.128, 0.22 |
+| Gone back to a restore point / read from 0 | 5th | 0.114, 0.23 |
+| Gone back to a restore point / reached by normal turns | 62nd | 0.031, 0.30 |
+
+With `--repeatable`, where the pieces do not matter, going back and reading from 0 gave the same bits (6,700 tokens).
+
 ## Decisions
 
 | Question | Decision (22 December 2026) |

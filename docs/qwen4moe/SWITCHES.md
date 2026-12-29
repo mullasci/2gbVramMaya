@@ -73,7 +73,7 @@ Described with the protocol they belong to: [PROTOCOL.md](PROTOCOL.md), 1.2 and 
 
 | Switch | Default | What it does |
 |---|---|---|
-| `MAYA_Q4_SNAPSHOTS` | `8` (0..64) | Restore points kept (`--prompt-cache N` wins) |
+| `MAYA_Q4_SNAPSHOTS` | `8` (0..64); on a GPU with its KV pages in RAM `12` | Restore points kept (`--prompt-cache N` wins) |
 | `MAYA_Q4_SNAPSHOT_MIB` | what one sequence holds at the full context | The MiB they may hold together; `0` keeps none |
 | `MAYA_Q4_SNAPSHOT_EVERY` | `4096`; on a GPU with its KV pages in VRAM `524288` | Also at multiples of N tokens of a long prompt, close together at its end and further apart before; `0`: only at its end |
 | `MAYA_Q4_SNAPSHOT_WRITTEN` | `1024` | One every N written tokens; `0`: none |

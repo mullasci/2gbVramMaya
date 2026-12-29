@@ -349,11 +349,12 @@ One of ten is low, 0.013. The 500 seeds of its drafted side were run again witho
 
 9,537 of 10,227 drafts were kept. RAM grew up to the fourth chat and then stayed level.
 
-**Found on the way, not mended yet**
-- **Going back may read far too much.** In B1's third round "five turns back" read 28,907 tokens and took 261 s, with drafting
+**Found on the way**
+- **Going back could read far too much.** In B1's third round "five turns back" read 28,907 tokens and took 261 s, with drafting
   and without. In the other rounds it read 3,764 and 5,705, and took 40 and 56 s. The restore points near that place were gone.
+  With the third round's prompts it now reads 2,511 tokens and takes 27 s ([PLAN-2GB.md](PLAN-2GB.md#after-m6-going-back-in-a-chat)).
 - **The start does not always choose the same number of threads:** in a few of 24 starts 10 instead of 19, which is about 10%
-  slower.
+  slower. Not mended yet.
 
 ## What is left
 
@@ -362,6 +363,6 @@ One of ten is low, 0.013. The 500 seeds of its drafted side were run again witho
 - **The drafter's reading of prompts:** mended on 28 December 2026
   ([PLAN-2GB.md](PLAN-2GB.md#m6s-fourth-results-reading-with-the-drafter)). It costs 0.5% now instead of 7.3%, on a prompt of 7,623
   tokens. The tables above are from before, so their waits with drafting are too long.
-- **The two faults above.**
+- **The threads of a start,** above.
 - **The short end of a prompt.** Its last tokens are read in two steps of their own, so that the next request can go on from there.
   That takes about 0.2 s in every request, whatever its length.

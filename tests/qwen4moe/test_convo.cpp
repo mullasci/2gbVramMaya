@@ -344,6 +344,50 @@ void test_spread() {
     CHECKF(c.reused == 192, "the second session goes on from %lld", (long long) c.reused);
 }
 
+// An agent's chat with the lengths of a measured one (docs/BENCH-2GB.md, B1): each prompt plans four or five points
+// within a few hundred inputs of its end. They must not push out those of the turns before: a prompt that went five
+// turns back once read 28,907 inputs again, all of it from the end of the system prompt on.
+void test_agent_turns() {
+    constexpr int64_t ROOT  = 25254;
+    const int64_t     len[] = {26614, 28191, 31123, 33764, 35235, 36438, 39298, 42211, 44238, 46629,
+                               47811, 48942, 50924, 52139, 54145, 57275, 59330, 61378, 64364, 65558};
+    const size_t      turns = sizeof(len) / sizeof(len[0]);
+    for (const int points : {8, 12}) {
+        fake_backend::options bo;
+        bo.n_vocab = V;
+        bo.n_ctx   = 131072;
+        fake_backend      be(bo);
+        q4::convo_options o;
+        o.points_max = points;
+        o.every      = 4096;
+        o.turn_id    = TURN;
+        q4::convo          cv(be, o, quiet());
+        std::vector<ids_t> sent;
+        ids_t              p    = cat({TURN}, run_of(400, (size_t) ROOT - 1));
+        const auto         turn = [&](int64_t n, uint64_t k) {  // n inputs, the answer's turn begins 3 before the end
+            p = cat(cat(cat(p, {TURN}), run_of(410 + k, (size_t) (n - (int64_t) p.size()) - 4)), {TURN, 11, 12});
+            q4::convo_marks mk;
+            mk.shared = ROOT;
+            mk.tail   = n - 512;
+            return ask(be, cv, p, 60, mk);
+        };
+        for (size_t k = 0; k < turns; ++k) {
+            const answer a = turn(len[k], k);
+            CHECKF((int64_t) p.size() == len[k] && (k == 0 || a.reused == len[k - 1] + 59), "turn %d: %lld reused",
+                   (int) k + 1, (long long) a.reused);
+            CHECK(cv.point_positions().size() <= (size_t) points);
+            sent.push_back(p);
+            p = cat(p, a.T);
+        }
+        const ids_t & old = sent[turns - 6];  // (five turns back)
+        const int64_t at  = (int64_t) old.size() - 8;
+        p                 = head(old, (size_t) at);
+        const answer b    = turn(at + 24, 99);
+        CHECKF(at - b.reused <= (points == 8 ? 12000 : 4096), "%d points, five turns back: %lld inputs to read again",
+               points, (long long) (at - b.reused));
+    }
+}
+
 // --- kept conversations --------------------------------------------------------------------------------------------
 
 q4::convo_options keep_opts() {
@@ -1089,7 +1133,8 @@ int main() {
         void (*fn)();
     };
     const part parts[] = {
-        {"kinds", test_kinds},   {"budget peak", test_budget_peak}, {"spread", test_spread}, {"kept", test_kept},
+        {"kinds", test_kinds},   {"budget peak", test_budget_peak}, {"spread", test_spread},
+        {"agent turns", test_agent_turns}, {"kept", test_kept},
         {"beginning", test_beginning}, {"parting", test_parting}, {"pause keep", test_pause_keep},
         {"long answer", test_long_answer}, {"file", test_file}, {"cold", test_cold},
         {"in place:", [] { q4test::g_fake_parks = true; }},  // from here on the fake backend sets sequences aside
