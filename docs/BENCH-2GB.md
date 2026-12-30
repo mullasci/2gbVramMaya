@@ -30,7 +30,8 @@ beside Maya's here, each with its date, because both engines still change. In A3
 - **Since 28 December reading costs next to nothing more with drafting**
   ([once more](#the-same-tests-once-more-with-the-cheaper-reading)).
 - **A larger file, UD-Q2_K_XL, runs too, and its answers are better.** It writes and reads more slowly, and drafting does not fit
-  beside it yet ([29 December](#a-larger-file-ud-q2_k_xl)).
+  beside it ([29 December](#a-larger-file-ud-q2_k_xl)). With some of its matrices made smaller at load drafting fits, and it is
+  about as fast as UD-IQ2_XS ([30 December](#the-larger-file-with-smaller-matrices)).
 - **The tests found seven weak spots** in Maya's engine and server. All are mended ([below](#what-the-tests-changed)).
 - **Two of the 85 modules of the server's own tests fail on this machine.** They fail in the original code too
   ([D2](#d2-the-servers-own-tests)).
@@ -444,6 +445,40 @@ The prompts of A2, B1, B2 and F1 are made of the project's files, which have cha
 - A1 at 131,072 tokens: the server starts in 9.5 s. The most seen in A2: 1,932 MiB of the card, 28.2 GB of RAM.
 - B1 ran once. Three of its turns wrote at 15 tok/s, the others at 17, so its sum may be a little high.
 - An engine that has just started writes its first 128 tokens at 15.7 tok/s.
+
+### The larger file with smaller matrices
+
+30 December 2026, `MAYA_Q4_GPU_DENSE_Q6=1`: some of the file's Q8_0 matrices become Q6_K at load, 210 bytes for 272
+([SWITCHES.md](qwen4moe/SWITCHES.md)). It is off by default. A context of 131,072 tokens. **Drafting now fits, and prompts are read
+in steps of 128 tokens instead of 64.** "As it is" and UD-IQ2_XS are the numbers of the section above.
+
+| | UD-Q2_K_XL as it is | with the setting | UD-IQ2_XS |
+|---|---:|---:|---:|
+| Drafting | does not fit | yes | yes |
+| KL to UD-Q4_K_M, mean; 99th percentile | 0.051; 0.50 | 0.053; 0.54 | 0.087; 0.84 |
+| Same likeliest token as UD-Q4_K_M | 92.5% | 92.5% | 91.0% |
+| Writing p1 to p3, a warm server, tok/s | 18.4 to 19.0 | **22.5 to 24.2** | 22.8 to 24.4 |
+| A2, 32,847 tokens: the first word after, s | 297.7 / 296.8 | 268.2 / 268.3 | 265.9 |
+| A2, 65,616 tokens: the same | 647.9 / 646.5 | 569.9 / 569.9 | 565.6 |
+| A2, 122,960 tokens: the same | 1,389.3 / 1,388.0 | **1,179.2 / 1,179.6** | 1,171.5 |
+| A2, writing after 122,960 tokens, tok/s | 15.5 / 15.4 | 18.2 / 19.0 | 20.2 |
+| B1, the first turn's wait, s | 236.7 | 215.7 / 220.6 | 211.9 to 212.1 |
+| B1, the other 19 waits together, s | 430 | 377 / 369 | 361 to 368 |
+| E1, the quality gate | 22 of 22 | 22 of 22 | 21 of 22 |
+| D1, ten trivial edits, three times | 30 of 30, median 29.4 s | 30 of 30, median 27.0 s | 30 of 30, median 26.9 s |
+| E3, ten small coding tasks, three times | 30 of 30, median 113.8 s | 28 of 30, median 159.1 s | 28 of 30, median 137.3 s |
+
+- **Most of the better answers stay:** the KL rises by 0.002, and UD-IQ2_XS is 0.034 further away. One run in steps of 64 and one
+  in steps of 128 gave the same KL.
+- **E3 is the one worse result.** In one failure the code was wrong, though the model said it had checked it by hand. In the other
+  the code was right, but the model had written the test file again without its last line break, which is not allowed. Two of 30
+  could be chance; a small loss cannot be ruled out.
+- **E3 took longer because the answers were longer,** by 31%. It wrote faster, 16.7 tokens a second over the whole test against
+  14.1. How much is written differs much between runs: UD-IQ2_XS wrote 2,537 to 3,027 tokens a task in three sets, this file 2,034
+  as it is and 2,660 with the setting.
+- **Without drafting** the setting gives 19.9 tok/s.
+- The password of A2 was found in 10 of 10 prompts, and no request failed. The most seen: 1,972 MiB of the card, 28.5 GB of RAM.
+- The server starts in 13.3 s with the setting, instead of 9.5 s.
 
 ## What is left
 

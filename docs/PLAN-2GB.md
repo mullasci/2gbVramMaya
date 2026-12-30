@@ -197,7 +197,7 @@ The pull requests, in order (each also lands on `planner-2gb`):
 | 5 | GEMVs with 8-byte loads, automatic on Pascal: the exact one of Q6_K, the decode one of Q8_0 | M2 | unchanged; speed only |
 | 6 | A small-card profile: the settings chosen on a card where the model does not fit today | M2 | unchanged |
 | 7 | GGUF experts of a small card shared by the card and the CPU: an AVX2 lane in the arithmetic of the card's fast passes | M2 | unchanged (only the small card's start uses it; the same bits) |
-| 8 | Dense matrices requantized at load, opt-in (`MAYA_*`, off by default) | M3 | unchanged unless set |
+| 8 | Dense matrices requantized at load, opt-in (`MAYA_Q4_GPU_DENSE_Q6`, off by default) | M3 | unchanged unless set |
 | 9 | Pascal decode products and CPU-lane AVX2 kernels | M4 | unchanged bits under `--repeatable`; speed only |
 | 10 | Pascal: products of prompt steps that read the weights eight bytes at a time, the mixer for them, and the attention with a work-group for each token | M5 | the same bits; speed only. Except for a prompt's last step of 9 to 15 tokens, which now takes the attention kernel of the longer ones (last bits) |
 | 11 | Prompts of a small card: experts on the CPU for several tokens at once, two steps at once, the KV pages copied in blocks, steps of 128 or 64 | M5 | unchanged (only the small card's start uses it) |
@@ -207,7 +207,7 @@ The pull requests, in order (each also lands on `planner-2gb`):
 
 ## Milestones
 
-**Status:** M0 complete; M1 implemented and tested, one criterion open (23 December 2026); M2 complete (24 December 2026): 19.3 to 19.5 tok/s on p1 to p3 after eight fixes, against 19.0; M5 (25 December 2026): the prompts of 32K, 64K and 120K tokens read, the password found every time, in single runs, and in three runs each in stage A; A (26 December 2026): every test run, results in [BENCH-2GB.md](BENCH-2GB.md); M6 (27 December 2026): drafting works on the card, 23.0 to 24.3 tok/s against 20.3 to 20.4 without, the text the same; M3 not started, its first file starts without it ([what is left of M3](#what-is-left-of-m3)); M4 not started.
+**Status:** M0 complete; M1 implemented and tested, one criterion open (23 December 2026); M2 complete (24 December 2026): 19.3 to 19.5 tok/s on p1 to p3 after eight fixes, against 19.0; M5 (25 December 2026): the prompts of 32K, 64K and 120K tokens read, the password found every time, in single runs, and in three runs each in stage A; A (26 December 2026): every test run, results in [BENCH-2GB.md](BENCH-2GB.md); M6 (27 December 2026): drafting works on the card, 23.0 to 24.3 tok/s against 20.3 to 20.4 without, the text the same; M3 (30 December 2026) in a smaller form: with some matrices made smaller at load UD-Q2_K_XL drafts, 22.5 to 24.2 tok/s against 18.4 to 19.0 ([M3's results](#m3s-results-smaller-matrices-at-load)), UD-Q3_K_XL still does not fit; M4 not started.
 
 The same shape as 2gbVramStrata's. "Done when" uses its measured numbers as **reference points**, not as predictions
 for Maya. Every measurement is on the ML350, under the same rules as `BENCH-2GB.md`: clocks set, 3 runs, warm page
@@ -1376,6 +1376,30 @@ the 96 MiB would keep some of the head's rows on the card, as now.
   19.0 (an estimate).
 - **The check:** requantizing makes the dense matrices coarser. The KL to UD-Q4_K_M has to stay clearly below UD-IQ2_XS's 0.087;
   it is 0.051 now.
+
+## M3's results: smaller matrices at load
+
+30 December 2026. `MAYA_Q4_GPU_DENSE_Q6=1` turns seven kinds of the trunk's Q8_0 matrices into Q6_K while they are uploaded:
+`attn_q`, `attn_k`, `attn_v`, `attn_output`, `ssm_out`, `hc_attn_up` and `hc_ffn_up`. UD-IQ2_XS has the same type there. It is off
+by default, and the file stays as it is. All numbers: [BENCH-2GB.md](BENCH-2GB.md#the-larger-file-with-smaller-matrices).
+
+| UD-Q2_K_XL, 131,072 positions | As it is | With the setting |
+|---|---:|---:|
+| Drafting | does not fit | fits |
+| Prompt steps, tokens | 64 | 128 |
+| KL to UD-Q4_K_M | 0.0511 | 0.0535 |
+| Writing p1 to p3, tok/s | 18.4 to 19.0 | 22.5 to 24.2 |
+| 122,960 tokens, the first word after, s | 1,389 | 1,179 |
+
+- **The checks passed:** the KL stays clearly below UD-IQ2_XS's 0.087, and the quality gate gives 22 of 22. In E3 28 of 30 tasks
+  passed instead of 30, which could be chance.
+- **Q6_K instead of the planned Q5_K:** it was enough. The fit is written for this, and the list of types the engine can quantize
+  to is unchanged.
+- **With the setting off nothing changes:** the old and the new engine write the same texts with UD-IQ2_XS and UD-Q2_K_XL.
+- **Tested** on the CPU, on the emulated card and on the GTX 1050. Of 13 mistakes planted in the code the tests found 11. They do
+  not see the setting missing in the planning of the automatic prompt steps or of a split over several cards. There the plan would
+  only count too much memory.
+- **Open:** UD-Q3_K_XL is 356 MiB short, which this does not bring.
 
 ## Decisions
 
