@@ -207,7 +207,7 @@ The pull requests, in order (each also lands on `planner-2gb`):
 
 ## Milestones
 
-**Status:** M0 complete; M1 implemented and tested, one criterion open (23 December 2026); M2 complete (24 December 2026): 19.3 to 19.5 tok/s on p1 to p3 after eight fixes, against 19.0; M5 (25 December 2026): the prompts of 32K, 64K and 120K tokens read, the password found every time, in single runs, and in three runs each in stage A; A (26 December 2026): every test run, results in [BENCH-2GB.md](BENCH-2GB.md); M6 (27 December 2026): drafting works on the card, 23.0 to 24.3 tok/s against 20.3 to 20.4 without, the text the same; M3 and M4 not started.
+**Status:** M0 complete; M1 implemented and tested, one criterion open (23 December 2026); M2 complete (24 December 2026): 19.3 to 19.5 tok/s on p1 to p3 after eight fixes, against 19.0; M5 (25 December 2026): the prompts of 32K, 64K and 120K tokens read, the password found every time, in single runs, and in three runs each in stage A; A (26 December 2026): every test run, results in [BENCH-2GB.md](BENCH-2GB.md); M6 (27 December 2026): drafting works on the card, 23.0 to 24.3 tok/s against 20.3 to 20.4 without, the text the same; M3 not started, its first file starts without it ([what is left of M3](#what-is-left-of-m3)); M4 not started.
 
 The same shape as 2gbVramStrata's. "Done when" uses its measured numbers as **reference points**, not as predictions
 for Maya. Every measurement is on the ML350, under the same rules as `BENCH-2GB.md`: clocks set, 3 runs, warm page
@@ -1356,6 +1356,26 @@ The rule replayed on the recorded samples, beginning at 10 places in each slow s
 
 On the card the new engine chose 19 threads and six experts in all of 12 starts. Two of them were slowed by compaction. A start
 takes 0.3 s longer, and about 1 s when it is disturbed. The old engine was right in its 12 starts too, but none of those was slowed.
+
+## What is left of M3
+
+30 December 2026. M3 was planned because UD-Q2_K_XL missed the card by 16 MiB at 4,096 positions. Since M1 it starts there, and now
+with 131,072 too. Only the context has to be asked for. It is better than UD-IQ2_XS and slower
+([BENCH-2GB.md](BENCH-2GB.md#a-larger-file-ud-q2_k_xl)).
+
+| What M3 could still bring | To save on the card |
+|---|---:|
+| UD-Q2_K_XL with drafting, 131,072 positions | 96 MiB |
+| UD-Q2_K_XL with prompt steps of 128 instead of 64, 16,384 positions, no drafting | 83 MiB |
+| UD-Q3_K_XL, 4,096 positions, no drafting | 356 MiB |
+
+These are the engine's own planned figures, with the whole output head on the CPU. The first two add up in part. A little more than
+the 96 MiB would keep some of the head's rows on the card, as now.
+
+- **First: drafting with UD-Q2_K_XL.** Drafting gave UD-IQ2_XS 12 to 19%. The same gain would make about 21 to 22 tok/s of 18.4 to
+  19.0 (an estimate).
+- **The check:** requantizing makes the dense matrices coarser. The KL to UD-Q4_K_M has to stay clearly below UD-IQ2_XS's 0.087;
+  it is 0.051 now.
 
 ## Decisions
 

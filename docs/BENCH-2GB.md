@@ -29,6 +29,8 @@ beside Maya's here, each with its date, because both engines still change. In A3
   answers are long and loses a little where there is much to read ([the same tests with drafting](#the-same-tests-with-drafting)).
 - **Since 28 December reading costs next to nothing more with drafting**
   ([once more](#the-same-tests-once-more-with-the-cheaper-reading)).
+- **A larger file, UD-Q2_K_XL, runs too, and its answers are better.** It writes and reads more slowly, and drafting does not fit
+  beside it yet ([29 December](#a-larger-file-ud-q2_k_xl)).
 - **The tests found seven weak spots** in Maya's engine and server. All are mended ([below](#what-the-tests-changed)).
 - **Two of the 85 modules of the server's own tests fail on this machine.** They fail in the original code too
   ([D2](#d2-the-servers-own-tests)).
@@ -394,6 +396,54 @@ The prompts of A2, B1, B2 and F1 are made of the project's files, which have cha
 - **Drafting is not the reason.** On 27 December 7 of 30 E3 tasks with drafting used up their turns, and none of 30 without. So 30
   recorded requests of Claude Code were asked again with fixed seeds, without drafting and with it: the same text in 30 of 30,
   4,436 tokens, 2,258 drafts offered.
+
+## A larger file: UD-Q2_K_XL
+
+29 and 30 December 2026, engine of `5fa561f7`, no engine code changed. All tables above are of UD-IQ2_XS.
+
+**What starts.** Each file was tried with contexts of 4,096, 32,768 and 131,072 tokens:
+
+| Model file | Starts | With drafting | Short by, with the whole output head on the CPU |
+|---|---|---|---:|
+| UD-IQ2_XS | at all three | yes | |
+| UD-Q2_K_XL | at all three | no | with drafting, 131,072 tokens: 96 MiB |
+| UD-Q3_K_XL | at none | not tried | 4,096 tokens: 356 MiB |
+| UD-Q4_K_M | at none | not tried | 4,096 tokens: 473 MiB |
+
+**Its answers are better.** UD-IQ2_XS had drafting in the gate, D1 and E3, which does not change its texts.
+
+| | UD-IQ2_XS | UD-Q2_K_XL |
+|---|---:|---:|
+| KL to UD-Q4_K_M, mean; 99th percentile | 0.087; 0.84 | **0.051; 0.50** |
+| Same likeliest token as UD-Q4_K_M | 91.0% | **92.5%** |
+| E1, the quality gate | 21 of 22 | **22 of 22** |
+| D1, ten trivial edits, three times | 30 of 30, median 26.9 s | 30 of 30, median 29.4 s |
+| E3, ten small coding tasks, three times | 28 of 30, median 137.3 s | **30 of 30, median 113.8 s** |
+
+- **The KL is the firm part.** It is over the last 8,191 positions of E2's 16,384 tokens of code. UD-Q4_K_M ran on Maya's CPU
+  backend, both others on the card in prompt steps of 64. One run each.
+- **The counts alone could be chance:** two tasks and one prompt.
+- **E3 took no longer,** as the answers were about 20% shorter.
+
+**It is slower.** Without drafting, but for the column that says so:
+
+| | UD-IQ2_XS | UD-IQ2_XS, drafting | UD-Q2_K_XL |
+|---|---:|---:|---:|
+| Writing p1 to p3, a warm server, tok/s | 20.5 to 20.7 | 22.8 to 24.4 | 18.4 to 19.0 |
+| Reading 16,000 tokens, tok/s | 130 | | 121 |
+| A2, 32,847 tokens: the first word after, s | | 265.9 | 297.7 / 296.8 |
+| A2, 65,616 tokens: the same | | 565.6 | 647.9 / 646.5 |
+| A2, 122,960 tokens: the same | | 1,171.5 | 1,389.3 / 1,388.0 |
+| A2, writing after 122,960 tokens, tok/s | | 20.2 | 15.5 / 15.4 |
+| B1, the first turn's wait, s | | 211.9 to 212.1 | 236.7 |
+| B1, the other 19 waits together, s | | 361 to 368 | 430 |
+
+- **The password of A2 was found in 10 of 10 prompts,** 4,176 to 122,960 tokens. No request failed.
+- **Reading falls behind as the prompt grows:** 7% slower at 16,000 tokens, 16% at 122,960. This file leaves room for prompt steps
+  of 64 tokens only, not 128.
+- A1 at 131,072 tokens: the server starts in 9.5 s. The most seen in A2: 1,932 MiB of the card, 28.2 GB of RAM.
+- B1 ran once. Three of its turns wrote at 15 tok/s, the others at 17, so its sum may be a little high.
+- An engine that has just started writes its first 128 tokens at 15.7 tok/s.
 
 ## What is left
 
