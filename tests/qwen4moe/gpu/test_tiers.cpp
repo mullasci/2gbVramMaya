@@ -101,7 +101,8 @@ int g_fail = 0;
 
 const char * const k_env[] = {"MAYA_Q4_GPU_VRAM_MIB", "MAYA_Q4_GPU_EXPERTS_VRAM", "MAYA_Q4_GPU_EXPERTS_RAM",
                               "MAYA_Q4_GPU_KV_RAM", "MAYA_Q4_EXPERT_PROFILE", "MAYA_Q4_EXPERT_PROFILE_OUT",
-                              "MAYA_Q4_GPU_EXPERT_TABLES", "MAYA_Q4_GPU_HEAD_HOST", "MAYA_Q4_GPU_RAM_BLOCKS"};
+                              "MAYA_Q4_GPU_EXPERT_TABLES", "MAYA_Q4_GPU_HEAD_HOST", "MAYA_Q4_GPU_RAM_BLOCKS",
+                              "MAYA_Q4_GPU_DENSE_Q6"};
 
 void env_clear() {
     for (const char * e : k_env) {
@@ -674,6 +675,82 @@ int window_main(int argc, char ** argv) {
     return rep.fails ? 1 : 0;
 }
 
+// ---- Q8_0 matrices as Q6_K (MAYA_Q4_GPU_DENSE_Q6, q4w_options::dense_q6): which ones, what the card then holds, and a
+// backend with the setting: other rows than without it, but near them; the same with 0 and under --repeatable.
+void test_dense_q6(const std::string & name) {
+    std::unique_ptr<q4::model>  m = q4::model::load("bench/qwen4moe/" + name + ".gguf");
+    q4::gpu_backend_options     go;
+    std::unique_ptr<q4_dev_ops> ops = q4::make_gpu_dev_ops(go);
+    q4w_options                 wo;
+    wo.embd          = 0;
+    const q4w_plan p0 = q4w_make_plan(*m, wo);
+    wo.dense_q6       = true;
+    q4w_plan p        = q4w_make_plan(*m, wo);
+    q4w_upload(*ops, p);
+    uint64_t saved = 0;
+    int      n_q6 = 0, bad = 0;
+    for (const q4w_tensor & t : p.tensors) {
+        if (t.kind != q4w_kind::raw || t.experts || t.dptr == nullptr) {
+            continue;
+        }
+        const std::string & n    = t.t->name;
+        const bool          pick = t.t->type == q4::T_Q8_0 && t.t->ne[0] % 256 == 0 &&
+                          (n.find(".attn_q.") != std::string::npos || n.find(".attn_k.") != std::string::npos ||
+                           n.find(".attn_v.") != std::string::npos || n.find(".attn_output.") != std::string::npos ||
+                           n.find(".ssm_out.") != std::string::npos || n.find("hc_attn_up.") != std::string::npos ||
+                           n.find("hc_ffn_up.") != std::string::npos);
+        CHECK(t.dense_q6 == pick, "%s, %s: as Q6_K %d", name.c_str(), n.c_str(), (int) t.dense_q6);
+        const int64_t        k = t.t->ne[0], rows = t.t->nrows();
+        const uint64_t       rb = q4::row_bytes(t.dense_q6 ? (uint32_t) q4::T_Q6_K : t.t->type, k);
+        std::vector<float>   f((size_t) k);
+        std::vector<uint8_t> want((size_t) rb);
+        for (int64_t r = 0; r < rows && t.bytes == (uint64_t) rows * rb; ++r) {
+            const uint8_t * src = t.t->data + (uint64_t) r * q4::row_bytes(t.t->type, k);
+            if (t.dense_q6) {
+                q4::dequantize_row(t.t->type, src, f.data(), k);
+                q4::quantize_row_q6_K_fit(f.data(), want.data(), k);
+            } else {
+                std::memcpy(want.data(), src, (size_t) rb);
+            }
+            bad += std::memcmp(want.data(), t.dptr + (uint64_t) r * rb, (size_t) rb) != 0;
+        }
+        CHECK(t.bytes == (uint64_t) rows * rb, "%s: %llu bytes", n.c_str(), (unsigned long long) t.bytes);
+        n_q6 += t.dense_q6;
+        saved += t.dense_q6 ? (uint64_t) t.t->nelements() / 256 * 62 : 0;
+    }
+    CHECK(n_q6 > 0 && bad == 0, "%s: %d matrices as Q6_K, %d rows on the card are not as expected", name.c_str(),
+          n_q6, bad);
+    CHECK(p0.dev_bytes[0] >= p.dev_bytes[0] + saved - 256 * (uint64_t) n_q6, "%s: the plan saves %llu bytes of %llu",
+          name.c_str(), (unsigned long long) (p0.dev_bytes[0] - p.dev_bytes[0]), (unsigned long long) saved);
+    const q4w_layer & L = p.dev.layers[0];
+    CHECK(L.hc_attn_up.type == q4::T_Q6_K && L.hc_attn_up.row_bytes == q4::row_bytes(q4::T_Q6_K, L.hc_attn_up.n_in),
+          "%s: the card's view of a mixer is type %u", name.c_str(), L.hc_attn_up.type);
+    q4w_release(*ops, p);
+
+    const int64_t              V = m->hp().n_vocab;
+    const std::vector<int32_t> t = tokens(12, (uint32_t) V, 5);
+    go.n_ctx     = 512;
+    go.n_seq_max = 2;
+    go.n_ubatch  = 64;
+    go.kv_type   = "f32";
+    for (const bool repeatable : {false, true}) {
+        go.repeatable = repeatable;
+        env_clear();
+        const run_out ref = run(*q4::make_gpu_backend(*m, go), t, 3, V);
+        setenv("MAYA_Q4_GPU_DENSE_Q6", "0", 1);
+        CHECK(run(*q4::make_gpu_backend(*m, go), t, 3, V).rows == ref.rows, "%s: 0 is not off", name.c_str());
+        setenv("MAYA_Q4_GPU_DENSE_Q6", "1", 1);
+        const run_out o = run(*q4::make_gpu_backend(*m, go), t, 3, V);
+        const double  d = rel(std::vector<float>(o.rows.begin(), o.rows.begin() + 12 * V),
+                              std::vector<float>(ref.rows.begin(), ref.rows.begin() + 12 * V));
+        CHECK(repeatable ? o.rows == ref.rows : d > 0.0 && d < 0.1, "%s, repeatable %d: the rows differ by %.3e",
+              name.c_str(), (int) repeatable, d);
+        std::printf("  %s, repeatable %d: %d matrices as Q6_K, rows differ by %.3e\n", name.c_str(), (int) repeatable,
+                    repeatable ? 0 : n_q6, d);
+    }
+    env_clear();
+}
+
 // ---- pinned memory short of the drive ring (q4_expert_tiers' pin cap; as the WSL2 driver's limit, or a refused pin):
 // the RAM tier's chunk goes back to the drive tier and the ring is pinned; then every selected expert's table entry
 // and address hold its bytes, over two rounds of every layer (the ring's slots reused). A cap below one ring slot is
@@ -1091,6 +1168,8 @@ int main(int argc, char ** argv) {
         test_head_host_run("q4tiny-full");
         test_small_cuts("q4tiny-sparse");
         test_set_aside("q4tiny-sparse");
+        test_dense_q6("q4tiny-conv-Q8_0");
+        test_dense_q6("q4tiny-wide-Q8_0");
     } catch (const std::exception & e) {
         CHECK(false, "head rows on the CPU: %s", e.what());
     }

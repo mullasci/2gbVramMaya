@@ -3598,6 +3598,7 @@ class dev_backend final : public q4::backend {
             wo0.embd    = 0;
             wo0.backend = dis[0].backend;
             wo0.dense8  = q4_gpu_dense8_active(q4_gpu_dense8_env(), m_.file().is_fitq(), opt_.repeatable);
+            wo0.dense_q6 = q4_gpu_dense_q6_active(opt_.repeatable);
             if (!opt_.split.empty()) {
                 wo0.split = opt_.split;
                 const q4w_plan p_split = q4w_make_plan(m_, wo0);
@@ -3931,6 +3932,7 @@ class dev_backend final : public q4::backend {
         wo.embd         = 0;
         wo.backend      = dis[0].backend;
         wo.dense8       = q4_gpu_dense8_active(q4_gpu_dense8_env(), m_.file().is_fitq(), opt_.repeatable);
+        wo.dense_q6     = q4_gpu_dense_q6_active(opt_.repeatable);
         {
             const char * e        = std::getenv("MAYA_Q4_GPU_BP_HEAD");
             const bool   bp4_env  = (e == nullptr || std::atoi(e) != 0);
@@ -4905,6 +4907,7 @@ class dev_backend final : public q4::backend {
         wo.embd    = 0;
         wo.backend = dis[0].backend;
         wo.dense8  = q4_gpu_dense8_active(q4_gpu_dense8_env(), m_.file().is_fitq(), opt.repeatable);
+        wo.dense_q6 = q4_gpu_dense_q6_active(opt.repeatable);
         {
             const char * mq     = std::getenv("MAYA_Q4_GPU_MTP_Q4");
             const bool   mq_env = (mq == nullptr || std::atoi(mq) != 0);

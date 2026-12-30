@@ -879,6 +879,9 @@ Routed experts, decode (T ≤ 8):
   - `MAYA_Q4_GPU_DENSE8` (`auto` | `on` | `off`, default `auto` = on for FITQ, off for GGUF): raw 2-D BF16 matrices
     (not the token embedding or the output heads) converted at load to 8-bit group-128 rows (`T_I8G128`), half the
     VRAM, slightly different arithmetic;
+  - `MAYA_Q4_GPU_DENSE_Q6` (`0` | `1`, default `0`): the trunk's Q8_0 matrices of the attention, the GDN's output and
+    the mixers' way up converted at load to Q6_K, by a least-squares fit of its own (`quantize_row_q6_K_fit`), 210
+    bytes for 272; other answers than the file's, so never under `--repeatable`;
   - `MAYA_Q4_GPU_DRAFT_VOCAB` (`auto` | `off` | `N`, default `auto`): the MTP draft head scores an adaptive prefix of
     the vocabulary (slab-aligned to 128, widened on a miss), only with `KERNELS2` on; drafts are verified, so the
     tokens do not change;

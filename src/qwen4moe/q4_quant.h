@@ -28,6 +28,11 @@ bool quant_can_quantize(uint32_t type);
 // quantize_row_*_ref for finite inputs). Throws q4::error.
 void quantize_row(uint32_t type, const float * src, void * dst, int64_t n);
 
+// n FP32 values (whole blocks of 256) as Q6_K, by least squares: for each 16 values the step that leaves the smallest
+// squared error, among a few that start from their largest one. This project's own fit and not the reference's, so its
+// bytes differ from ggml's. A value that is not finite counts as 0.
+void quantize_row_q6_K_fit(const float * src, void * dst, int64_t n);
+
 // Scalar conversions (round to nearest even where a rounding is involved), bit-identical to ggml's.
 float    fp16_to_fp32(uint16_t h);  // a NaN keeps its payload and is made quiet
 uint16_t fp32_to_fp16(float f);     // overflow (>= 65520) gives infinity; a NaN gives 0x7e00 with its sign

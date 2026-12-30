@@ -286,6 +286,74 @@ void check_convert(const record & r) {
     std::printf("  %-8s fp32 ->      %4u/%-4u values      bit-exact\n", tname(r.type), ok, r.n);
 }
 
+// The Q6_K fit: its error on usual and on long-tailed values, no value further off than the rounding allows, blocks of
+// zeros, very small, very large and not finite values, and what is Q6_K already stays as it is.
+void check_q6_fit() {
+    const int64_t n  = 256 * 64;
+    const size_t  nb = (size_t) q4::row_bytes(q4::T_Q6_K, n);
+    uint32_t      seed = 7;
+    const auto    uni  = [&] {
+        seed = seed * 1664525u + 1013904223u;
+        return ((float) (seed >> 8) + 0.5f) / 16777216.0f;
+    };
+    std::vector<float>   x((size_t) n), y((size_t) n);
+    std::vector<uint8_t> q(nb);
+    const auto           fit = [&] {
+        q4::quantize_row_q6_K_fit(x.data(), q.data(), n);
+        q4::dequantize_row(q4::T_Q6_K, q.data(), y.data(), n);
+        double e = 0.0, a = 0.0;
+        for (int64_t i = 0; i < n; ++i) {
+            e += ((double) y[(size_t) i] - x[(size_t) i]) * ((double) y[(size_t) i] - x[(size_t) i]);
+            a += (double) x[(size_t) i] * x[(size_t) i];
+        }
+        return std::sqrt(e / a);
+    };
+    for (const float scale : {2e-2f, 1.0f, 3e-5f, 1e3f}) {
+        for (const bool tails : {false, true}) {
+            for (float & v : x) {
+                const float g = std::sqrt(-2.0f * std::log(uni())) * std::cos(6.2831853f * uni());
+                v             = scale * (tails ? g * g * g : g);
+            }
+            const double err = fit();
+            CHECK(err < (tails ? 0.026 : 0.0185));
+            for (int64_t b = 0; b < n; b += 16) {
+                float top = 0.0f, off = 0.0f;
+                for (int64_t i = b; i < b + 16; ++i) {
+                    top = std::max(top, std::fabs(x[(size_t) i]));
+                    off = std::max(off, std::fabs(y[(size_t) i] - x[(size_t) i]));
+                }
+                float all = 0.0f;  // the block's largest: its steps are stored in 128ths of it
+                for (int64_t i = b / 256 * 256; i < b / 256 * 256 + 256; ++i) {
+                    all = std::max(all, std::fabs(x[(size_t) i]));
+                }
+                CHECK(off <= top * 0.14f + all * 0.005f);
+            }
+            std::printf("  q6_K     fit         scale %.0e%s: relative error %.4f\n", (double) scale,
+                        tails ? ", long tails" : "", err);
+        }
+    }
+    x = y;  // what is Q6_K already
+    fit();
+    CHECK(fit() < 2e-3);
+    std::fill(x.begin(), x.end(), 0.0f);
+    x[300] = k_inf;
+    x[301] = std::numeric_limits<float>::quiet_NaN();
+    x[302] = 1.0f;
+    q4::quantize_row_q6_K_fit(x.data(), q.data(), n);
+    q4::dequantize_row(q4::T_Q6_K, q.data(), y.data(), n);
+    for (int64_t i = 0; i < n; ++i) {
+        CHECK(i == 302 ? std::fabs(y[302] - 1.0f) < 0.02f : y[(size_t) i] == 0.0f);
+    }
+    bool threw = false;
+    try {
+        q4::quantize_row_q6_K_fit(x.data(), q.data(), 128);
+    } catch (const q4::error &) {
+        threw = true;
+    }
+    CHECK(threw);
+    CHECK(!q4::quant_can_quantize(q4::T_Q6_K));  // ggml's own bytes are not to be had
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // conversions against known bit patterns, and exhaustive round trips and ties
 
@@ -687,6 +755,7 @@ int main(int argc, char ** argv) {
 
     std::printf("conversions\n");
     check_known_patterns();
+    check_q6_fit();
     check_exhaustive_conversions();
     std::printf("round trips\n");
     check_round_trips();

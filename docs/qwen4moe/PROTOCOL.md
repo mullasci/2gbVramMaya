@@ -107,7 +107,8 @@ checklist `serve/test_qwen4moe_contract.py` follows.
   under `--repeatable`): `MAYA_Q4_GPU_FITQ_FAST` (default 1; 0: FITQ weights through the canonical FP32 products, the
   two below unchanged), `MAYA_Q4_GPU_KERNELS2` (`auto` | `on` | `off`, default `auto`: the rebuilt shared kernels, on
   for FITQ, off for GGUF), `MAYA_Q4_GPU_DENSE8` (`auto` | `on` | `off`, default `auto`: BF16 dense matrices as 8-bit
-  group-128 rows, on for FITQ, off for GGUF; slightly different arithmetic), `MAYA_Q4_GPU_DRAFT_VOCAB` (`auto` |
+  group-128 rows, on for FITQ, off for GGUF; slightly different arithmetic), `MAYA_Q4_GPU_DENSE_Q6` (`0` | `1`, default
+  `0`: some Q8_0 dense matrices as Q6_K; slightly different answers), `MAYA_Q4_GPU_DRAFT_VOCAB` (`auto` |
   `off` | a number, default `auto`: the MTP draft head's vocabulary prefix; the tokens do not change),
   `MAYA_Q4_GPU_EXPERT_SWAP` (`auto` | `on` | `off`, default `auto` = on: experts placed in VRAM by use, GGUF included,
   with the expert profile beside the calibration store), `MAYA_Q4_GPU_RAM_EXPERTS` (`auto` | `cpu` | `gpu` | a

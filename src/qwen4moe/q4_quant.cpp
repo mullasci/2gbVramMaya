@@ -662,6 +662,72 @@ void enc_q4_0(const float * x, uint8_t * b) {
     }
 }
 
+// The nearest step of v in -32..31.
+inline float q6_level(float v) { return std::nearbyint(std::min(31.0f, std::max(-32.0f, v))); }
+
+// The step s for 16 values and levels -32..31 that leaves the smallest squared error: from the largest value at the
+// lowest level, and a little beyond or short of it, the best step for the levels each start gives.
+float q6_fit_step(const float * x) {
+    const float m = signed_absmax(x, 16);
+    if (m == 0.0f) {
+        return 0.0f;
+    }
+    float best = 0.0f, step = 0.0f;
+    for (int k = 0; k < 9; ++k) {
+        const float inv = -(29.0f + (float) k) / m;
+        float       xl = 0.0f, ll = 0.0f;
+        for (int j = 0; j < 16; ++j) {
+            const float l = q6_level(x[j] * inv);
+            xl += x[j] * l;
+            ll += l * l;
+        }
+        // with the best step xl / ll the squared error is sum(x^2) - xl^2 / ll
+        if (ll > 0.0f && xl * xl > best * ll) {
+            best = xl * xl / ll;
+            step = xl / ll;
+        }
+    }
+    return step;
+}
+
+// q6_K (the layout at dec_q6_K): a step for each 16 values, as an int8 multiple of the block's d. The largest step sits
+// at -128; the levels are taken with the steps as they are stored.
+void fit_q6_K(const float * src, uint8_t * b) {
+    float x[QK_K], step[16];
+    for (int i = 0; i < QK_K; ++i) {
+        x[i] = std::isfinite(src[i]) ? src[i] : 0.0f;
+    }
+    for (int i = 0; i < 16; ++i) {
+        step[i] = q6_fit_step(x + 16 * i);
+    }
+    std::memset(b, 0, sizeof(block_q6_K));
+    const float top = signed_absmax(step, 16);
+    uint16_t    dh  = fp32_to_fp16(top / -128.0f);
+    if (top != 0.0f && std::fabs(fp16_to_fp32(dh)) * 128.0f < std::fabs(top) && (dh & 0x7FFF) < 0x7BFF) {
+        ++dh;  // rounded down: the largest step would need more than -128
+    }
+    put16(b + 208, dh);
+    const float d = fp16_to_fp32(dh);
+    uint8_t     q[QK_K];
+    for (int i = 0; i < 16; ++i) {
+        const float s = d != 0.0f ? std::nearbyint(std::min(127.0f, std::max(-128.0f, step[i] / d))) : 0.0f;
+        const float v = d * s;
+        b[192 + i]    = (uint8_t) (int8_t) s;
+        for (int j = 0; j < 16; ++j) {
+            q[16 * i + j] = (uint8_t) ((v != 0.0f ? (int) q6_level(x[16 * i + j] / v) : 0) + 32);
+        }
+    }
+    for (int h = 0; h < 2; ++h) {
+        for (int l = 0; l < 32; ++l) {
+            const uint8_t * p = q + 128 * h + l;
+            b[64 * h + l]       = (uint8_t) ((p[0] & 15) | ((p[64] & 15) << 4));
+            b[64 * h + 32 + l]  = (uint8_t) ((p[32] & 15) | ((p[96] & 15) << 4));
+            b[128 + 32 * h + l] =
+                (uint8_t) ((p[0] >> 4) | ((p[32] >> 4) << 2) | ((p[64] >> 4) << 4) | ((p[96] >> 4) << 6));
+        }
+    }
+}
+
 inline void min_max(const float * x, int n, float & lo, float & hi) {
     lo = FLT_MAX;
     hi = -FLT_MAX;
@@ -1191,6 +1257,14 @@ void quantize_row(uint32_t type, const float * src, void * dst, int64_t n) {
     const int64_t nb = n / f.block;
     for (int64_t i = 0; i < nb; ++i) {
         f.enc(src + i * f.block, d + i * f.bytes);
+    }
+}
+
+void quantize_row_q6_K_fit(const float * src, void * dst, int64_t n) {
+    const format & f = checked("quantize_row_q6_K_fit", T_Q6_K, n, false);
+    uint8_t *      d = static_cast<uint8_t *>(dst);
+    for (int64_t i = 0; i < n / f.block; ++i) {
+        fit_q6_K(src + i * f.block, d + i * f.bytes);
     }
 }
 

@@ -542,6 +542,20 @@ q4w_plan q4w_make_plan(const q4::model & m, const q4w_options & opt) {
             }
         }
     }
+    if (opt.dense_q6) {
+        std::unordered_set<const q4::gguf_tensor *> pick;
+        for (uint32_t il = 0; il < hp.n_layer; ++il) {
+            const q4::layer_tensors & t = w.layers[il];
+            pick.insert({t.wq, t.wk, t.wv, t.wo, t.ssm_out, t.hc_attn_up, t.hc_ffn_up});
+        }
+        for (q4w_tensor & e : p.tensors) {
+            if (e.kind == q4w_kind::raw && !e.experts && e.t != nullptr && e.t->type == q4::T_Q8_0 &&
+                e.t->ne[0] % 256 == 0 && pick.count(e.t) != 0) {
+                e.dense_q6 = true;
+                e.bytes    = (uint64_t) e.t->nrows() * q4::row_bytes(q4::T_Q6_K, e.t->ne[0]);
+            }
+        }
+    }
     if (opt.mtp_q4 && opt.mtp) {
         const bool head_only = (opt.backend == "cuda");
         for (q4w_tensor & e : p.tensors) {
@@ -1522,11 +1536,11 @@ void q4w_upload(q4_dev_ops & ops, q4w_plan & p, uint64_t chunk_bytes) {
                     st.put(e.dptr, qbuf.data(), e.bytes);
                     continue;
                 }
-                if (e.mtp_q4) {
+                if (e.mtp_q4 || e.dense_q6) {
                     const int64_t  nrows = e.t->nrows();
                     const int64_t  n_in  = e.t->ne[0];
                     const uint64_t srb   = (uint64_t) (n_in / 32) * 34ull;
-                    const uint64_t drb   = (uint64_t) (n_in / 32) * 18ull;
+                    const uint64_t drb   = e.bytes / (uint64_t) nrows;
                     const int64_t  chunk = 4096;
                     const unsigned hw    = std::max(1u, std::thread::hardware_concurrency());
                     const int      nt    = (int) std::min<unsigned>(hw, 16u);
@@ -1538,7 +1552,12 @@ void q4w_upload(q4_dev_ops & ops, q4w_plan & p, uint64_t chunk_bytes) {
                             std::vector<float> frow((size_t) n_in);
                             for (int64_t rr = a; rr < b; ++rr) {
                                 q4::dequantize_row(q4::T_Q8_0, src + (uint64_t) (r0 + rr) * srb, frow.data(), n_in);
-                                q4::quantize_row(q4::T_Q4_0, frow.data(), qbuf.data() + (uint64_t) rr * drb, n_in);
+                                uint8_t * const drow = qbuf.data() + (uint64_t) rr * drb;
+                                if (e.dense_q6) {
+                                    q4::quantize_row_q6_K_fit(frow.data(), drow, n_in);
+                                } else {
+                                    q4::quantize_row(q4::T_Q4_0, frow.data(), drow, n_in);
+                                }
                             }
                         };
                         if (nt <= 1 || rn < 256) {
@@ -1676,6 +1695,9 @@ void q4w_upload(q4_dev_ops & ops, q4w_plan & p, uint64_t chunk_bytes) {
             if (e->dense8) {
                 v.type      = q4::T_I8G128;
                 v.row_bytes = q4_i8g128_row_bytes(v.n_in);
+            } else if (e->dense_q6) {
+                v.type      = q4::T_Q6_K;
+                v.row_bytes = q4::row_bytes(q4::T_Q6_K, v.n_in);
             } else if (e->mtp_q4) {
                 v.type      = q4::T_Q4_0;
                 v.row_bytes = (uint64_t) (v.n_in / 32) * 18ull;

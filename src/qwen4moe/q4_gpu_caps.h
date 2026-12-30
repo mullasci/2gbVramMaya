@@ -13,6 +13,8 @@
 //   MAYA_Q4_GPU_KERNELS2=auto|off|on  enable rebuilt shared kernels (default: auto = on for FITQ, off for GGUF)
 //   MAYA_Q4_GPU_DENSE8=auto|off|on    enable 8-bit group-128 dense weights (default: auto = on for FITQ, off for GGUF,
 //                                     never active under --repeatable)
+//   MAYA_Q4_GPU_DENSE_Q6=0|1          Q8_0 matrices of attention, GDN output and mixers as Q6_K (default 0; never
+//                                     active under --repeatable)
 
 #pragma once
 
@@ -120,6 +122,13 @@ inline bool q4_gpu_dense8_active(q4_gpu_scale_mode mode, bool is_fitq, bool repe
         return true;
     }
     return is_fitq;
+}
+
+// MAYA_Q4_GPU_DENSE_Q6=1: some Q8_0 matrices become Q6_K at load (q4w_options::dense_q6). Off unless asked for, and
+// never under --repeatable, whose tokens are those of the file as it is.
+inline bool q4_gpu_dense_q6_active(bool repeatable) {
+    const char * e = std::getenv("MAYA_Q4_GPU_DENSE_Q6");
+    return !repeatable && e != nullptr && (std::strcmp(e, "1") == 0 || std::strcmp(e, "on") == 0);
 }
 
 // Reads MAYA_Q4_GPU_DRAFT_VOCAB: unset / "auto" -> -1 (adaptive prefix when kernels2 active),
