@@ -32,8 +32,9 @@ beside Maya's here, each with its date, because both engines still change. In A3
 - **A larger file, UD-Q2_K_XL, runs too, and its answers are better.** It writes and reads more slowly, and drafting does not fit
   beside it ([29 December](#a-larger-file-ud-q2_k_xl)). With some of its matrices made smaller at load drafting fits, and it is
   about as fast as UD-IQ2_XS ([30 December](#the-larger-file-with-smaller-matrices)).
-- **Since 31 December writing is 12 to 15% faster,** with the same text: 26.4 to 28.0 tok/s on short prompts with drafting, and
-  22 to 24 in long chats ([the last tests](#the-same-tests-with-the-faster-products)).
+- **Since 31 December writing with drafting is 19 to 23% faster,** with the same text: 26.8 to 29.9 tok/s on short prompts, 24 to
+  25 in a tool loop ([faster products](#the-same-tests-with-the-faster-products),
+  [an earlier draft](#the-same-tests-with-an-earlier-draft)).
 - **The tests found seven weak spots** in Maya's engine and server. All are mended ([below](#what-the-tests-changed)).
 - **Two of the 85 modules of the server's own tests fail on this machine.** They fail in the original code too
   ([D2](#d2-the-servers-own-tests)).
@@ -514,6 +515,31 @@ are the runs of 28 to 30 December above, and "now" is one run of each test.
 - **The raw numbers of both engines are equal bit for bit,** with both files, in the default mode and with `--repeatable`. So the
   gate, D1 and E3 were not run again.
 - The password of A2 was found in all six prompts, and no request failed. The most seen: 1,972 MiB of the card, 28.4 GB of RAM.
+
+## The same tests with an earlier draft
+
+31 December 2026, a few hours later: the next draft now begins while the CPU is still at its rows of the output head
+([PLAN-2GB.md](PLAN-2GB.md#after-m4-a-draft-begins-before-its-token-is-known)). A context of 131,072 tokens, UD-Q2_K_XL with
+`MAYA_Q4_GPU_DENSE_Q6=1`. "Before" is the engine of the section above. The first two rows are both engines by turns, medians of four
+runs, and the third is one answer each. In the others "before" are the numbers above, and "now" is one run.
+
+| | UD-IQ2_XS, before | Now | UD-Q2_K_XL, before | Now |
+|---|---:|---:|---:|---:|
+| Writing p1 to p3, a warm server, tok/s | 26.5 to 28.2 | **27.9 to 29.9** | 25.2 to 27.3 | **26.8 to 29.2** |
+| The same without drafting | 22.6 to 22.7 | 22.6 to 22.7 | 22.2 | 22.2 |
+| Four answers with drawn tokens (temperature 1), tok/s | 24.1 to 25.5 | **25.2 to 26.9** | 21.0 to 24.0 | **21.7 to 25.1** |
+| B1, writing in all 20 turns, tok/s | 23.4 | **24.8** | 22.6 | **24.3** |
+| A2, one step of writing after 32,847 tokens, ms | 78 | **74** | 82 | not run |
+| A2, one step of writing after 122,960 tokens, ms | 87 | **76** | 87 | not run |
+| A2, 122,960 tokens: the first word after, s | 1,167.9 | 1,166.9 | 1,177.6 | not run |
+| B1, the first turn's wait, s | 210.7 | 210.6 | 218.1 | 212.0 |
+| B1, the other 19 waits together, s | 359 | 359 | 362 | 361 |
+
+- **Writing with drafting is 5 to 9% faster,** on short prompts and in the tool loop, and 3 to 7% where the tokens are drawn. The
+  texts are the same: p1 to p3, the drawn answers, and all 20 turns of B1.
+- **Reading and writing without drafts have not changed.** The raw numbers of both engines are equal bit for bit, in the default
+  mode and with `--repeatable`. So the gate, D1 and E3 were not run again.
+- The password of A2 was found both times, and no request failed. The most seen: 1,968 MiB of the card, 28.4 GB of RAM.
 
 ## What is left
 

@@ -21,8 +21,8 @@ Measured on the machine [below](#the-machine), with `UD-IQ2_XS` and a context of
 
 | | |
 |---|---|
-| Writing, short prompts | 26.4 to 28.0 tokens a second with drafting, 22.6 without |
-| Writing in long chats | 22 to 24 tokens a second at 27,000 to 123,000 tokens |
+| Writing, short prompts | 27.9 to 29.9 tokens a second with drafting, 22.6 without |
+| Writing in long chats | about 25 tokens a second at 27,000 to 65,000 tokens, 23 at 123,000 |
 | Reading a prompt | 105 to 128 tokens a second |
 | An agent's first request, 25,000 tokens | 200 s until the first word |
 | A new chat on the same system prompt | under 1 s |
