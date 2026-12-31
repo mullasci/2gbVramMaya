@@ -31,6 +31,8 @@
 //              largest ones, block factors that are zero, subnormal or not finite, every epilogue; which launches it
 //              takes, and that the launcher leaves the others alone (not under SYCL)
 //   q6k_wide_multi  the same for two or three matrices in one launch (gpu/q4g_gemvp.cu)
+//   f32_order  BF16 weights that are F32 in the file (q4_wdesc::f32_order): the bits of the F32 products, alone and two
+//              in one launch
 //   launcher   refusals (q4f_check) and the context check of every instance
 //   bench      with Q4_GEMVF_BENCH=1 only: us per call and GB/s of the weight bytes at the real model's shapes, the
 //              canonical q4g_gemv alongside; weights rotated through copies of 64 MB or more (no L2 reuse)
@@ -1193,6 +1195,72 @@ Q4T_CASE(q6k_wide_multi) {
             q4t::check_bits("Q6_K wide, " + std::to_string(outs.size()) + " in one launch, " + std::to_string(rows) +
                                 " rows, T " + std::to_string(T),
                             y.download(), want);
+        }
+    }
+}
+#endif
+
+// ----------------------------------------------------------------------------------------------------------------
+// f32_order: BF16 weights that keep F32's plan, and so its sums
+
+#if !defined(Q4_GPU_SYCL)
+Q4T_CASE(f32_order) {
+    q4t::rng r(0x6e3d1008);
+    for (const int n_in : {256, 2048, 8192}) {  // (F32 rows of 8192 values go through in pieces, BF16's would not)
+        if (sanitized() && n_in != 256) {
+            continue;
+        }
+        const int            rows = 257;       // a router's rows, then the shared gate's one
+        std::vector<float>   wide((size_t) (n_in * rows));
+        std::vector<uint8_t> half(2 * wide.size());
+        for (size_t i = 0; i < wide.size(); ++i) {
+            uint32_t u = 0;
+            const float v = r.normal();
+            std::memcpy(&u, &v, 4);
+            u &= 0xffff0000u;
+            std::memcpy(&wide[i], &u, 4);
+            u >>= 16;
+            std::memcpy(&half[2 * i], &u, 2);
+        }
+        const q4t::dev_buf<float>   w32(wide), x(q4t::normal_vec(r, (size_t) (8 * n_in)));
+        const q4t::dev_buf<uint8_t> w16(half);
+        q4t::dev_buf<float>         y((size_t) (8 * rows));
+        for (const int T : {1, 2, 5, 8}) {
+            for (const bool alone : {true, false}) {
+                if (sanitized() && (T != 2 || alone)) {
+                    continue;
+                }
+                std::vector<float> got[2];
+                for (const bool is16 : {false, true}) {
+                    q4a_mm a[2] = {};
+                    for (int i = 0; i < 2; ++i) {
+                        a[i].w.type      = is16 ? q4::T_BF16 : q4::T_F32;
+                        a[i].w.n_in      = n_in;
+                        a[i].w.n_out     = i == 0 ? rows - 1 : 1;
+                        a[i].w.row_bytes = q4::row_bytes(a[i].w.type, n_in);
+                        a[i].w.f32_order = is16 ? 1 : 0;
+                        a[i].w.data      = (is16 ? w16.p : reinterpret_cast<const uint8_t *>(w32.p)) +
+                                      (uint64_t) (i * (rows - 1)) * a[i].w.row_bytes;
+                        a[i].x   = x.p;
+                        a[i].ldx = n_in;
+                        a[i].y   = y.p + i * (rows - 1);
+                        a[i].ldy = rows;
+                        a[i].T   = T;
+                    }
+                    y.fill_bytes(0x5a);
+                    if (alone) {
+                        gemv_fast(a[0], 2);
+                        gemv_fast(a[1], 2);
+                    } else {
+                        q4g_gemv_multi((q4g_stream_t) 0, a, 2, 2);
+                        sync_dev();
+                    }
+                    got[is16 ? 1 : 0] = y.download();
+                }
+                q4t::check_bits("F32's order, rows of " + std::to_string(n_in) + " values, T " + std::to_string(T) +
+                                    (alone ? "" : ", in one launch"),
+                                got[1], got[0]);
+            }
         }
     }
 }

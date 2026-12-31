@@ -3933,6 +3933,9 @@ class dev_backend final : public q4::backend {
         wo.backend      = dis[0].backend;
         wo.dense8       = q4_gpu_dense8_active(q4_gpu_dense8_env(), m_.file().is_fitq(), opt_.repeatable);
         wo.dense_q6     = q4_gpu_dense_q6_active(opt_.repeatable);
+        // The routers at half their size: 41 MiB, for rows of the head. Only where every product of theirs adds BF16 up
+        // in F32's order: HIP's and SYCL's do not, nor do the prompt products on tensor cores (compute capability 7.0).
+        wo.f32_as_bf16 = small_card_ && ((dis[0].backend == "cuda" && dis[0].cc < 70) || dis[0].backend == "emu");
         {
             const char * e        = std::getenv("MAYA_Q4_GPU_BP_HEAD");
             const bool   bp4_env  = (e == nullptr || std::atoi(e) != 0);
@@ -3993,8 +3996,10 @@ class dev_backend final : public q4::backend {
             hot              = ms.hot;
             notes            = ms.notes;
             if (small_card_) {
+                const bool half = std::any_of(plan_.tensors.begin(), plan_.tensors.end(),
+                                              [](const q4w_tensor & t) { return t.f32_bf16; });
                 notes.push_back("small card: prompt steps of " + std::to_string(Tc_) + " inputs, " + fmt_mib(reserve) +
-                                " of the card left free");
+                                " of the card left free" + (half ? ", routers in 16 bits (all they need)" : ""));
             }
         } else {
             std::vector<uint64_t> each;

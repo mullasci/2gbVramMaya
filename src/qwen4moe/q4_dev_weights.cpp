@@ -556,6 +556,29 @@ q4w_plan q4w_make_plan(const q4::model & m, const q4w_options & opt) {
             }
         }
     }
+    if (opt.f32_as_bf16) {
+        const auto fits = [](const q4::gguf_tensor * t) {  // the low half of every value is zero
+            uint32_t low = 0, v = 0;
+            for (uint64_t i = 0; t->type == q4::T_F32 && i < t->nbytes; i += 4) {
+                std::memcpy(&v, t->data + i, 4);
+                low |= v;
+            }
+            return t->type == q4::T_F32 && (low & 0xffffu) == 0;
+        };
+        std::unordered_set<const q4::gguf_tensor *> pick;
+        for (const q4::layer_tensors & t : w.layers) {  // (one launch computes the two: they keep one type)
+            const q4::gguf_tensor * const router = t.ffn_gate_inp, * const gate = t.ffn_gate_inp_shexp;
+            if (router != nullptr && fits(router) && (gate == nullptr || fits(gate))) {
+                pick.insert({router, gate});
+            }
+        }
+        for (q4w_tensor & e : p.tensors) {
+            if (e.kind == q4w_kind::raw && !e.experts && e.t != nullptr && pick.count(e.t) != 0) {
+                e.f32_bf16 = true;
+                e.bytes    = e.t->nbytes / 2;
+            }
+        }
+    }
     if (opt.mtp_q4 && opt.mtp) {
         const bool head_only = (opt.backend == "cuda");
         for (q4w_tensor & e : p.tensors) {
@@ -1536,6 +1559,14 @@ void q4w_upload(q4_dev_ops & ops, q4w_plan & p, uint64_t chunk_bytes) {
                     st.put(e.dptr, qbuf.data(), e.bytes);
                     continue;
                 }
+                if (e.f32_bf16) {
+                    std::vector<uint8_t> high((size_t) e.bytes);
+                    for (size_t i = 0; i < high.size(); i += 2) {
+                        std::memcpy(high.data() + i, e.t->data + 2 * i + 2, 2);
+                    }
+                    st.put(e.dptr, high.data(), e.bytes);
+                    continue;
+                }
                 if (e.mtp_q4 || e.dense_q6) {
                     const int64_t  nrows = e.t->nrows();
                     const int64_t  n_in  = e.t->ne[0];
@@ -1698,6 +1729,10 @@ void q4w_upload(q4_dev_ops & ops, q4w_plan & p, uint64_t chunk_bytes) {
             } else if (e->dense_q6) {
                 v.type      = q4::T_Q6_K;
                 v.row_bytes = q4::row_bytes(q4::T_Q6_K, v.n_in);
+            } else if (e->f32_bf16) {
+                v.type      = q4::T_BF16;
+                v.row_bytes = q4::row_bytes(q4::T_BF16, v.n_in);
+                v.f32_order = 1;
             } else if (e->mtp_q4) {
                 v.type      = q4::T_Q4_0;
                 v.row_bytes = (uint64_t) (v.n_in / 32) * 18ull;

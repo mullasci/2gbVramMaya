@@ -70,6 +70,9 @@ struct q4_wdesc {
     uint8_t                    fitq_code_mask = 0;        // T_FITQ bitmask of present codes: bit (code + 1) for code in [-1..6]
     int8_t                     fitq_dom_code  = -2;       // T_FITQ most frequent slice code ([-1..6]), or -2 if unset
     uint8_t                    fitq_repacked  = 0;        // T_FITQ 1 when all resident slices are warp-tile IMMA repacked
+    uint8_t                    f32_order      = 0;        // T_BF16 only: 1 for a matrix that is F32 in the file
+                                                          // (q4w_options::f32_as_bf16): every product adds it up in
+                                                          // F32's order, so it gives F32's bits
 };
 
 // q4a_mm::epi, the epilogue of a GEMV / GEMM (4.2): what is stored for the dot product v of row r, column t

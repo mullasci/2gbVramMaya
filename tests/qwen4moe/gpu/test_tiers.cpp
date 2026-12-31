@@ -12,6 +12,7 @@
 //            experts are left to the drive
 //   head     rows of the output head on the CPU: the plan, the same bits for any share, and the start of a small card
 //            as the card gets smaller: its prompt steps of 128 inputs, then of 64, then a refusal
+//   routers  F32 values that fit 16 bits kept so on a small card: which, their bytes, and the usual start's rows
 //   raw keys in RAM (the small card's start): cuts inside a pool, copies, states as bytes and restores leave the state
 //            of a new sequence with the same tokens
 //   set aside with the KV pages in RAM: a sequence comes back as it was, whatever ran in between, its restore points
@@ -74,6 +75,7 @@
 #include "q4t_window.h"
 #include "q4t_tiny_fitq.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -81,8 +83,10 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <string>
 #include <unistd.h>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -751,6 +755,139 @@ void test_dense_q6(const std::string & name) {
     env_clear();
 }
 
+// The routers of a 16-bit model, F32 in its file, kept as BF16 on a small card (q4w_options::f32_as_bf16): which ones,
+// their bytes and the card's view of them; and the small card's start gives the rows of the usual one. The tiny models'
+// values are 32-bit ones, which stay as they are, so the test writes copies of a model: one with the low halves of
+// these values cleared, as the real model's files have them, and one where a value of layer 1 has a low bit.
+void test_f32_as_bf16(const std::string & name) {
+    namespace fs = std::filesystem;
+    const std::string            path = "bench/qwen4moe/" + name + ".gguf";
+    std::unique_ptr<q4::model>   m    = q4::model::load(path);
+    std::ifstream                in(path, std::ios::binary);
+    std::vector<uint8_t>         file((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    const std::vector<int32_t>   p = tokens(12, (uint32_t) m->hp().n_vocab, 5);
+    const fs::path               dir = fs::path("/tmp") / ("q4tiers-f32-" + std::to_string((long) getpid()));
+    fs::create_directories(dir);
+    const auto place = [&](const q4::gguf_tensor * t) {  // of a tensor's bytes in the file
+        const auto at = std::search(file.begin(), file.end(), t->data, t->data + t->nbytes);
+        CHECK(at != file.end(), "%s: not found in the file", t->name.c_str());
+        return (size_t) (at - file.begin());
+    };
+    size_t low = 0;  // a byte of layer 1's shared gate that the second copy sets
+    std::vector<std::pair<size_t, size_t>> spans;
+    for (size_t il = 0; il < m->w().layers.size(); ++il) {
+        for (const q4::gguf_tensor * t : {m->w().layers[il].ffn_gate_inp, m->w().layers[il].ffn_gate_inp_shexp}) {
+            spans.push_back({place(t), (size_t) t->nbytes});
+            low = il == 1 ? spans.back().first + 8 : low;
+        }
+    }
+    for (const auto & s : spans) {
+        for (size_t i = 0; i < s.second; i += 4) {
+            file[s.first + i] = file[s.first + i + 1] = 0;
+        }
+    }
+    const auto load = [&](const char * as) {
+        const std::string to = (dir / as).string();
+        std::ofstream(to, std::ios::binary)
+            .write(reinterpret_cast<const char *>(file.data()), (std::streamsize) file.size());
+        return q4::model::load(to);
+    };
+    const std::unique_ptr<q4::model> half = load("half.gguf");
+    file[low]                             = 1;
+    const std::unique_ptr<q4::model> most = load("most.gguf");
+
+    q4::gpu_backend_options     go;
+    std::unique_ptr<q4_dev_ops> ops = q4::make_gpu_dev_ops(go);
+    for (const q4::model * x : {m.get(), half.get(), most.get()}) {
+        q4w_options wo;
+        wo.embd           = 0;
+        wo.mtp            = m->has_mtp();
+        const q4w_plan p0 = q4w_make_plan(*x, wo);
+        wo.f32_as_bf16    = true;
+        q4w_plan       pl = q4w_make_plan(*x, wo);
+        q4w_upload(*ops, pl);
+        uint64_t saved = 0;
+        int      n = 0, bad = 0;
+        for (const q4w_tensor & t : pl.tensors) {
+            const bool router = t.t->name.find(".ffn_gate_inp") != std::string::npos;
+            const bool pick   = router && x != m.get() && (x == half.get() || t.layer != 1);
+            CHECK(t.f32_bf16 == pick, "%s: in 16 bits %d", t.t->name.c_str(), (int) t.f32_bf16);
+            if (router && t.dptr != nullptr) {
+                const size_t step = t.f32_bf16 ? 2 : 4;
+                CHECK(t.bytes == t.t->nbytes / 4 * step, "%s: %llu bytes", t.t->name.c_str(),
+                      (unsigned long long) t.bytes);
+                for (uint64_t i = 0; i < t.t->nbytes / 4; ++i) {
+                    bad += std::memcmp(t.dptr + i * step, t.t->data + 4 * i + 4 - step, step) != 0;
+                }
+                n += t.f32_bf16;
+                saved += t.t->nbytes - t.bytes;
+            }
+        }
+        const int layers = (int) pl.dev.layers.size();
+        CHECK(n == (x == m.get() ? 0 : x == half.get() ? 2 * layers : 2 * layers - 2) && bad == 0,
+              "%s: %d routers and gates in 16 bits, %d values are not the file's", name.c_str(), n, bad);
+        CHECK(p0.dev_bytes[0] >= pl.dev_bytes[0] + saved - 256 * (uint64_t) n && (n == 0 || saved > 256 * (uint64_t) n),
+              "%s: the plan saves %llu bytes of %llu", name.c_str(),
+              (unsigned long long) (p0.dev_bytes[0] - pl.dev_bytes[0]), (unsigned long long) saved);
+        for (int il = 0; il < layers; ++il) {
+            const q4w_layer & L = pl.dev.layers[(size_t) il];
+            for (const q4_wdesc * w : {&L.gate_inp, &L.shexp_gate_inp}) {
+                const bool     is = x == half.get() || (x == most.get() && il != 1);
+                const uint32_t ty = is ? q4::T_BF16 : q4::T_F32;
+                CHECK(w->type == ty && w->f32_order == (is ? 1 : 0) && w->row_bytes == q4::row_bytes(ty, w->n_in),
+                      "layer %d: the card's view has type %u, order %d, %llu bytes a row", il, w->type,
+                      (int) w->f32_order, (unsigned long long) w->row_bytes);
+            }
+        }
+        q4w_release(*ops, pl);
+    }
+
+    // whole runs: the usual start, then a card that gets smaller until it takes the small card's
+    const int64_t V  = m->hp().n_vocab;
+    go.n_ctx         = 512;
+    go.n_seq_max     = 2;
+    go.kv_type       = "f32";
+    for (const q4::model * x : {half.get(), most.get()}) {
+        for (const bool repeatable : {true, false}) {
+            env_clear();
+            setenv("Q4_EMU_DISCRETE", "1", 1);
+            if (!repeatable) {  // (every row of the head as the CPU computes it: the card's fast ones round otherwise)
+                setenv("MAYA_Q4_GPU_HEAD_HOST", "100", 1);
+            }
+            go.repeatable         = repeatable;
+            go.vram_reserve       = 0;
+            go.vram_reserve_given = false;
+            auto usual = q4::make_gpu_backend(*x, go);
+            CHECK(usual->info().description.find("in 16 bits") == std::string::npos,
+                  "the usual start: routers in 16 bits");
+            const run_out  ref  = run(*usual, p, 3, V);
+            const uint64_t free = q4::make_gpu_dev_ops(go)->info(0).mem_free;
+            usual.reset();
+            go.vram_reserve_given = true;
+            bool seen             = false;
+            for (uint64_t cap = 256; cap > 0 && !seen; cap -= 8) {
+                go.vram_reserve = free > (cap << 20) ? free - (cap << 20) : 0;
+                auto b          = q4::make_gpu_backend(*x, go);
+                if (b->info().description.find("small card") != std::string::npos) {
+                    seen = true;
+                    CHECK(b->info().description.find("routers in 16 bits") != std::string::npos,
+                          "a small card: routers in 32 bits");
+                    const run_out o = run(*b, p, 3, V);
+                    CHECK(o.rows == ref.rows && o.toks == ref.toks,
+                          "%s, routers in 16 bits, repeatable %d: rows differ (rel %.3e)", name.c_str(),
+                          (int) repeatable, rel(o.rows, ref.rows));
+                }
+            }
+            CHECK(seen, "%s: no small card's start", name.c_str());
+        }
+    }
+    env_clear();
+    unsetenv("Q4_EMU_DISCRETE");
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    std::printf("routers in 16 bits, %s: ok\n", name.c_str());
+}
+
 // ---- pinned memory short of the drive ring (q4_expert_tiers' pin cap; as the WSL2 driver's limit, or a refused pin):
 // the RAM tier's chunk goes back to the drive tier and the ring is pinned; then every selected expert's table entry
 // and address hold its bytes, over two rounds of every layer (the ring's slots reused). A cap below one ring slot is
@@ -1170,6 +1307,7 @@ int main(int argc, char ** argv) {
         test_set_aside("q4tiny-sparse");
         test_dense_q6("q4tiny-conv-Q8_0");
         test_dense_q6("q4tiny-wide-Q8_0");
+        test_f32_as_bf16("q4tiny-full");
     } catch (const std::exception & e) {
         CHECK(false, "head rows on the CPU: %s", e.what());
     }

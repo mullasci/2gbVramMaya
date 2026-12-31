@@ -897,8 +897,8 @@ class q4g_ops final : public q4g_ops_base,
                 return;
             }
         }
-        if (gemm_k != 4 && a.T > 8 && a.w.n_out == 1 && a.w.type == q4::T_BF16 && (a.w.n_in & 3) == 0 &&
-            a.epi == q4_epi_none && a.cols == nullptr && a.tiles == nullptr &&
+        if (gemm_k != 4 && a.T > 8 && a.w.n_out == 1 && a.w.type == q4::T_BF16 && a.w.f32_order == 0 &&
+            (a.w.n_in & 3) == 0 && a.epi == q4_epi_none && a.cols == nullptr && a.tiles == nullptr &&
             (tls().prompt_fast || any_fast_.load(std::memory_order_relaxed))) {
             pf_span pf(*this, l, PF_GEMM, true);
             q4g_bf16_row1_pf(s, a);

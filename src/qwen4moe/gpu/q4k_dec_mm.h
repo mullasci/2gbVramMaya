@@ -2097,8 +2097,10 @@ inline bool q4g_dec_bf16_v2_supported(const q4a_mm & a) {
     (void) a;
     return false;
 #else
-    return a.w.type == q4::T_BF16 && a.T >= 1 && a.T <= 8 && a.cols == nullptr && a.tiles == nullptr &&
-           a.w.n_out > 0 && a.w.n_in > 0 && (a.w.n_in % 128) == 0 && a.x != nullptr && a.y != nullptr;
+    // (another order than F32's: not for a matrix that must keep that)
+    return a.w.type == q4::T_BF16 && a.w.f32_order == 0 && a.T >= 1 && a.T <= 8 && a.cols == nullptr &&
+           a.tiles == nullptr && a.w.n_out > 0 && a.w.n_in > 0 && (a.w.n_in % 128) == 0 && a.x != nullptr &&
+           a.y != nullptr;
 #endif
 }
 

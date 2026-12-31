@@ -930,6 +930,11 @@ Routed experts, decode (T ≤ 8):
     MiB for 64K cells of A35 and nearly all that grows with the context on the card. A step only writes them; a cut
     inside a pool, a copy and a saved state read them. The room goes to rows of the head, and contexts of 64K and 128K
     cells fit a card of 2 GB.
+    The routers of a 16-bit model are F32 in its GGUF file with the lower half of every value zero. On a small Pascal
+    card they are stored as BF16 when that is so for every value of a layer's router and of its shared expert's gate
+    (`q4w_options::f32_as_bf16`, checked value by value at the start): 43 MB instead of 86 for A35, and the room goes to
+    rows of the head. `q4_wdesc::f32_order` marks such a matrix, and every product adds it up in F32's order: the same
+    bits, with and without `--repeatable` (B: `gpu/test_tiers.cpp` `routers`, `gpu/test_dec_q8_wide.cpp` `f32_order`).
     The full list of switches: `docs/qwen4moe/SWITCHES.md`.
 
 Routed experts, prefill (T > 8): `q4k_moe_count` (integer atomics into `counts`), `q4k_moe_scan<NT = 256>` (one

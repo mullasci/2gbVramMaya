@@ -1030,6 +1030,8 @@ inline q4f_plan q4f_plan_of(const q4a_mm & a, int TC, int force_g = 0, int force
     q4d_block_of(a.w.type, qk, bytes);
     const int nb           = a.w.n_in / 32;
     const int unit         = qk > 32 ? qk : 32;  // a chunk holds whole blocks and whole units
+    // (G and the chunks say which units a lane adds: a matrix in F32's order gets those of its F32 rows)
+    const uint64_t rb = a.w.f32_order != 0 ? 2 * a.w.row_bytes : a.w.row_bytes;
     const int target_ctas  = scale_cu > 80 ? 2 * scale_cu : 160;
     const int min_nb_per_g = scale_cu > 80 ? 16 : 32;
     int       G            = 1;
@@ -1047,11 +1049,11 @@ inline q4f_plan q4f_plan_of(const q4a_mm & a, int TC, int force_g = 0, int force
         const int R   = 16 / G;
         int       nck = force_nck > 0 ? force_nck : 1;
         if (force_nck <= 0) {
-            while (q4f_stage_bytes(R, a.w.row_bytes, nck) > q4f_budget && a.w.n_in % (2 * nck * unit) == 0) {
+            while (q4f_stage_bytes(R, rb, nck) > q4f_budget && a.w.n_in % (2 * nck * unit) == 0) {
                 nck *= 2;
             }
         }
-        if (q4f_stage_bytes(R, a.w.row_bytes, nck) <= q4f_budget || G == 16 || force_g > 0) {
+        if (q4f_stage_bytes(R, rb, nck) <= q4f_budget || G == 16 || force_g > 0) {
             p.G   = G;
             p.nck = nck;
             break;

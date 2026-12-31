@@ -11,6 +11,8 @@
 //   q5_down     against q4k_dec_q5k: rows of 512 values, as above
 //   q5_pair     against q4k_shexp_gu_swiglu_q5k: gate, up and SwiGLU, rows of 2048 values
 //   q5_launcher which launches run it
+// and the router's products of BF16 weights that are F32 in the file (q4_wdesc::f32_order):
+//   f32_order   the bits of the F32 products, alone and with the shared expert's gate in one launch
 //
 // One source for every backend: the CPU emulation at widths 16, 32, 64 (-DQ4_GPU_EMU -DQ4_EMU_WARP=W) and a GPU
 // (nvcc -x cu / hipcc). Run from the repository root.
@@ -429,6 +431,64 @@ Q4T_CASE(q5_launcher) {
         }
     }
 #endif
+}
+
+Q4T_CASE(f32_order) {
+    q4t::rng            r(0x5d0a11ea);
+    const int           n_in = 2048, rows = 257;  // the router's rows, then the shared gate's one
+    std::vector<float>  wide((size_t) (n_in * rows));
+    std::vector<uint8_t> half(wide.size() * 2);
+    for (size_t i = 0; i < wide.size(); ++i) {  // any finite 16-bit value, zeros and subnormal ones too
+        uint32_t u = (r.u32() & 0x807f0000u) | ((uint32_t) (r.range(0, 15) == 0 ? 0 : r.range(100, 130)) << 23);
+        std::memcpy(&wide[i], &u, 4);
+        u >>= 16;
+        std::memcpy(&half[2 * i], &u, 2);
+    }
+    const q4t::dev_buf<float>   w32(wide), x(inputs(r, n_in, n_in + 4));
+    const q4t::dev_buf<uint8_t> w16(half);
+    q4t::dev_buf<float>         y((size_t) (8 * 260));
+    auto product = [&](bool is16, int first, int n_out, int T, int col) {
+        q4a_mm a{};
+        a.w.type      = is16 ? q4::T_BF16 : q4::T_F32;
+        a.w.n_in      = n_in;
+        a.w.n_out     = n_out;
+        a.w.row_bytes = q4::row_bytes(a.w.type, n_in);
+        a.w.f32_order = is16 ? 1 : 0;
+        a.w.data      = (is16 ? w16.p : reinterpret_cast<const uint8_t *>(w32.p)) + (uint64_t) first * a.w.row_bytes;
+        a.x           = x.p + col * (n_in + 4);
+        a.ldx         = n_in + 4;
+        a.y           = y.p + first;
+        a.ldy         = 260;
+        a.T           = T;
+        return a;
+    };
+    for (const int T : {1, 2, 3, 4, 8}) {
+        for (int col = 0; col + T <= 8; col += T) {
+            for (const bool alone : {false, true}) {
+                if (sanitized() && (T != 2 || col > 0 || alone)) {
+                    continue;
+                }
+                std::vector<float> got[2];
+                for (const bool is16 : {false, true}) {
+                    y.fill_bytes(0x5a);
+                    const q4a_mm a[2] = {product(is16, 0, 256, T, col), product(is16, 256, 1, T, col)};
+                    Q4T_CHECK(q4g_dec_mm_multi_supported(a, 2) && !q4g_dec_bf16_v2_multi_supported(a, 2),
+                              "the router's launch, 16 bits %d: not the one with F32's order", (int) is16);
+                    if (alone) {
+                        q4g_dec_mm((q4g_stream_t) 0, a[0]);
+                        q4g_dec_mm((q4g_stream_t) 0, a[1]);
+                    } else {
+                        q4g_dec_mm_multi((q4g_stream_t) 0, a, 2);
+                    }
+                    sync_dev();
+                    got[is16 ? 1 : 0] = y.download();
+                }
+                q4t::check_bits("router in 16 bits, T " + std::to_string(T) + ", column " + std::to_string(col) +
+                                    (alone ? ", alone" : ""),
+                                got[1], got[0]);
+            }
+        }
+    }
 }
 
 }  // namespace
