@@ -26,6 +26,11 @@
 //              epilogue applied to the kernel's own plain output
 //   parity     an FNV-1a hash of every result of "types" at T = 1, 3, 8 against the recorded value: the same bits at
 //              emulation widths 16, 32, 64, under SYCL and on a GPU (lane parity and device identity)
+//   q6k_wide   the Q6_K kernel in whole numbers with 8-byte loads (gpu/q4k_gemvf_wide.h, Pascal's) against q4k_gemvf
+//              with one 16-lane group a row, bit for bit: every code and scale, activation codes of every value and the
+//              largest ones, block factors that are zero, subnormal or not finite, every epilogue; which launches it
+//              takes, and that the launcher leaves the others alone (not under SYCL)
+//   q6k_wide_multi  the same for two or three matrices in one launch (gpu/q4g_gemvp.cu)
 //   launcher   refusals (q4f_check) and the context check of every instance
 //   bench      with Q4_GEMVF_BENCH=1 only: us per call and GB/s of the weight bytes at the real model's shapes, the
 //              canonical q4g_gemv alongside; weights rotated through copies of 64 MB or more (no L2 reuse)
@@ -42,6 +47,7 @@
 #else
 #    include "../../../src/qwen4moe/gpu/q4g_gemv.cu"
 #    include "../../../src/qwen4moe/gpu/q4g_gemvf.cu"
+#    include "../../../src/qwen4moe/gpu/q4g_gemvp.cu"
 #    include "../../../src/qwen4moe/gpu/q4g_elem.cu"
 #    include "../../../src/qwen4moe/gpu/q4g_moefast.cu"
 #    define Q4T_MOEFAST 1
@@ -59,6 +65,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -965,6 +972,233 @@ Q4T_CASE(parity) {
 }
 
 // ----------------------------------------------------------------------------------------------------------------
+// q6k_wide: gpu/q4k_gemvf_wide.h against q4k_gemvf with one group a row, bit for bit
+
+#if !defined(Q4_GPU_SYCL)
+// n_out rows of n_in values of Q6_K with every code and scale, some of them of -32 and -128 only, and factors that are
+// zero, subnormal, infinite or not a number
+std::vector<uint8_t> q6k_rows(q4t::rng & r, int n_in, int n_out) {
+    const uint16_t       kinds[] = {0x0000, 0x8000, 0x0001, 0x8001, 0x7c00, 0xfc00, 0x7e00};
+    const size_t         blocks  = (size_t) n_in / 256 * (size_t) n_out;
+    std::vector<uint8_t> bytes(blocks * 210);
+    for (auto & v : bytes) {
+        v = (uint8_t) r.u32();
+    }
+    for (size_t k = 0; k < blocks; ++k) {
+        uint8_t *    b   = bytes.data() + k * 210;
+        const size_t row = k / ((size_t) n_in / 256) % 16;
+        uint16_t     f   = (uint16_t) ((r.u32() & 0x83ffu) | ((uint32_t) r.range(0, 30) << 10));
+        if (row < 7 && r.range(0, 3) == 0) {
+            f = kinds[row];
+        }
+        if (row == 8 || row == 9) {  // codes 0 (that is -32), scales -128 or 127
+            std::memset(b, 0, 192);
+            std::memset(b + 192, row == 8 ? 0x80 : 0x7f, 16);
+        }
+        b[208] = (uint8_t) (f & 0xff);
+        b[209] = (uint8_t) (f >> 8);
+    }
+    return bytes;
+}
+
+// T rows of 16-bit activations with every code, also those no quantizer gives (-128); the second and the third have
+// the largest ones only, where the sums come closest to 2^24
+std::vector<float> wide_codes(q4t::rng & r, int n_in, int ldq, int T) {
+    std::vector<float> x((size_t) (T * ldq));
+    for (int c = 0; c < T; ++c) {
+        uint8_t * q = reinterpret_cast<uint8_t *>(x.data() + c * ldq);
+        for (int i = 0; i < 2 * n_in; ++i) {
+            q[i] = c == 1 ? 0x80 : c == 2 ? 0x7f : (uint8_t) r.u32();
+        }
+        for (int u = 0; u < n_in / 32; ++u) {
+            const float v = r.normal();
+            x[(size_t) (c * ldq + n_in / 2 + u)] = u % 13 == 5 ? 0.0f : c == 3 ? v * 1e-39f : v * 1e-4f;
+        }
+        for (int u = 0; u < n_in / 32; ++u) {
+            x[(size_t) (c * ldq + n_in / 2 + n_in / 32 + u)] = 0.0f;  // (the code sums: Q6_K has no offset)
+        }
+    }
+    return x;
+}
+
+Q4T_CASE(q6k_wide) {
+    q4t::rng                    r(0x6e3d1006);
+    const int                   shapes[][2] = {{1024, 512}, {2048, 512}, {2048, 1040}, {3072, 512}, {4096, 544}};
+    const std::vector<int32_t>  colv        = {3, 0, 2, 1};
+    const q4t::dev_buf<int32_t> cols(colv);
+    const q4t::dev_buf<float>   gates(std::vector<float>{0.5f, -1.25f, 0.0f, 3.0f});
+    size_t                      lead = 8;
+    for (const auto & s : shapes) {
+        const int n_in = s[0], n_out = s[1], ldq = (int) q4_xq_row_floats(n_in, 2), ldy = n_out + 3;
+        if (sanitized() && n_in != 1024) {
+            continue;
+        }
+        lead ^= 8;  // the rows need an 8-byte boundary; the reference kernel needs 16
+        const std::vector<uint8_t> bytes = q6k_rows(r, n_in, n_out);
+        const std::vector<float>   xh    = wide_codes(r, n_in, ldq, 5);
+        std::vector<uint8_t>       moved(lead, 0);
+        moved.insert(moved.end(), bytes.begin(), bytes.end());
+        const q4t::dev_buf<uint8_t> w0(bytes), w1(moved);
+        const q4t::dev_buf<float>   x(xh);
+        q4t::dev_buf<float>         y((size_t) (5 * ldy)), y2((size_t) (5 * ldy));
+        q4a_mm                      a{};
+        a.w.type      = q4::T_Q6_K;
+        a.w.n_in      = n_in;
+        a.w.n_out     = n_out;
+        a.w.row_bytes = q4::row_bytes(q4::T_Q6_K, n_in);
+        a.w.data      = w0.p;
+        a.x           = x.p;
+        a.ldx         = ldq;
+        a.y           = y.p;
+        a.ldy         = ldy;
+        auto run = [&](const std::function<void()> & launch) {  // everything a launch wrote, and did not
+            y.fill_bytes(0x5a);
+            y2.fill_bytes(0x5a);
+            launch();
+            sync_dev();
+            std::vector<float> v = y.download(), v2 = y2.download();
+            v.insert(v.end(), v2.begin(), v2.end());
+            return v;
+        };
+        auto both = [&](const std::string & what, q4a_mm m) {
+            const std::string name = "Q6_K wide " + std::to_string(n_in) + " x " + std::to_string(n_out) + ", " + what;
+            const auto want = run([&] { q4g_gemv_fast((q4g_stream_t) 0, m, 2, 1, n_in / 1024); });
+            m.w.data        = w1.p + lead;
+            Q4T_CHECK(q4f_wide_takes(m, 2), "%s: not taken", name.c_str());
+            Q4T_CHECK(q4f_wide_cols(m) == (m.T > 1 && n_out != 1040 ? 2 : 1), "%s: columns at once", name.c_str());
+            q4t::check_bits(name, run([&] { q4g_gemv_fast((q4g_stream_t) 0, m, 2, 0, 0, 0, true); }), want);
+        };
+        for (int T : {1, 2, 3, 4}) {
+            a.T = T;
+            if (T == 3 || !sanitized()) {  // (two columns, and one with nobody beside it)
+                both("T " + std::to_string(T), a);
+            }
+        }
+        if (sanitized()) {
+            continue;
+        }
+        q4a_mm m = a;
+        m.T      = 3;
+        m.cols   = cols.p;
+        both("gathered columns", m);
+        m           = a;
+        m.epi       = q4_epi_col;
+        m.col_scale = gates.p;
+        both("a factor a column", m);
+        m       = a;
+        m.epi   = q4_epi_scale_silu_lo;
+        m.alpha = 0.3f;
+        m.n_lo  = 77;
+        m.y2    = y2.p;
+        m.ldy2  = ldy;
+        both("two outputs", m);
+
+        // what it leaves alone
+        const std::pair<const char *, void (*)(q4a_mm &)> others[] = {
+            {"8 bits", nullptr},
+            {"type", [](q4a_mm & e) { e.w.type = q4::T_Q5_K; }},
+            {"rows", [](q4a_mm & e) { e.w.n_out -= 8; }},
+            {"half a set of blocks", [](q4a_mm & e) { e.w.n_in = 512, e.w.row_bytes = 2 * 210; }},
+            {"long rows", [](q4a_mm & e) { e.w.n_in = 5120, e.w.row_bytes = 20 * 210; }},
+            {"boundary", [](q4a_mm & e) { e.w.data += 4; }},
+            {"padded rows", [](q4a_mm & e) { e.w.row_bytes += 8; }},
+        };
+        for (const auto & o : others) {
+            q4a_mm e = a;
+            if (o.second != nullptr) {
+                o.second(e);
+            }
+            Q4T_CHECK(!q4f_wide_takes(e, o.second == nullptr ? 1 : 2), "Q6_K wide: takes %s", o.first);
+        }
+        // and the launches whose bits are not q4k_gemvf_direct's: more columns, fewer rows
+        for (const bool few : {false, true}) {
+            q4a_mm e = a;
+            e.T      = few ? 2 : 5;
+            e.w.n_out = few ? 496 : n_out;
+            q4t::check_bits("Q6_K " + std::to_string(n_in) + (few ? ", 496 rows" : ", T 5") + ": as without wide loads",
+                            run([&] { q4g_gemv_fast((q4g_stream_t) 0, e, 2, 0, 0, 0, true); }),
+                            run([&] { q4g_gemv_fast((q4g_stream_t) 0, e, 2, 0, 0, 0, false); }));
+        }
+    }
+}
+
+// q6k_wide_multi: two or three matrices of the same inputs in one launch (q4g_gemv_multi), as q4k_gemvf alone
+Q4T_CASE(q6k_wide_multi) {
+    q4t::rng  r(0x6e3d1007);
+    const int n_in = 2048, ldq = (int) q4_xq_row_floats(n_in, 2);
+    // the last but one has rows that do not fill work-groups of 256 threads, the last too few rows for this kernel
+    const std::vector<std::vector<int>> sets = {{512, 320, 256}, {768, 320}, {512, 272, 256}, {512, 256, 224}};
+    for (const std::vector<int> & outs : sets) {
+        if (sanitized() && outs != sets[1]) {
+            continue;
+        }
+        int rows = 0;
+        for (const int n : outs) {
+            rows += n;
+        }
+        const q4t::dev_buf<uint8_t> w(q6k_rows(r, n_in, rows));
+        const q4t::dev_buf<float>   x(wide_codes(r, n_in, ldq, 5));
+        q4t::dev_buf<float>         y((size_t) (5 * (rows + 3)));
+        const uint64_t              rb = q4::row_bytes(q4::T_Q6_K, n_in);
+        for (int T : {1, 2, 3, 5}) {
+            if (sanitized() && T != 2) {
+                continue;
+            }
+            std::vector<q4a_mm> a;
+            int                 at = 0;
+            for (const int n : outs) {
+                q4a_mm m{};
+                m.w.type      = q4::T_Q6_K;
+                m.w.n_in      = n_in;
+                m.w.n_out     = n;
+                m.w.row_bytes = rb;
+                m.w.data      = w.p + (uint64_t) at * rb;
+                m.x           = x.p;
+                m.ldx         = ldq;
+                m.y           = y.p + at;
+                m.ldy         = rows + 3;
+                m.T           = T;
+                a.push_back(m);
+                at += n;
+            }
+            const bool takes = rows >= 1024 && T <= 4, whole = outs[1] % 32 == 0;
+            y.fill_bytes(0x5a);
+            for (const q4a_mm & m : a) {  // (a launch it leaves alone: what q4g_gemv_multi gives without wide loads)
+                if (takes) {
+                    q4g_gemv_fast((q4g_stream_t) 0, m, 2, 1, n_in / 1024);
+                }
+            }
+            if (!takes) {
+                q4g_gemv_multi((q4g_stream_t) 0, a.data(), (int) a.size(), 2);
+            }
+            sync_dev();
+            const std::vector<float> want = y.download();
+            y.fill_bytes(0x5a);
+#if defined(Q4_GPU_EMU)
+            int launches = 0, wide = 0;
+            q4emu::launch_listener() = [&](const void * e) {
+                ++launches;
+                wide += e == (T > 1 && whole
+                                  ? reinterpret_cast<const void *>(&q4k_gemvm_q6k_wide_entry<q4f_wide_nt2, 2>)
+                                  : reinterpret_cast<const void *>(&q4k_gemvm_q6k_wide_entry<q4f_wide_nt, 1>));
+            };
+#endif
+            q4g_gemv_multi((q4g_stream_t) 0, a.data(), (int) a.size(), 2, 0, true);
+            sync_dev();
+#if defined(Q4_GPU_EMU)
+            q4emu::launch_listener() = nullptr;
+            Q4T_CHECK(launches == 1 && wide == (takes ? 1 : 0), "%d rows, T %d: %d launches, %d wide", rows, T,
+                      launches, wide);
+#endif
+            q4t::check_bits("Q6_K wide, " + std::to_string(outs.size()) + " in one launch, " + std::to_string(rows) +
+                                " rows, T " + std::to_string(T),
+                            y.download(), want);
+        }
+    }
+}
+#endif
+
+// ----------------------------------------------------------------------------------------------------------------
 // launcher refusals and instance checks
 
 template <class F> bool throws(const F & f) {
@@ -1023,6 +1257,8 @@ Q4T_CASE(launcher) {
         q4s_moevf_check(q4t::queue());
 #else
         q4g_gemv_fast_check();
+        q4g_gemv_fast_wide_check();
+        q4g_gemv_multi_wide_check();
         q4g_moevf_check();
 #endif
     } catch (const std::exception & ex) {

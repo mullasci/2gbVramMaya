@@ -9,16 +9,19 @@
 //   void q4g_hc_up_mix_tile(q4g_stream_t s, const q4a_hc_mix & a); the same bits by tiles (gpu/q4k_hc_tile.h), for the
 //                                                                  shapes of q4g_hc_up_mix_tile_supported; grid
 //                                                                  (ceil(n_embd/8), ceil(T/8)). The backend picks it
+//   void q4g_hc_up_mix_few(..., int groups);                       the same bits for one token or two at a time, Q6_K
+//                                                                  (gpu/q4k_hc_few.h); grid (at most groups, ceil(T/2))
 //   q4g_hc_combine: the residual scatter, including the four-stream vectorized CUDA prompt path
 //   void q4g_hc_check();                                           at context creation (rule R4): every instance the
 //                                                                  launchers use runs NT threads on this device
-//   void q4g_hc_tile_check();                                      the same for the tiled mixer's instances
+//   void q4g_hc_tile_check();                                      the same for the instances of those two mixers
 //
 // The launchers check their arguments, queue the kernel on the stream and check the launch (Q4G_CHECK on the last
 // error); a type without a decoder or a bad shape throws q4::error before anything is queued.
 
 #include "q4k_hc.h"
 #include "q4k_hc_amd.h"  // the AMD body of the stream mixer (a HIP build only; nothing else sees it)
+#include "q4k_hc_few.h"
 #include "q4k_hc_tile.h"
 
 #include <cstdlib>
@@ -40,6 +43,12 @@ template <int NT, uint32_t TYPE>
 __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_hc_up_mix_tile_entry(const q4a_hc_mix a) {
     Q4_DYNAMIC_SMEM(unsigned char, lds);
     q4k_hc_up_mix_tile<NT, TYPE>(q4_item(), lds, a);
+}
+
+template <int NT, int TC>
+__global__ void Q4_LAUNCH_BOUNDS(NT, 2) q4k_hc_up_mix_few_entry(const q4a_hc_mix a, int per) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_hc_up_mix_few<NT, TC>(q4_item(), lds, a, per);
 }
 
 template <int NT> __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_hc_combine_entry(const q4a_hc_combine a) {
@@ -133,12 +142,28 @@ void q4g_hc_up_mix_tile(q4g_stream_t s, const q4a_hc_mix & a) {
     Q4G_CHECK(Q4G(GetLastError)());
 }
 
+void q4g_hc_up_mix_few(q4g_stream_t s, const q4a_hc_mix & a, int groups) {
+    q4a_check_hc_mix(a);
+    if (groups < 1 || !q4g_hc_up_mix_few_supported(a)) {
+        throw q4::error("hc_up_mix_few: takes four streams of rank 256 and a width of whole fours, an 8-byte aligned "
+                        "Q6_K weight and 16-byte aligned low-rank rows (q4g_hc_up_mix takes the others)");
+    }
+    const int tc = a.T == 1 ? 1 : 2, per = q4hf_per(a.n_embd, groups);
+    void (*k)(const q4a_hc_mix, int) =
+        tc == 1 ? &q4k_hc_up_mix_few_entry<q4hf_nt, 1> : &q4k_hc_up_mix_few_entry<q4hf_nt, 2>;
+    const dim3 grid((unsigned) ((a.n_embd + per - 1) / per), (unsigned) ((a.T + tc - 1) / tc), 1u);
+    Q4_LAUNCH(k, grid, dim3((unsigned) q4hf_nt), (size_t) (tc * q4hf_rank) * sizeof(float), s, a, per);
+    Q4G_CHECK(Q4G(GetLastError)());
+}
+
 void q4g_hc_tile_check() {
 #define Q4_CASE(T)                                                                          \
     q4g_check_kernel(&q4k_hc_up_mix_tile_entry<q4k_hct_nt, q4::T_##T>, q4k_hct_nt,          \
                      "q4k_hc_up_mix_tile<128, " #T ">");
     Q4_HCT_TYPES(Q4_CASE)
 #undef Q4_CASE
+    q4g_check_kernel(&q4k_hc_up_mix_few_entry<q4hf_nt, 1>, q4hf_nt, "q4k_hc_up_mix_few<256, 1>");
+    q4g_check_kernel(&q4k_hc_up_mix_few_entry<q4hf_nt, 2>, q4hf_nt, "q4k_hc_up_mix_few<256, 2>");
 }
 
 #if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)

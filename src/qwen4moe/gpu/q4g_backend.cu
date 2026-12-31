@@ -45,6 +45,7 @@
 #include "q4k_pf_tc.h"
 #include "q4k_hc.h"
 #include "q4k_head.h"
+#include "q4k_hc_few.h"
 #include "q4k_hc_tile.h"
 #include "q4k_gemm_wide.h"
 #include "q4k_hc_wide.h"
@@ -570,9 +571,15 @@ class q4g_ops final : public q4g_ops_base,
                 q4g_moe_ram_check();
                 q4g_moef_ram_check();
             }
+            // A kernel's code goes to the card when it is checked, and its place there costs or saves time: with eight
+            // of those below ahead of a prompt's kernels a GTX 1050 read 1% more slowly. So new ones come last.
             if (is_pascal(d)) {
                 (void) stream(q4_launch{d, q4_queue_compute});
                 q4g_hc_tile_check();
+                q4g_gemv_fast_wide_check();
+                q4g_gemv_multi_wide_check();
+                q4g_dec_q5k_wide_check();
+                q4g_gdn_rows_check();
             }
         }
         tc_.resize((size_t) n_devices());
@@ -1326,7 +1333,7 @@ class q4g_ops final : public q4g_ops_base,
                 }
             }
             if (gfast) {
-                q4g_gemv_fast(s, k, P_eff, 0, 0, gpu_caps(l.dev).scale_n_cu());
+                q4g_gemv_fast(s, k, P_eff, 0, 0, gpu_caps(l.dev).scale_n_cu(), is_pascal(l.dev));
             } else if (xfast) {
                 q4g_gemv_exact(s, k, 0, 0, a.T <= 8 && tiled_gemvx(l.dev), gpu_caps(l.dev).scale_n_cu(),
                                is_pascal(l.dev));
@@ -1786,7 +1793,7 @@ class q4g_ops final : public q4g_ops_base,
                 c[i].ldx = (int32_t) ldq;
             }
         }
-        q4g_gemv_multi(s, c, n, P, gpu_caps(l.dev).scale_n_cu());
+        q4g_gemv_multi(s, c, n, P, gpu_caps(l.dev).scale_n_cu(), is_pascal(l.dev));
     }
     void quant_q8(const q4_launch & l, const q4a_mm & a) override { q4g_quant_q8(st(l), a); }
     void norm(const q4_launch & l, const q4a_norm & a) override {
@@ -2068,8 +2075,12 @@ class q4g_ops final : public q4g_ops_base,
             return;
         }
 #endif
-        // the canonical bits, faster: for a prompt, then for any number of tokens
-        if (is_pascal(l.dev) && a.mix.T > 8 && q4g_hc_up_mix_wide_supported(a.mix)) {
+        // the canonical bits, faster: for a few tokens, for a prompt, then for any other launch
+        if (is_pascal(l.dev) && a.mix.T <= 4 && q4g_hc_up_mix_few_supported(a.mix)) {
+            q4g_hc_up_mix_few(s, a.mix, 2 * gpu_caps(l.dev).n_cu);
+            return;
+        }
+        if (is_pascal(l.dev) && a.mix.T > 2 && q4g_hc_up_mix_wide_supported(a.mix)) {
             q4g_hc_up_mix_wide(s, a.mix);
             return;
         }
@@ -2308,7 +2319,8 @@ class q4g_ops final : public q4g_ops_base,
         q4g_dense8_note(gate.w);
         q4g_dense8_note(up.w);
         if (decmm_ && tls().fast && q4g_shexp_gu_swiglu_supported(gate, up, y)) {
-            q4g_shexp_gu_swiglu(st(l), gate, up, y, gpu_caps(l.dev).scale_n_cu());
+            q4g_shexp_gu_swiglu(st(l), gate, up, y, gpu_caps(l.dev).scale_n_cu(),
+                                is_pascal(l.dev) ? 2 * gpu_caps(l.dev).n_cu : 0);
             return true;
         }
         return false;
@@ -2401,7 +2413,7 @@ class q4g_ops final : public q4g_ops_base,
         if (gdnfast_ && any_fast_.load(std::memory_order_relaxed) && q4g_gdn_fast_supported(g)) {
             const int sched = gpu_caps(l.dev).sched_units();
             if (tls().kernels2 && sched <= 2 * g.Hv) {
-                q4g_gdn_step_t1_v2(st(l), g, sched);
+                q4g_gdn_step_t1_v2(st(l), g, sched, is_pascal(l.dev));
                 kernels2_launches_.fetch_add(1, std::memory_order_relaxed);
                 q4g_kernels2_global_counter().fetch_add(1, std::memory_order_relaxed);
                 return true;
@@ -3257,9 +3269,10 @@ class q4g_ops final : public q4g_ops_base,
 #endif
     }
     // Pascal: by default the kernels that read the weights in blocks take the place of those whose bits they give
-    // (experts in RAM; the exact GEMV by tiles or with 8-byte loads; the decode GEMV of Q8_0 with 8-byte loads; the
-    // hyper-connection mixer by tiles), and so do those that read FP16 KV rows 16 bytes at a time (the indexer's
-    // scores, the attention of up to 8 tokens), as measured on a GTX 1050.
+    // (experts in RAM; the exact GEMV by tiles or with 8-byte loads; the decode GEMV of Q8_0, the fast one of Q6_K and
+    // the shared expert's of Q5_K with 8- and 16-byte loads; the hyper-connection mixer for a few tokens, for more and
+    // by tiles), and so do the recurrent layers' scan a row at a time and those that read FP16 KV rows 16 bytes at a
+    // time (the indexer's scores, the attention of up to 8 tokens), as measured on a GTX 1050.
     bool is_pascal(int dev) const {
         const int cc = gpu_caps(dev).cc;  // (0 off CUDA)
         return cc >= 60 && cc < 70;

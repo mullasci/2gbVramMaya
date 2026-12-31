@@ -10,6 +10,7 @@
 //
 // A bad set (q4g_mm_multi_supported / q4f_check) throws q4::error before anything is queued.
 //
+#include "q4k_gemvf_wide.h"
 #include "q4k_gemvp.h"
 
 #include <string>
@@ -19,6 +20,16 @@ __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_gemvm_entry(const q4a_gemvf a, const q4
                                                      int s1) {
     Q4_DYNAMIC_SMEM(unsigned char, lds);
     q4k_gemvm<NT, TYPE, TC, P>(q4_item(), lds, a, b, c, s0, s1);
+}
+
+template <int NT, int TC>
+__global__ void Q4_LAUNCH_BOUNDS(NT) q4k_gemvm_q6k_wide_entry(const q4a_mm a, const q4a_mm b, const q4a_mm c, int s0,
+                                                              int s1) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    const q4_item  it;
+    const int      bx = it.bx();
+    const q4a_mm & m  = bx < s0 ? a : bx < s0 + s1 ? b : c;
+    q4k_gemvf_q6k_wide<NT, TC>(it, lds, m, bx < s0 ? 0 : bx < s0 + s1 ? s0 : s0 + s1);
 }
 
 #if defined(Q4_GPU_CUDA)
@@ -64,10 +75,30 @@ q4a_gemvf q4g_gemvm_args(const q4a_mm & a, const q4f_plan & p) {
 
 }  // namespace
 
-void q4g_gemv_multi(q4g_stream_t s, const q4a_mm * a, int n, int prec, int scale_cu) {
+void q4g_gemv_multi(q4g_stream_t s, const q4a_mm * a, int n, int prec, int scale_cu, bool wide_loads) {
     if (!q4g_mm_multi_supported(a, n)) {
         throw q4::error("q4g_gemv_multi: the projections must share one type, n_in, T and the input rows, with a "
                         "plain epilogue and distinct outputs");
+    }
+    int  rows = 0, tc = 2;
+    bool wide = wide_loads && a[0].T <= 4;
+    for (int i = 0; i < n; ++i) {
+        rows += a[i].w.n_out;
+        wide = wide && q4f_wide_takes(a[i], prec);
+        tc   = q4f_wide_cols(a[i]) < tc ? q4f_wide_cols(a[i]) : tc;
+    }
+    if (wide && rows >= 1024) {  // (else q4k_gemvm_direct, whose bits it has, would not run)
+        for (int i = 0; i < n; ++i) {
+            q4f_check(a[i], prec, "gemv_multi");
+        }
+        const int nt = tc == 1 ? q4f_wide_nt : q4f_wide_nt2, per = nt / 8;
+        const int s0 = a[0].w.n_out / per, s1 = a[1].w.n_out / per;
+        void (*k)(const q4a_mm, const q4a_mm, const q4a_mm, int, int) =
+            tc == 1 ? &q4k_gemvm_q6k_wide_entry<q4f_wide_nt, 1> : &q4k_gemvm_q6k_wide_entry<q4f_wide_nt2, 2>;
+        Q4_LAUNCH(k, dim3((unsigned) (rows / per), (unsigned) ((a[0].T + tc - 1) / tc)), dim3((unsigned) nt),
+                  q4f_wide_lds(a[0], tc), s, a[0], a[1], n == 3 ? a[2] : q4a_mm{}, s0, s1);
+        Q4G_CHECK(Q4G(GetLastError)());
+        return;
     }
 #if defined(Q4_GPU_CUDA)
     if (a[0].T >= 1 && a[0].T <= 4 && (a[0].w.n_in % 256) == 0 &&
@@ -141,6 +172,11 @@ void q4g_gemv_multi(q4g_stream_t s, const q4a_mm * a, int n, int prec, int scale
         default: throw q4::error("q4g_gemv_multi: no fast GEMV for this type");
     }
     Q4G_CHECK(Q4G(GetLastError)());
+}
+
+void q4g_gemv_multi_wide_check() {
+    q4g_check_kernel(&q4k_gemvm_q6k_wide_entry<q4f_wide_nt, 1>, q4f_wide_nt, "q4k_gemvm_q6k_wide<128, 1>");
+    q4g_check_kernel(&q4k_gemvm_q6k_wide_entry<q4f_wide_nt2, 2>, q4f_wide_nt2, "q4k_gemvm_q6k_wide<256, 2>");
 }
 
 void q4g_gemv_multi_check() {

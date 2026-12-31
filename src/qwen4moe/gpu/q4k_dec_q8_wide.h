@@ -3,8 +3,9 @@
 // gpu/q4k_dec_q8_wide.h - the decode GEMV of a Q8_0 weight with 8-byte loads and the inputs in group-local memory: the
 // bits of q4k_dec_q8_0<8, TC> (gpu/q4k_dec_mm.h).
 //
-//   q4k_dec_q8_0_wide<NT, STEPS>   grid (work-groups, T), NT = 256: `per` rows of 1024 STEPS values and one column, 16
-//                                  rows at a time
+//   q4k_dec_q8_0_wide<NT, STEPS>   grid (T, work-groups), NT = 256: `per` rows of 1024 STEPS values and one column, 16
+//                                  rows at a time. The columns of the same rows are neighbours in the grid, so they run
+//                                  at the same time and the card's cache has the weights for all after the first
 //
 // Why: q4k_dec_q8_0 gives every row a work-group of its own, which loads all inputs from global memory again (32 KB
 // beside the 8.7 KB of a row of 8192 weights), and the weights two bytes at a time, with a conversion for each of them.
@@ -83,13 +84,13 @@ Q4_DEV void q4k_dec_q8_0_wide(const q4_item & it, unsigned char * lds, const q4a
     // The inputs, 16 bytes a place. Values 4 c .. 4 c + 3 of the two blocks of thread `part` (c < 16) lie at place
     // 8 c + part % 8 of its half of the step, so that eight neighbouring threads read eight neighbouring places. All
     // loads are on their way, the first step's weights too, before the first one is waited for.
-    const float * x = a.x + (int64_t) it.by() * a.ldx + 4 * ((tid & 128) | ((tid & 7) << 4) | ((tid >> 3) & 15));
+    const float * x = a.x + (int64_t) it.bx() * a.ldx + 4 * ((tid & 128) | ((tid & 7) << 4) | ((tid >> 3) & 15));
     float4        v[STEPS];
     Q4_UNROLL
     for (int k = 0; k < STEPS; ++k) {
         v[k] = q4x_rd16(x + 1024 * k);
     }
-    const int       first = it.bx() * per, left = a.w.n_out - first, rows = left < per ? left : per;
+    const int       first = it.by() * per, left = a.w.n_out - first, rows = left < per ? left : per;
     const uint8_t * p     = a.w.data + (uint64_t) (uint32_t) (first + team) * rb + (68 * part - (odd ? 4 : 0));
     q4d_q8_words    w;
     if (team < rows) {
@@ -151,7 +152,7 @@ Q4_DEV void q4k_dec_q8_0_wide(const q4_item & it, unsigned char * lds, const q4a
         for (int i = 1; i < 16; ++i) {
             y = y + s[i];
         }
-        q4k_mm_store<q4::T_Q8_0>(a, first + tid, it.by(), y);
+        q4k_mm_store<q4::T_Q8_0>(a, first + tid, it.bx(), y);
     }
 }
 

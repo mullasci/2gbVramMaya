@@ -6,6 +6,7 @@
 //
 #include "q4g_p4.h"
 #include "q4k_dec_mm.h"
+#include "q4k_dec_q5_wide.h"
 #include "q4k_dec_q8_wide.h"
 #include "q4k_i8g128_imma.h"
 #include "q4k_i8g128_imma_check.h"
@@ -256,6 +257,13 @@ template <int G32, int TC> __global__ void Q4_LAUNCH_BOUNDS(q4k_dec_nt) q4k_dec_
 }
 
 // (Two work-groups a multiprocessor: the registers must leave room for both, as the launcher counts on them.)
+template <int G, int STEPS, int TC, bool PAIR>
+__global__ void Q4_LAUNCH_BOUNDS(q4d_q5w_nt, 2) q4k_dec_q5k_wide_entry(const q4a_mm a, const q4a_mm up, float * y,
+                                                                       int per) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_dec_q5k_wide<G, STEPS, TC, PAIR>(q4_item(), lds, a, up, y, per);
+}
+
 template <int NT, int STEPS> __global__ void Q4_LAUNCH_BOUNDS(NT, 2) q4k_dec_q8_0_wide_entry(const q4a_mm a, int per) {
     Q4_DYNAMIC_SMEM(unsigned char, lds);
     q4k_dec_q8_0_wide<NT, STEPS>(q4_item(), lds, a, per);
@@ -1214,7 +1222,20 @@ static void q4g_dec_q8_0_wide(q4g_stream_t s, const q4a_mm & a, int groups) {
         case 4096: k = &q4k_dec_q8_0_wide_entry<q4d_wide_nt, 4>; break;
         default: k = &q4k_dec_q8_0_wide_entry<q4d_wide_nt, 8>; break;
     }
-    Q4_LAUNCH(k, dim3(grid, (unsigned) a.T), dim3((unsigned) q4d_wide_nt), q4d_wide_lds(a, per), s, a, per);
+    Q4_LAUNCH(k, dim3((unsigned) a.T, grid), dim3((unsigned) q4d_wide_nt), q4d_wide_lds(a, per), s, a, per);
+    Q4G_CHECK(Q4G(GetLastError)());
+}
+
+// Launches that q4d_q5w_takes: the shared expert's gate and up with its SwiGLU, and its way down.
+static void q4g_dec_q5k_wide(q4g_stream_t s, const q4a_mm & a, const q4a_mm * up, float * y, int groups) {
+    const int      per  = q4d_q5w_rows(a.w.n_out, groups);
+    const int      sums = a.T * (up != nullptr ? 2 * 8 : 4);
+    const unsigned grid = (unsigned) ((a.w.n_out + per - 1) / per);
+    void (*k)(const q4a_mm, const q4a_mm, float *, int) =
+        up != nullptr ? (a.T == 1 ? &q4k_dec_q5k_wide_entry<4, 2, 1, true> : &q4k_dec_q5k_wide_entry<4, 2, 2, true>)
+                      : (a.T == 1 ? &q4k_dec_q5k_wide_entry<2, 1, 1, false> : &q4k_dec_q5k_wide_entry<2, 1, 2, false>);
+    Q4_LAUNCH(k, dim3(grid), dim3((unsigned) q4d_q5w_nt), (size_t) (a.T * a.w.n_in + per * sums) * sizeof(float), s, a,
+              up != nullptr ? *up : q4a_mm{}, y, per);
     Q4G_CHECK(Q4G(GetLastError)());
 }
 
@@ -1306,6 +1327,10 @@ void q4g_dec_mm(q4g_stream_t s, const q4a_mm & a, int scale_cu, int wide_groups)
         Q4_LAUNCH(k, dim3((unsigned) grid), dim3((unsigned) q4k_dec_nt), qlds, s, a);
     } else if (a.w.type == q4::T_Q5_K) {
         const int nb = a.w.n_in / 256;
+        if (wide_groups > 0 && q4d_q5w_takes(a, q4g_dec_qk_g(a.w.n_out, nb, scale_cu), false)) {
+            q4g_dec_q5k_wide(s, a, nullptr, nullptr, wide_groups);
+            return;
+        }
 #if defined(Q4_GPU_CUDA)
         if (tc == 1) {
             const int    g16  = q4g_dec_qk_g(a.w.n_out, nb, scale_cu);
@@ -1553,7 +1578,8 @@ void q4g_dec_mm_multi(q4g_stream_t s, const q4a_mm * a, int n, int scale_cu) {
     Q4G_CHECK(Q4G(GetLastError)());
 }
 
-void q4g_shexp_gu_swiglu(q4g_stream_t s, const q4a_mm & gate, const q4a_mm & up, float * y, int scale_cu) {
+void q4g_shexp_gu_swiglu(q4g_stream_t s, const q4a_mm & gate, const q4a_mm & up, float * y, int scale_cu,
+                         int wide_groups) {
     q4a_check_mm(gate, "gemv");
     q4a_check_mm(up, "gemv");
     const int tc = q4_gemv_tc(gate.T);
@@ -1573,6 +1599,10 @@ void q4g_shexp_gu_swiglu(q4g_stream_t s, const q4a_mm & gate, const q4a_mm & up,
     }
 #endif
     const int g32 = q4g_shexp_g32(gate.w.n_out, scale_cu);
+    if (wide_groups > 0 && q4d_q5w_takes(gate, g32, true) && q4d_q5w_takes(up, g32, true)) {
+        q4g_dec_q5k_wide(s, gate, &up, y, wide_groups);
+        return;
+    }
     const int    rpb  = 8 / g32;
     const int    grid = (gate.w.n_out + rpb - 1) / rpb;
     const size_t lds  = (size_t) (32 * tc) * sizeof(float);
@@ -2190,6 +2220,13 @@ int q4g_i8g128_imma_test_run_selftest(bool inject_fault, std::string & why,
     return (int) q4k_i8_imma_chk::run_i8g128_imma_selftest(lg, lm, why, inject_fault, out_cov, inject_alloc_fail);
 }
 #endif
+
+void q4g_dec_q5k_wide_check() {
+    q4g_check_kernel(&q4k_dec_q5k_wide_entry<4, 2, 1, true>, q4d_q5w_nt, "q4k_dec_q5k_wide<4, 2, 1, true>");
+    q4g_check_kernel(&q4k_dec_q5k_wide_entry<4, 2, 2, true>, q4d_q5w_nt, "q4k_dec_q5k_wide<4, 2, 2, true>");
+    q4g_check_kernel(&q4k_dec_q5k_wide_entry<2, 1, 1, false>, q4d_q5w_nt, "q4k_dec_q5k_wide<2, 1, 1, false>");
+    q4g_check_kernel(&q4k_dec_q5k_wide_entry<2, 1, 2, false>, q4d_q5w_nt, "q4k_dec_q5k_wide<2, 1, 2, false>");
+}
 
 void q4g_dec_mm_check() {
 #define Q4_DEC_CHK_TC(FN, G, NAME)                                                                  \

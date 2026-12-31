@@ -7,6 +7,10 @@
 //               that are zero, subnormal or not finite, every epilogue; nothing else is written
 //   launcher    q4g_dec_mm runs this kernel only when it is given work-groups to share the rows among, and only for a
 //               launch the kernel can take; the bits are q4k_dec_q8_0's either way; the context check
+// and the shared expert's products of Q5_K weights with 16-byte loads (gpu/q4k_dec_q5_wide.h):
+//   q5_down     against q4k_dec_q5k: rows of 512 values, as above
+//   q5_pair     against q4k_shexp_gu_swiglu_q5k: gate, up and SwiGLU, rows of 2048 values
+//   q5_launcher which launches run it
 //
 // One source for every backend: the CPU emulation at widths 16, 32, 64 (-DQ4_GPU_EMU -DQ4_EMU_WARP=W) and a GPU
 // (nvcc -x cu / hipcc). Run from the repository root.
@@ -23,6 +27,7 @@
 #include <cstring>
 #include <functional>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -271,7 +276,159 @@ Q4T_CASE(launcher) {
     Q4T_CHECK(q4d_wide_takes(a) && !q4d_wide_takes(gathered) && !q4d_wide_takes(table) && !q4d_wide_takes(other),
               "gathered columns, a table of experts or another type: taken");
     q4g_dec_mm_check();
+    q4g_dec_q5k_wide_check();
     q4t::record("dec q8_0 wide, context check", "F", 0.0, 0.0, true, "every instance runs its threads");
+}
+
+// rows of Q5_K from every code and scale; `odd` as in q8_bytes, for either factor
+std::vector<uint8_t> q5_bytes(q4t::rng & r, int n_in, int n_out, bool odd) {
+    const size_t         per = (size_t) n_in / 256, blocks = per * (size_t) n_out;
+    std::vector<uint8_t> b(blocks * 176);
+    for (auto & v : b) {
+        v = (uint8_t) r.u32();
+    }
+    const uint16_t kinds[] = {0x0000, 0x8000, 0x0001, 0x8001, 0x7c00, 0xfc00, 0x7e00};
+    for (size_t k = 0; k < blocks; ++k) {
+        uint8_t *    block = b.data() + k * 176;
+        const size_t row   = k / per % 8;
+        for (int i = 0; i < 2; ++i) {
+            uint16_t d = (uint16_t) ((r.u32() & 0x83ffu) | ((uint32_t) r.range(0, 30) << 10));
+            if (odd && row < 7 && r.range(0, 3) == 0) {
+                d = kinds[row];
+            }
+            std::memcpy(block + 2 * i, &d, 2);
+        }
+        if (odd && r.range(0, 3) == 0) {  // the scales, or the codes, all zero or all at their largest
+            const bool scales = r.range(0, 1) != 0;
+            std::memset(block + (scales ? 4 : 16), r.range(0, 1) != 0 ? 0xff : 0x00, scales ? 12 : 160);
+        }
+    }
+    return b;
+}
+
+q4a_mm q5_product(const uint8_t * w, const float * x, float * y, int n_in, int n_out, int ldx, int ldy) {
+    q4a_mm a{};
+    a.w.type      = q4::T_Q5_K;
+    a.w.n_in      = n_in;
+    a.w.n_out     = n_out;
+    a.w.row_bytes = q4::row_bytes(q4::T_Q5_K, n_in);
+    a.w.data      = w;
+    a.x           = x;
+    a.ldx         = ldx;
+    a.y           = y;
+    a.ldy         = ldy;
+    a.T           = 1;
+    return a;
+}
+
+// one row; turns that are full, that end within a team of rows, and more rows than a work-group takes
+const std::vector<std::pair<int, int>> & q5_shapes() {
+    static const std::vector<std::pair<int, int>> all = {{1, 10}, {40, 2}, {23, 10}, {35, 1}, {512, 10}, {300, 1}};
+    static const std::vector<std::pair<int, int>> few = {{21, 1}, {5, 2}};
+    return sanitized() ? few : all;
+}
+
+Q4T_CASE(q5_down) {
+    q4t::rng r(0x5d0a11e7);
+    for (const auto & s : q5_shapes()) {
+        const int n_in = 512, n_out = s.first, ldx = n_in + 4, ldy = n_out + 3;
+        for (const bool odd : {false, true}) {
+            buffers d{q4t::dev_buf<uint8_t>(q5_bytes(r, n_in, n_out, odd)), q4t::dev_buf<float>(inputs(r, n_in, ldx)),
+                      q4t::dev_buf<float>((size_t) (8 * ldy)), q4t::dev_buf<float>((size_t) (8 * ldy))};
+            for (int c = 0; c < (sanitized() ? 2 : 8); ++c) {  // every kind of inputs, one column and two
+                for (int T = 1; T <= 2 && c + T <= 8; ++T) {
+                    q4a_mm a = q5_product(d.w.p, d.x.p + c * ldx, d.y.p, n_in, n_out, ldx, ldy);
+                    a.T      = T;
+                    a.epi    = c % 2 != 0 ? q4_epi_scale : q4_epi_none;
+                    a.alpha  = c % 2 != 0 ? 0.3f : 1.0f;
+                    const std::string name = "q5_K wide down, " + std::to_string(n_out) + " rows" +
+                                             (odd ? ", odd factors" : "") + ", column " + std::to_string(c) + ", T " +
+                                             std::to_string(T);
+                    const auto want = run(d, [&] { q4g_dec_mm((q4g_stream_t) 0, a); });
+                    q4t::check_bits(name, run(d, [&] { q4g_dec_mm((q4g_stream_t) 0, a, 0, s.second); }), want);
+                }
+            }
+        }
+    }
+}
+
+Q4T_CASE(q5_pair) {
+    q4t::rng r(0x5d0a11e8);
+    for (const auto & s : q5_shapes()) {
+        const int n_in = 2048, n_out = s.first, ldx = n_in + 4;
+        for (const bool odd : {false, true}) {
+            const q4t::dev_buf<uint8_t> up(q5_bytes(r, n_in, n_out, odd));
+            buffers d{q4t::dev_buf<uint8_t>(q5_bytes(r, n_in, n_out, odd)), q4t::dev_buf<float>(inputs(r, n_in, ldx)),
+                      q4t::dev_buf<float>((size_t) (3 * n_out)), q4t::dev_buf<float>(1)};
+            for (int c = 0; c < (sanitized() ? 2 : 8); ++c) {
+                for (int T = 1; T <= 2 && c + T <= 8; ++T) {
+                    q4a_mm g = q5_product(d.w.p, d.x.p + c * ldx, d.y.p, n_in, n_out, ldx, n_out), u = g;
+                    g.T = u.T = T;
+                    u.w.data  = up.p;
+                    const std::string name = "q5_K wide gate and up, " + std::to_string(n_out) + " rows" +
+                                             (odd ? ", odd factors" : "") + ", column " + std::to_string(c) + ", T " +
+                                             std::to_string(T);
+                    const auto want = run(d, [&] { q4g_shexp_gu_swiglu((q4g_stream_t) 0, g, u, d.y.p); });
+                    q4t::check_bits(
+                        name, run(d, [&] { q4g_shexp_gu_swiglu((q4g_stream_t) 0, g, u, d.y.p, 0, s.second); }), want);
+                }
+            }
+        }
+    }
+}
+
+Q4T_CASE(q5_launcher) {
+    q4t::rng              r(0x5d0a11e9);
+    q4t::dev_buf<uint8_t> w(q5_bytes(r, 2048, 16, false)), w2(q5_bytes(r, 2048, 16, false));
+    q4t::dev_buf<float>   x(q4t::normal_vec(r, 3 * 2052)), y(64);
+    const int32_t         col  = 0;
+    const uint8_t * const none = nullptr;
+    const q4a_mm          a = q5_product(w.p, x.p, y.p, 512, 16, 516, 16);
+    const q4a_mm          b = q5_product(w.p, x.p, y.p, 2048, 16, 2052, 16);
+    Q4T_CHECK(q4d_q5w_takes(a, 2, false) && q4d_q5w_takes(b, 4, true), "the shared expert's shapes: not taken");
+    Q4T_CHECK(!q4d_q5w_takes(a, 1, false) && !q4d_q5w_takes(b, 2, true), "rows in other groups: taken");
+    const std::pair<const char *, std::function<void(q4a_mm &)>> others[] = {
+        {"another type", [](q4a_mm & e) { e.w.type = q4::T_Q4_K; }},
+        {"longer rows", [](q4a_mm & e) { e.w.n_in *= 2; }},
+        {"padded rows", [](q4a_mm & e) { e.w.row_bytes += 16; }},
+        {"three columns", [](q4a_mm & e) { e.T = 3; }},
+        {"a table of experts", [&](q4a_mm & e) { e.w.experts = &none; }},
+        {"a weight at an 8-byte boundary", [](q4a_mm & e) { e.w.data += 8; }},
+        {"gathered columns", [&](q4a_mm & e) { e.cols = &col; }},
+        {"inputs at a 4-byte boundary", [](q4a_mm & e) { e.x += 1; }},
+        {"columns of an odd stride", [](q4a_mm & e) { e.ldx += 1; }},
+    };
+    for (const auto & o : others) {
+        q4a_mm e = a, f = b;
+        o.second(e);
+        o.second(f);
+        Q4T_CHECK(!q4d_q5w_takes(e, 2, false) && !q4d_q5w_takes(f, 4, true), "%s: taken", o.first);
+    }
+#if defined(Q4_GPU_EMU)
+    q4a_mm u = b;
+    u.w.data = w2.p;
+    for (const int groups : {0, 10}) {
+        for (int T = 1; T <= 2; ++T) {
+            int  wide = 0, launches = 0;
+            auto is   = [](const void * e, auto k) { return e == reinterpret_cast<const void *>(k); };
+            q4emu::launch_listener() = [&](const void * e) {
+                ++launches;
+                wide += T == 1 ? is(e, &q4k_dec_q5k_wide_entry<2, 1, 1, false>) ||
+                                     is(e, &q4k_dec_q5k_wide_entry<4, 2, 1, true>)
+                               : is(e, &q4k_dec_q5k_wide_entry<2, 1, 2, false>) ||
+                                     is(e, &q4k_dec_q5k_wide_entry<4, 2, 2, true>);
+            };
+            q4a_mm e = a, g = b, v = u;
+            e.T = g.T = v.T = T;
+            q4g_dec_mm((q4g_stream_t) 0, e, 0, groups);
+            q4g_shexp_gu_swiglu((q4g_stream_t) 0, g, v, y.p, 0, groups);
+            sync_dev();
+            q4emu::launch_listener() = nullptr;
+            Q4T_CHECK(launches == 2 && wide == (groups > 0 ? 2 : 0), "%d work-groups, T %d: %d of %d launches wide",
+                      groups, T, wide, launches);
+        }
+    }
+#endif
 }
 
 }  // namespace

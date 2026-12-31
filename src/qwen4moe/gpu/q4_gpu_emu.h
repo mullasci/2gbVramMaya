@@ -273,6 +273,15 @@ struct block_engine {
         throw kernel_abort{};
     }
 
+    // A load of n bytes at a time needs an address that is a multiple of n. A device faults or reads other bytes where
+    // it is not, and the CPU this runs on does not mind: the kernels' helpers for such loads ask here.
+    void check_boundary(const void * p, unsigned n) {
+        if (((uintptr_t) p & (n - 1)) != 0) {
+            guard g(*this);
+            fail("a load of " + std::to_string(n) + " bytes off its boundary");
+        }
+    }
+
     // the engine lock is held, the calling thread is about to wait: if no thread runs, nothing can complete a barrier
     void check_deadlock() {
         if (running != 0) {

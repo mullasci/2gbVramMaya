@@ -6,7 +6,10 @@
 //                  T 1 to 65, merged and separate projections, a random starting state, a slot other than 0;
 //   - gdn_steps    one step of T inputs = T steps of one = any cut into sub-steps (B), the other slots untouched;
 //   - gdn_window   a verify window that notes what its tokens change (q4a_gdn_log) = a step a token, for every number
-//                  of tokens kept (B): the canonical scan, and the two fast kernels at the real head size;
+//                  of tokens kept (B): the canonical scan, and the fast kernels at the real head size;
+//   - gdn_rows     the scan and output that goes through the state a row at a time (Pascal's, one token or two)
+//                  against the one that loads a head at once (B): the outputs, the state, the windows with notes and
+//                  with whole snapshots; and which steps run it;
 //   - gdn_ref      each loadable tiny model (full, split, sparse, wide) through q4::ref_engine over 600 inputs in
 //                  micro-batches of 256: the kernels on the dumped inputs (conv_output_raw B, conv_output_silu U(2),
 //                  q/k_conv_predelta U(4), beta_sigmoid U(2), gate U(4), final_output from attn_output U(8), the
@@ -54,6 +57,7 @@
 #include <memory>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -571,14 +575,15 @@ Q4T_CASE(gdn_steps) {
 #if defined(Q4T_HAVE_GDN_LOG)
 Q4T_CASE(gdn_window) {
     tally tl;
-    enum { canonical, t1, t1_v2 };
+    enum { canonical, t1, t1_v2, t1_rows };
     struct sh {
         const char * tag;
         int          Hk, Hv, S, kind;
     };
     const sh shapes[] = { { "canonical 2/6/16", 2, 6, 16, canonical }, { "canonical 2/4/32", 2, 4, 32, canonical },
                           { "canonical 2/4/128", 2, 4, 128, canonical }, { "fast 2/4/128", 2, 4, 128, t1 },
-                          { "fast, one kernel 2/4/128", 2, 4, 128, t1_v2 } };
+                          { "fast, one kernel 2/4/128", 2, 4, 128, t1_v2 },
+                          { "fast, by rows 2/4/128", 2, 4, 128, t1_rows } };
     for (const sh & s : shapes) {
         const q4c_gdn_dims d{ s.Hk, s.Hv, s.S, 4, 1e-6f };
         q4t::rng           r(78);
@@ -606,7 +611,8 @@ Q4T_CASE(gdn_window) {
             } else {
                 a.x_raw = nullptr;
                 Q4T_CHECK(q4g_gdn_fast_supported(a), "%s: not a shape of the fast kernels", s.tag);
-                s.kind == t1 ? q4g_gdn_step_t1((q4g_stream_t) 0, a) : q4g_gdn_step_t1_v2((q4g_stream_t) 0, a, 1);
+                s.kind == t1 ? q4g_gdn_step_t1((q4g_stream_t) 0, a)
+                             : q4g_gdn_step_t1_v2((q4g_stream_t) 0, a, 1, s.kind == t1_rows);
             }
             dev_sync();
         };
@@ -665,6 +671,90 @@ Q4T_CASE(gdn_window) {
                     touched += end[i] != 0xff;
                 }
                 Q4T_CHECK(touched == 0, "%s, %d tokens: %zu bytes behind the notes written", s.tag, T, touched);
+            }
+        }
+    }
+    tl.flush();
+}
+#endif
+
+// ----------------------------------------------------------------------------------------------------------------
+// gdn_rows: a row of the state at a time
+
+#if defined(Q4T_HAVE_GDN_LOG)
+Q4T_CASE(gdn_rows) {
+    tally tl;
+    enum { plain, notes, snapshots };
+    const char * const tags[] = { "plain", "notes", "snapshots" };
+    for (const q4c_gdn_dims & d : { q4c_gdn_dims{ 2, 4, 128, 4, 1e-6f }, q4c_gdn_dims{ 4, 4, 128, 4, 1e-2f } }) {
+        q4t::rng       r(79);
+        const int      T_max = 3, slot = 1;
+        const gdn_host h     = random_layer(r, d, T_max);
+        gdn_dev        g(d, T_max, 2, true, true, false);
+        g.put_weights(h.conv_w, h.dt, h.aa, h.norm_w);
+        g.put_inputs(T_max, h.qkv, h.z, h.b, h.al);
+        const vecf            ssm0  = q4t::normal_vec(r, 2 * g.ssm_floats());
+        const vecf            conv0 = q4t::normal_vec(r, g.conv_floats());
+        const uint64_t        log_off = al256(g.conv_floats() * 4), log_n = q4a_gdn_log_floats(d.Hk, d.Hv, d.S);
+        const uint64_t        win_bytes = log_off + al256(log_n * 4);
+        q4t::dev_buf<uint8_t> win(256 + (size_t) (T_max * std::max(win_bytes, g.slot_bytes)));
+        q4t::dev_buf<float>   y((size_t) T_max * g.ld_y);
+        // what a step has room for, and its tokens
+        const std::vector<std::pair<int, int>> steps = { { 1, 1 }, { 2, 1 }, { 2, 2 }, { 3, 2 }, { 3, 3 } };
+        for (const int mode : { plain, notes, snapshots }) {
+            for (const std::pair<int, int> & c : steps) {
+                const std::string tag = std::string(tags[mode]) + ", " + std::to_string(d.Hk) + " key heads: ";
+                vecf              ys[2], ssm[2], conv[2];
+                std::vector<uint8_t> wins[2];
+                for (int rows = 0; rows < 2; ++rows) {
+                    q4t::dev_copy(g.ssm(0), ssm0.data(), g.ssm_floats() * 4);
+                    q4t::dev_copy(g.ssm(slot), ssm0.data() + g.ssm_floats(), g.ssm_floats() * 4);
+                    g.put(g.conv_state(slot), conv0);
+                    win.fill_bytes(0xff);
+                    y.fill_bytes(0x5a);
+                    q4_step rec{};
+                    rec.T     = c.second;
+                    rec.slot  = slot;
+                    rec.flags = mode == plain ? 0 : q4_step_window;
+                    q4t::dev_copy(g.rec, &rec, sizeof rec);
+                    q4a_gdn a      = g.a;
+                    a.x_raw        = nullptr;
+                    a.y            = y.p;
+                    a.seq.T_cap    = c.first;
+                    a.st.win       = mode == plain ? nullptr : win.p;
+                    a.st.win_bytes = mode == notes ? win_bytes : 0;
+                    a.st.win_off   = 0;
+                    a.win_log      = mode == notes ? 1 : 0;
+                    a.log_off      = log_off;
+#if defined(Q4_GPU_EMU)
+                    bool seen = false;
+                    q4emu::launch_listener() = [&](const void * e) {
+                        const auto k = c.first == 1 ? &q4k_gdn_scan_out_rows_entry<128, 1>
+                                                    : &q4k_gdn_scan_out_rows_entry<128, 2>;
+                        seen         = seen || e == reinterpret_cast<const void *>(k);
+                    };
+#endif
+                    q4g_gdn_step_t1_v2((q4g_stream_t) 0, a, 1, rows != 0);
+                    dev_sync();
+#if defined(Q4_GPU_EMU)
+                    q4emu::launch_listener() = nullptr;
+                    Q4T_CHECK(seen == (rows != 0 && c.first <= 2), "room for %d tokens, by rows %d: %s", c.first, rows,
+                              seen ? "taken" : "not taken");
+#endif
+                    ys[rows]   = y.download();
+                    ssm[rows]  = g.get(g.ssm(0), g.ssm_floats());
+                    const vecf s = g.get(g.ssm(slot), g.ssm_floats());
+                    ssm[rows].insert(ssm[rows].end(), s.begin(), s.end());
+                    conv[rows] = g.get(g.conv_state(slot), g.conv_floats());
+                    wins[rows] = win.download();
+                }
+                tl.B(tag + "the rows", ys[1], ys[0]);
+                tl.B(tag + "the state", ssm[1], ssm[0]);
+                tl.B(tag + "the conv window", conv[1], conv[0]);
+                Q4T_CHECK(wins[1] == wins[0], "%s room for %d, %d tokens: another window", tag.c_str(), c.first,
+                          c.second);
+                Q4T_CHECK(ys[0].size() > 0 && q4t::same_bits(ys[0][0], ys[0][0]) && ssm[0] != ssm0, "%s nothing done",
+                          tag.c_str());
             }
         }
     }
@@ -1117,6 +1207,7 @@ Q4T_CASE(gdn_refuse) {
     q4s_gdn_check(q4t::queue());
 #else
     q4g_gdn_check();
+    q4g_gdn_rows_check();
 #endif
 }
 

@@ -7,6 +7,7 @@
 // And the Q8_0 decode GEMV with 8-byte loads (gpu/q4k_dec_q8_wide.h, on Pascal) against the generic one, bit for bit
 // at the model's sizes, with the time of both. The emulation tests it too (gpu/test_dec_q8_wide.cpp), but not its
 // loads and its operation on bits, which are CUDA's own.
+// And, in the same way, the shared expert's products of Q5_K weights with 16-byte loads (gpu/q4k_dec_q5_wide.h).
 #include "q4k_dec_mm.h"
 
 #include <algorithm>
@@ -227,6 +228,82 @@ bool check_wide(int n_in, int n_out) {
     return true;
 }
 
+// the shared expert's gate and up with SwiGLU (pair) or its way down, Q5_K
+bool check_shared(bool pair, int n_out) {
+    const int            n_in = pair ? 2048 : 512;
+    const uint64_t       rb   = q4::row_bytes(q4::T_Q5_K, n_in);
+    std::vector<uint8_t> weights((size_t) (2 * rb * (uint64_t) n_out));
+    uint64_t             state = 40961;
+    auto next = [&] {
+        state = state * 6364136223846793005ull + 1442695040888963407ull;
+        return (uint32_t) (state >> 33);
+    };
+    for (size_t i = 0; i < weights.size(); i += 2) {  // the two block factors are finite
+        const uint16_t v = (uint16_t) (next() & (i % 176 >= 4 ? 0xffffu : 0xbbffu));
+        std::memcpy(&weights[i], &v, 2);
+    }
+    std::vector<float> x((size_t) 2 * n_in);
+    for (float & v : x) {
+        v = (float) ((int) (next() % 2001) - 1000) / 700.0f;
+    }
+    device_buffer<uint8_t> dw(weights.size());
+    device_buffer<float>   dx(x.size()), dy((size_t) 2 * n_out);
+    Q4G_CHECK(cudaMemcpy(dw.ptr, weights.data(), weights.size(), cudaMemcpyHostToDevice));
+    Q4G_CHECK(cudaMemcpy(dx.ptr, x.data(), x.size() * sizeof(float), cudaMemcpyHostToDevice));
+    int            dev = 0;
+    cudaDeviceProp prop{};
+    Q4G_CHECK(cudaGetDevice(&dev));
+    Q4G_CHECK(cudaGetDeviceProperties(&prop, dev));
+    q4a_mm a{};
+    a.w.data      = dw.ptr;
+    a.w.type      = q4::T_Q5_K;
+    a.w.n_in      = n_in;
+    a.w.n_out     = n_out;
+    a.w.row_bytes = rb;
+    a.x           = dx.ptr;
+    a.ldx         = n_in;
+    a.y           = dy.ptr;
+    a.ldy         = n_out;
+    for (a.T = 1; a.T <= 2; ++a.T) {
+        q4a_mm up = a;
+        up.w.data = dw.ptr + rb * (uint64_t) n_out;
+        auto launch = [&](int groups) {
+            if (pair) {
+                q4g_shexp_gu_swiglu(nullptr, a, up, dy.ptr, 0, groups);
+            } else {
+                q4g_dec_mm(nullptr, a, 0, groups);
+            }
+        };
+        std::vector<uint32_t> got[2];
+        double                us[2];
+        for (int wide = 0; wide < 2; ++wide) {
+            const int groups = wide * 2 * prop.multiProcessorCount;
+            got[wide].resize((size_t) 2 * n_out);
+            Q4G_CHECK(cudaMemset(dy.ptr, 0xff, got[wide].size() * 4));
+            launch(groups);
+            Q4G_CHECK(cudaMemcpy(got[wide].data(), dy.ptr, got[wide].size() * 4, cudaMemcpyDeviceToHost));
+            constexpr int runs  = 500;
+            const auto    start = std::chrono::steady_clock::now();
+            for (int i = 0; i < runs; ++i) {
+                launch(groups);
+            }
+            Q4G_CHECK(cudaDeviceSynchronize());
+            const auto end = std::chrono::steady_clock::now();
+            us[wide]       = std::chrono::duration<double, std::micro>(end - start).count() / runs;
+        }
+        for (size_t i = 0; i < got[0].size(); ++i) {
+            if (got[1][i] != got[0][i] || (i < (size_t) a.T * n_out) == (got[0][i] == 0xffffffffu)) {
+                std::fprintf(stderr, "Q5_K %d x %d, T %d: value %zu: today's %08x, 16-byte loads %08x\n", n_in, n_out,
+                             a.T, i, got[0][i], got[1][i]);
+                return false;
+            }
+        }
+        std::printf("Q5_K %s, %d rows, T %d: the same bits; %.1f us, with 16-byte loads %.1f us\n",
+                    pair ? "gate and up" : "down", n_out, a.T, us[0], us[1]);
+    }
+    return true;
+}
+
 }  // namespace
 
 int main() {
@@ -256,6 +333,8 @@ int main() {
         ok = check_wide(4096, 64) && ok;
         ok = check_wide(2048, 1000) && ok;
         ok = check_wide(1024, 37) && ok;
+        ok = check_shared(true, 512) && ok;
+        ok = check_shared(false, 2048) && ok;
         return ok ? 0 : 1;
     } catch (const std::exception & e) {
         std::fprintf(stderr, "CUDA multi-projection test failed: %s\n", e.what());

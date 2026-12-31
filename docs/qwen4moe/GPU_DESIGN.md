@@ -788,10 +788,16 @@ hc_mix (`q4_ref.cpp:748`), per sub-block (attention, FFN, head):
    it lies, a byte or two at a time; the tiled one stages the rows and the low-rank inputs in LDS, decodes a row once for
    its 8 tokens and computes one sigmoid a thread. B against `q4c_hc_up_mix` (`gpu/test_hc.cpp` `mix_tile`) and, on a
    device, against the canonical body (`gpu_real/q4_real_hc_tile.cu`, which prints the time of both).
-   For a prompt (T > 8) of Q6_K, Q8_0 or BF16 rows: `q4k_hc_up_mix_wide<NT = 128>` (`gpu/q4k_hc_wide.h`), 32 elements of 8
-   tokens, grid `(E/32, ⌈T/8⌉)`, with the 8-byte loads of 4.3's `q4k_gemm_wide`. Eight threads have an element and two
-   lanes each, the two that `q4_sum16` adds first; the exchanges after that also deal out the tokens, so each halves the
-   work of the next, and every thread ends with one token's gate. The same bars (`mix_wide`) and the same device test.
+   For more than two tokens of Q6_K, Q8_0 or BF16 rows: `q4k_hc_up_mix_wide<NT = 128>` (`gpu/q4k_hc_wide.h`), 32
+   elements of 8 tokens, grid `(E/32, ⌈T/8⌉)`, with the 8-byte loads of 4.3's `q4k_gemm_wide`. Eight threads have an
+   element and two lanes each, the two that `q4_sum16` adds first; the exchanges after that also deal out the tokens, so
+   each halves the work of the next, and every thread ends with one token's gate. The same bars (`mix_wide`) and the
+   same device test.
+   For one to four tokens of Q6_K rows, before that: `q4k_hc_up_mix_few<NT = 256, TC>` (`gpu/q4k_hc_few.h`), TC = 1 or
+   2 at a time, grid `(two a multiprocessor, ⌈T/TC⌉)`. Eight threads have an element, two for the gate of a stream: a
+   thread decodes eight lanes from the words it has loaded, one exchange completes a gate and three add the streams. The
+   same bars (`mix_few`) and the same device test: 28 µs instead of 54 for a token on a GTX 1050, 30 instead of 63 for
+   two.
 - `q4k_hc_combine`: `w = sigmoid(inject[t][s])·2`, `res = blk·w + res`, mul then add (`hc_combine`, `:827-837`).
   Grid over `T·D/256`. Elementwise: B against the reference except the sigmoid, U(2).
 - Bars: `hc_mixed`, `hc_inject`, `hc_combine` dumps N(1e-6) against the reference and against the oracle; B only
@@ -1098,6 +1104,13 @@ entries per token, one per slot.
   add), `o_j = dot(M_j, q)·(1/sqrt(S))` (`:1105-1135`). k and q of the token are staged in LDS. One step of T tokens
   gives the same bits as T steps of one token (B), so chunked prefill = one-shot = decode. Bars: `attn_output`,
   `new_state` N(1e-5) after 600 tokens of each tiny model.
+- Fast decode (`gpu/q4k_gdn_fast.h`, S = 128): `q4k_gdn_scan_out_t1<NT = 512>`, scan and output in one launch, a
+  work-group a value head, loads the head's 128 rows, computes them and stores them. A multiprocessor of a GTX 1050 has
+  registers for one such work-group, so the memory rests while it computes. On Pascal steps of up to two tokens take
+  `q4k_gdn_scan_out_rows<NT = 128, C>`: a 16-group goes through 16 rows one after the other, the next one on its way
+  while one is computed, and several heads are at work at a time. The same operations in the same order: B against the
+  other in the emulation (`gpu/test_gdn.cpp` `gdn_rows`) and on a device (`gpu_real/q4_real_gdn_rows.cu`, with the
+  times).
 - Spec: `build_recurrent_attn` (`dnb.cpp:287-319`, called at `qwen4exp.cpp:1210`) → `build_delta_net`
   (`dnb.cpp:8-51`) → `ggml_gated_delta_net_ext`, whose CPU loop per token is (`ops.cpp:11440-11481`): `M *=
   exp(g)` (`:11452-11461`), `delta_j = (v_j − dot(M_j, k))·beta` (`:11464-11468`), `M_j += k·delta_j`
@@ -1642,7 +1655,9 @@ target, warnings as errors, the lint. CI runs the same targets in the vendors' c
   an unwritten slot gives NaN.
 - Checked: a lane that returns or reaches a barrier while its warp waits in a shuffle; a barrier after a thread of the
   block returned; deadlock; block shape (1-D, a multiple of 64, at most `Q4_NT_MAX` = 512); more than 48 KiB of
-  dynamic shared memory. A violation fails the launch (`hipErrorLaunchFailure`) and `q4emu::last_message()` says why.
+  dynamic shared memory; a load of 8 or 16 bytes off its boundary in the helpers of `gpu/q4k_gemvx_wide.h`
+  (`q4x_rd8`, `q4x_rd16`, `q4x_rd16u`), which the CPU would let pass. A violation fails the launch
+  (`hipErrorLaunchFailure`) and `q4emu::last_message()` says why.
   `hipFuncGetAttributes` reports 512 threads and 48 KiB, so `q4g_check_kernel` behaves as on a GPU.
 - Not modelled: timing, memory spaces (device pointers are host pointers), concurrency between queues, two shuffles
   in complementary branches matched with each other.
@@ -1783,7 +1798,21 @@ on random A35-shaped layers before freezing them (4.0). Order: G0 → G1, G2
     (`gpu/test_dec_q8_wide.cpp`) and on a device (`gpu_real/q4_real_dec_multi.cu`, with the time of both). The length
     of the code counts as well: dozens of kernels run between two calls of one in a decode step, so its instructions
     come from global memory again, at some 5 us for 1000 of them. A benchmark that calls one kernel in a row does not
-    show it.
+    show it. The place of the code counts too. It goes to the card as the kernels are checked at context creation
+    (R4), one after the other: with eight new ones checked ahead of a prompt's, whose machine code was the same, a GTX
+    1050 read a prompt 1% more slowly. So new kernels are checked last, and those that only Pascal launches on Pascal
+    only.
+    What else a decode step reads much of has such bodies as well, sm_6x's only and each with the bits of the one it
+    stands in for: B against it in the emulation, and on a device in a test that prints the time of both.
+    - The fast GEMV of Q6_K at 16-bit activations, alone and for the q, k and v of the attention in one launch
+      (`gpu/q4k_gemvf_wide.h`; `gpu/test_gemvf.cpp` `q6k_wide`, `gpu_real/q4_real_gemvx_tiled.cu`). `q4k_gemvf_direct`
+      adds products of 8-bit codes with `q4_dp4a`, which sm_61 has to emulate, once for the high codes and once for the
+      low ones. The two codes of an activation are one whole number, 254 h + l, and 16 products of it with codes of 6
+      bits stay below 2^24, so fused float operations give the same sums exactly, in any order.
+    - The shared expert's Q5_K (`gpu/q4k_dec_q5_wide.h`; `gpu/test_dec_q8_wide.cpp` `q5_down`, `q5_pair`,
+      `gpu_real/q4_real_dec_multi.cu`): the rows shared evenly, x in LDS once, 16-byte loads.
+    - The hyper-connection mixer for a few tokens (4.6).
+    - The recurrent layers' scan and output (4.9, `q4k_gdn_scan_out_rows`).
 13. **Batching across sequences** is not in `q4_backend.h` (one sequence per `append`); GEMV columns T > 1 come from
     verification and prefill only. A batched append would be a later interface change.
 14. **PLE row cache (4.10)**: its size option (`ple_cache_mb`, 3.10) and its counters (hits, lookups, bytes read) need

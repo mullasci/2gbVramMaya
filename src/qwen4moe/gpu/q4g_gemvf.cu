@@ -14,6 +14,7 @@
 // work-group), NT = 256, the plan's group-local memory (at most 16 KB of staging plus the partial sums).
 
 #include "q4k_gemvf.h"
+#include "q4k_gemvf_wide.h"
 
 #include <string>
 
@@ -32,6 +33,11 @@ __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_moevf_entry(const q4a_moevf a) {
 template <int NT, int P> __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_quantf_entry(const q4a_mm a) {
     Q4_DYNAMIC_SMEM(unsigned char, lds);
     q4k_quantf<NT, P>(q4_item(), lds, a);
+}
+
+template <int NT, int TC> __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_gemvf_q6k_wide_entry(const q4a_mm a) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_gemvf_q6k_wide<NT, TC>(q4_item(), lds, a);
 }
 
 #if defined(Q4_GPU_CUDA)
@@ -117,7 +123,8 @@ bool q4g_moevf_supported(uint32_t type, uint64_t row_bytes) {
     return q4f_has(type) && 16u * row_bytes <= (uint64_t) q4f_budget;
 }
 
-void q4g_gemv_fast(q4g_stream_t s, const q4a_mm & a, int prec, int force_g, int force_nck, int scale_cu) {
+void q4g_gemv_fast(q4g_stream_t s, const q4a_mm & a, int prec, int force_g, int force_nck, int scale_cu,
+                   bool wide_loads) {
     q4f_check(a, prec, "gemv_fast");
     q4f_plan p = q4f_plan_of(a, q4_gemv_tc(a.T), force_g, force_nck, 0, scale_cu);
 #if defined(Q4_GPU_HIP)
@@ -132,6 +139,16 @@ void q4g_gemv_fast(q4g_stream_t s, const q4a_mm & a, int prec, int force_g, int 
 #endif
     q4f_check(a, prec, "gemv_fast", &p);
     if (a.w.n_out == 0) {
+        return;
+    }
+    // (from 512 rows on q4k_gemvf_direct, whose bits it has, would run)
+    if (wide_loads && force_g == 0 && force_nck == 0 && a.T <= 4 && a.w.n_out >= 512 && q4f_wide_takes(a, prec)) {
+        const int tc = q4f_wide_cols(a), nt = tc == 1 ? q4f_wide_nt : q4f_wide_nt2;
+        void (*k)(const q4a_mm) = tc == 1 ? &q4k_gemvf_q6k_wide_entry<q4f_wide_nt, 1>
+                                          : &q4k_gemvf_q6k_wide_entry<q4f_wide_nt2, 2>;
+        Q4_LAUNCH(k, dim3((unsigned) (a.w.n_out / (nt / 8)), (unsigned) ((a.T + tc - 1) / tc)), dim3((unsigned) nt),
+                  q4f_wide_lds(a, tc), s, a);
+        Q4G_CHECK(Q4G(GetLastError)());
         return;
     }
 #if defined(Q4_GPU_CUDA)
@@ -210,6 +227,11 @@ void q4g_moevf_check() {
     Q4_WFFLOATS(Q4_CASE)
 #undef Q4_CASE
 #undef Q4_CHECK_MOE
+}
+
+void q4g_gemv_fast_wide_check() {
+    q4g_check_kernel(&q4k_gemvf_q6k_wide_entry<q4f_wide_nt, 1>, q4f_wide_nt, "q4k_gemvf_q6k_wide<128, 1>");
+    q4g_check_kernel(&q4k_gemvf_q6k_wide_entry<q4f_wide_nt2, 2>, q4f_wide_nt2, "q4k_gemvf_q6k_wide<256, 2>");
 }
 
 void q4g_gemv_fast_check() {

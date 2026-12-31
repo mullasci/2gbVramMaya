@@ -4859,5 +4859,7 @@ void q4g_dec_mm(q4g_stream_t s, const q4a_mm & a, int scale_cu = 0, int wide_gro
 void q4g_dec_q8_0_q8x_t16(q4g_stream_t s, const q4a_mm & a);
 #endif
 void q4g_dec_mm_multi(q4g_stream_t s, const q4a_mm * a, int n, int scale_cu = 0);
-void q4g_shexp_gu_swiglu(q4g_stream_t s, const q4a_mm & gate, const q4a_mm & up, float * y, int scale_cu = 0);
+void q4g_shexp_gu_swiglu(q4g_stream_t s, const q4a_mm & gate, const q4a_mm & up, float * y, int scale_cu = 0,
+                         int wide_groups = 0);
 void q4g_dec_mm_check();
+void q4g_dec_q5k_wide_check();  // the kernels of wide_groups for Q5_K, where they are used

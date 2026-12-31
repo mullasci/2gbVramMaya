@@ -8,6 +8,8 @@
 //                               groups), keeps state M in registers across all T tokens (1 DRAM load/store), and
 //                               writes optional verify-window snapshots (q4_step_window).
 //   q4k_gdn_out_t1<256>         gated RMSNorm for Hv heads of S = 128 across T tokens (2 heads per 256-thread block).
+//   q4k_gdn_scan_out_t1<512>    the last two in one launch; q4k_gdn_scan_out_rows<128, C>: the same for C = 1 or 2
+//                               tokens, a row of the state at a time (Pascal).
 //
 // Portable across sub-group widths 16, 32 and 64 using q4_sum16 and 16-float scratch.
 //
@@ -882,6 +884,159 @@ Q4_DEV void q4k_gdn_scan_out_t1(const q4_item & it, unsigned char * lds, const q
     }
 }
 
+// The same bits for steps of up to C = 1 or 2 tokens, the rows of a head one after the other: 1 work-group of 128
+// threads per value head, eight 16-lane groups with every eighth row each, and the next row on its way while one is
+// computed. q4k_gdn_scan_out_t1 loads a head's whole state, computes it and stores it, three waits for the memory. A
+// multiprocessor of a GTX 1050 has the registers for one of its work-groups at a time, so the memory rests meanwhile.
+template <int NT, int C>
+Q4_DEV void q4k_gdn_scan_out_rows(const q4_item & it, unsigned char * lds, const q4a_gdn & a) {
+    static_assert(NT == 128 && (C == 1 || C == 2), "q4k_gdn_scan_out_rows: NT is 128, C 1 or 2");
+    const q4_step & st_rec = *a.seq.step;
+    const int       T      = st_rec.T;
+    if (T <= 0) {
+        return;
+    }
+    const int  tid = it.tid();
+    const int  g   = q4_group16(it);
+    const int  l   = q4_lane16(it);
+    const int  h   = it.bx();
+    const int  kh  = h % a.Hk;
+    const int  kd  = q4a_gdn_kd(a);
+    const int  cd  = q4a_gdn_cd(a);
+    const bool win = (st_rec.flags & q4_step_window) != 0 && a.st.win != nullptr;
+    const bool log = win && a.win_log != 0;
+
+    float * ks  = (float *) lds;  // [C][128]
+    float * qs  = ks + C * 128;   // [C][128]
+    float * os  = qs + C * 128;   // [C][128]
+    float * red = os + C * 128;   // [8]
+
+    const int  e0    = 4 * l;
+    const int  e1    = 64 + 4 * l;
+    float *    Mbase = q4a_gdn_ssm(a, st_rec.slot) + (size_t) (h << 7) * 128u;
+    const bool ma16  = ((uintptr_t) Mbase & 15u) == 0u;
+    float      next[8], vnext[C];
+    auto       fetch = [&](int j) {  // row j of the state, and what the tokens bring for it
+        const float * Mr = Mbase + (size_t) j * 128u;
+        q4h_ld4(Mr + e0, ma16, next[0], next[1], next[2], next[3]);
+        q4h_ld4(Mr + e1, ma16, next[4], next[5], next[6], next[7]);
+        Q4_UNROLL
+        for (int t = 0; t < C; ++t) {
+            vnext[t] = a.x[(size_t) (t < T ? t : 0) * (size_t) cd + (size_t) (2 * kd + h * 128 + j)];
+        }
+    };
+    fetch(g);  // on its way while the tokens' keys and queries are staged
+
+    float eg[C], bt[C];
+    Q4_UNROLL
+    for (int t = 0; t < C; ++t) {
+        eg[t] = bt[t] = 0.0f;
+        if (t < T) {
+            const float * xt = a.x + (size_t) t * (size_t) cd;
+            ks[t * 128 + tid] = xt[kd + kh * 128 + tid];
+            qs[t * 128 + tid] = xt[kh * 128 + tid];
+            eg[t]             = q4g_fast_expf(a.g[(size_t) t * (size_t) a.Hv + (size_t) h]);
+            bt[t]             = a.beta[(size_t) t * (size_t) a.Hv + (size_t) h];
+            if (log && t > 0) {
+                float * lg = q4a_gdn_log_at(a, t - 1);
+                if (tid == 0) {
+                    lg[h] = eg[t];
+                }
+                if (h < a.Hk) {
+                    lg[a.Hv + (h << 7) + tid] = xt[kd + kh * 128 + tid];
+                }
+            }
+        }
+    }
+    q4_sync(it);
+
+    float k[C][8], q[C][8];
+    Q4_UNROLL
+    for (int t = 0; t < C; ++t) {
+        const int s = t < T ? t : 0;
+        q4h_ld4(ks + s * 128 + e0, true, k[t][0], k[t][1], k[t][2], k[t][3]);
+        q4h_ld4(ks + s * 128 + e1, true, k[t][4], k[t][5], k[t][6], k[t][7]);
+        q4h_ld4(qs + s * 128 + e0, true, q[t][0], q[t][1], q[t][2], q[t][3]);
+        q4h_ld4(qs + s * 128 + e1, true, q[t][4], q[t][5], q[t][6], q[t][7]);
+    }
+    const float inv_sqrt_s = 1.0f / q4_sqrtf(128.0f);
+
+    for (int j = g; j < 128; j += NT / 16) {
+        float * Mr = Mbase + (size_t) j * 128u;
+        float   m[8] = {next[0], next[1], next[2], next[3], next[4], next[5], next[6], next[7]};
+        float   v[C];
+        Q4_UNROLL
+        for (int t = 0; t < C; ++t) {
+            v[t] = vnext[t];
+        }
+        const auto store = [&](float * to, bool a16) {
+            q4h_st4(to + e0, a16, m[0], m[1], m[2], m[3]);
+            q4h_st4(to + e1, a16, m[4], m[5], m[6], m[7]);
+        };
+        if (j + NT / 16 < 128) {
+            fetch(j + NT / 16);
+        }
+        Q4_UNROLL
+        for (int t = 0; t < C; ++t) {
+            if (t < T) {
+                float d = 0.0f, o = 0.0f;
+                Q4_UNROLL
+                for (int i = 0; i < 8; ++i) {
+                    m[i] = m[i] * eg[t];
+                    d    = q4x_fma(m[i], k[t][i], d);
+                }
+                const float delta = (v[t] - q4_sum16(it, d)) * bt[t];
+                Q4_UNROLL
+                for (int i = 0; i < 8; ++i) {
+                    m[i] = m[i] + k[t][i] * delta;
+                }
+                if (log && t == 0) {  // the state after the first token stays; a draft's change is noted
+                    store(Mr, ma16);
+                } else if (log) {
+                    if (l == 0) {
+                        q4a_gdn_log_at(a, t - 1)[a.Hv + kd + (h << 7) + j] = delta;
+                    }
+                } else if (win && t + 1 < T) {
+                    float * Mw = q4a_gdn_ssm_win(a, t) + (size_t) ((h << 7) + j) * 128u;
+                    store(Mw, ((uintptr_t) Mw & 15u) == 0u);
+                }
+                Q4_UNROLL
+                for (int i = 0; i < 8; ++i) {
+                    o = q4x_fma(m[i], q[t][i], o);
+                }
+                const float ov = q4_sum16(it, o);
+                if (l == 0) {
+                    os[t * 128 + j] = ov * inv_sqrt_s;
+                }
+            }
+        }
+        if (!log) {
+            store(Mr, ma16);
+        }
+    }
+    q4_sync(it);
+
+    // the gated RMSNorm of q4k_gdn_out_t1 over each token's 128 outputs
+    for (int t = 0; t < T; ++t) {
+        const float xv  = os[t * 128 + tid];
+        const float s16 = q4_sum16(it, xv * xv);
+        if (l == 0) {
+            red[g] = s16;
+        }
+        q4_sync(it);
+        float ss = red[0];
+        Q4_UNROLL
+        for (int i = 1; i < 8; ++i) {
+            ss = ss + red[i];
+        }
+        const float scale = 1.0f / q4_sqrtf(ss / 128.0f + a.eps);
+        const float zv    = a.z[(size_t) t * (size_t) a.ld_z + (size_t) h * 128u + (size_t) tid];
+        a.y[(size_t) t * (size_t) a.ld_y + (size_t) h * 128u + (size_t) tid] =
+            ((xv * scale) * a.norm_w[tid]) * q4g_fast_sigmoid(zv);
+        q4_sync(it);
+    }
+}
+
 // The drafts of a verify window that stand, taken to the state (q4a_gdn_log): the multiplications and additions of the
 // scans above in their order, so the bits are those of steps of one token.
 // Grid: (Hv * S / 16) blocks, NT = 256 (16 rows of the state each).
@@ -941,8 +1096,10 @@ inline bool q4g_gdn_out_pf_supported(const q4a_gdn & a) {
 }
 
 void q4g_gdn_step_t1(q4g_stream_t s, const q4a_gdn & a);
-void q4g_gdn_step_t1_v2(q4g_stream_t s, const q4a_gdn & a, int n_cu);
+// by_rows: steps of up to two tokens go through the state a row at a time (q4k_gdn_scan_out_rows, the same bits)
+void q4g_gdn_step_t1_v2(q4g_stream_t s, const q4a_gdn & a, int n_cu, bool by_rows = false);
 void q4g_gdn_log_apply(q4g_stream_t s, const q4a_gdn_log & a);
 void q4g_gdn_conv_prep_pf(q4g_stream_t s, const q4a_gdn & a);
 void q4g_gdn_out_pf(q4g_stream_t s, const q4a_gdn & a);
 void q4g_gdn_fast_check();
+void q4g_gdn_rows_check();  // the kernels of by_rows, where they are used

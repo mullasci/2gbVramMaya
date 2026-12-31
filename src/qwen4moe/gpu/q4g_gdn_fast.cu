@@ -24,6 +24,12 @@ template <int NT> __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_gdn_scan_out_t1_entry
     q4k_gdn_scan_out_t1<NT>(q4_item(), lds, a);
 }
 
+// (six work-groups a multiprocessor leave a thread 85 registers; what does not fit them goes to memory)
+template <int NT, int C> __global__ void Q4_LAUNCH_BOUNDS(NT, 6) q4k_gdn_scan_out_rows_entry(const q4a_gdn a) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_gdn_scan_out_rows<NT, C>(q4_item(), lds, a);
+}
+
 template <int NT> __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_gdn_log_apply_entry(const q4a_gdn_log a) {
     q4k_gdn_log_apply<NT>(q4_item(), a);
 }
@@ -77,7 +83,7 @@ void q4g_gdn_step_t1(q4g_stream_t s, const q4a_gdn & a) {
     }
 }
 
-void q4g_gdn_step_t1_v2(q4g_stream_t s, const q4a_gdn & a, int n_cu) {
+void q4g_gdn_step_t1_v2(q4g_stream_t s, const q4a_gdn & a, int n_cu, bool by_rows) {
     if (n_cu > 2 * a.Hv) {
         q4g_gdn_step_t1(s, a);
         return;
@@ -91,7 +97,12 @@ void q4g_gdn_step_t1_v2(q4g_stream_t s, const q4a_gdn & a, int n_cu) {
         Q4_LAUNCH(k, dim3(gx), dim3((unsigned) q4k_gdn_fast_nt), 32u * sizeof(float), s, a);
         Q4G_CHECK(Q4G(GetLastError)());
     }
-    {
+    if (by_rows && a.seq.T_cap <= 2) {
+        const size_t c = (size_t) a.seq.T_cap;
+        auto *       k = c == 1 ? &q4k_gdn_scan_out_rows_entry<128, 1> : &q4k_gdn_scan_out_rows_entry<128, 2>;
+        Q4_LAUNCH(k, dim3((unsigned) a.Hv), dim3(128u), (3u * c * 128u + 8u) * sizeof(float), s, a);
+        Q4G_CHECK(Q4G(GetLastError)());
+    } else {
         const unsigned gx = (unsigned) a.Hv;
         auto *         k  = &q4k_gdn_scan_out_t1_entry<512>;
         Q4_LAUNCH(k, dim3(gx), dim3(512u), (128u + 128u + 128u + 8u) * sizeof(float), s, a);
@@ -142,6 +153,11 @@ void q4g_gdn_out_pf(q4g_stream_t s, const q4a_gdn & a) {
                                          : &q4k_gdn_out_pf_entry<q4k_gdn_fast_nt, false>;
     Q4_LAUNCH(k, dim3(gx, gy, 1u), dim3((unsigned) q4k_gdn_fast_nt), lds, s, a);
     Q4G_CHECK(Q4G(GetLastError)());
+}
+
+void q4g_gdn_rows_check() {
+    q4g_check_kernel(&q4k_gdn_scan_out_rows_entry<128, 1>, 128, "q4k_gdn_scan_out_rows<128, 1>");
+    q4g_check_kernel(&q4k_gdn_scan_out_rows_entry<128, 2>, 128, "q4k_gdn_scan_out_rows<128, 2>");
 }
 
 void q4g_gdn_fast_check() {

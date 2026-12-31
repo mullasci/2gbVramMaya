@@ -1182,10 +1182,13 @@ void q4s_moevf_down(sycl::queue & q, const q4a_moevf & a, int prec);
 bool q4s_moevf_supported(uint32_t type, uint64_t row_bytes);
 void q4s_moevf_check(sycl::queue & q);  // every moevf instance, at context creation (rule R4)
 #else
-void q4g_gemv_fast(q4g_stream_t s, const q4a_mm & a, int prec, int force_g = 0, int force_nck = 0, int scale_cu = 0);
+// wide_loads: the kernels of gpu/q4k_gemvf_wide.h where they take the launch (the same bits; faster on Pascal)
+void q4g_gemv_fast(q4g_stream_t s, const q4a_mm & a, int prec, int force_g = 0, int force_nck = 0, int scale_cu = 0,
+                   bool wide_loads = false);
 void q4g_quant_fast(q4g_stream_t s, const q4a_mm & a, int prec);
 bool q4g_gemv_fast_supported(uint32_t type);
 void q4g_gemv_fast_check();  // at context creation (rule R4)
+void q4g_gemv_fast_wide_check();  // the same for the kernels of wide_loads, where they are used
 // the routed experts at T <= 8 (q4k_moevf_rows / q4k_moevf_down above)
 void q4g_moevf_rows(q4g_stream_t s, const q4a_moevf & a, int prec);
 void q4g_moevf_down(q4g_stream_t s, const q4a_moevf & a, int prec);

@@ -65,5 +65,7 @@ inline bool q4g_mm_multi_supported(const q4a_mm * a, int n) {
 }
 
 // n: 2 or 3. Throws q4::error for a set the kernel cannot take.
-void q4g_gemv_multi(q4g_stream_t s, const q4a_mm * a, int n, int prec, int scale_cu = 0);
+// wide_loads: as for q4g_gemv_fast, when all of them can have it.
+void q4g_gemv_multi(q4g_stream_t s, const q4a_mm * a, int n, int prec, int scale_cu = 0, bool wide_loads = false);
 void q4g_gemv_multi_check();  // at context creation (rule R4): every instance runs 256 threads
+void q4g_gemv_multi_wide_check();  // the same for the kernels of wide_loads, where they are used

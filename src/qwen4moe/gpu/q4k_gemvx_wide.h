@@ -36,8 +36,10 @@
 // With two columns, a token and a draft to verify, that is 27 KB, so a GTX 1050's multiprocessor holds one work-group
 // of 128 threads and waits for memory most of the time. A block of Q5_K has 176 bytes: 16-byte loads take it as it
 // lies, eight threads the same scales and high bits, and only the inputs are staged, once for 16 rows. 12,288 rows take
-// 227 us instead of 305, and with two columns 284 instead of 503. The arithmetic is that kernel's, operation by
-// operation. (Codes made floats by bits, as above, were slower here.)
+// 227 us instead of 305, and with two columns 284 instead of 503. The arithmetic is that kernel's, but for a weight
+// scale * code - offset: the product has at most 22 bits (11 of the block's factor, 6 of the scale, 5 of the code), so
+// it is exact, and one fused operation rounds the same number once. (Codes made floats by bits, as above, were slower
+// here: the conversion takes a byte out of a word by itself.)
 // tests/qwen4moe/gpu/test_gemvx.cpp (q5k_wide) holds it to q4k_gemvx.
 
 #pragma once
@@ -51,10 +53,17 @@ constexpr int q4x_wide_rows = q4x_wide_nt / 16;
 constexpr int q4x_wide_nt2  = 256;  // with two columns
 
 // Read-only global memory, 8 and 16 bytes at a time. Pascal keeps such loads in L1 where it takes plain ones past it.
+// The emulation refuses an address off their boundary, as a device would.
+#if defined(Q4_GPU_EMU)
+#    define Q4X_BOUNDARY(p, n) q4emu::tl_engine->check_boundary(p, n)
+#else
+#    define Q4X_BOUNDARY(p, n) ((void) 0)
+#endif
 struct q4x_w2 {
     uint32_t v[2];
 };
 Q4_DEV q4x_w2 q4x_rd8(const uint8_t * p) {
+    Q4X_BOUNDARY(p, 8);
 #if defined(Q4_GPU_CUDA)
     const uint2 u = __ldg(reinterpret_cast<const uint2 *>(p));
 #else
@@ -63,6 +72,7 @@ Q4_DEV q4x_w2 q4x_rd8(const uint8_t * p) {
     return {{u.x, u.y}};
 }
 Q4_DEV float4 q4x_rd16(const float * p) {
+    Q4X_BOUNDARY(p, 16);
 #if defined(Q4_GPU_CUDA)
     return __ldg(reinterpret_cast<const float4 *>(p));
 #else
@@ -74,6 +84,7 @@ struct q4x_w4 {
     uint32_t v[4];
 };
 Q4_DEV q4x_w4 q4x_rd16u(const uint8_t * p) {
+    Q4X_BOUNDARY(p, 16);
 #if defined(Q4_GPU_CUDA)
     const uint4 u = __ldg(reinterpret_cast<const uint4 *>(p));
     return {{u.x, u.y, u.z, u.w}};
@@ -381,12 +392,14 @@ Q4_DEV void q4k_gemvx_q5k_wide(const q4_item & it, unsigned char * lds, const q4
         }
         Q4_UNROLL
         for (int j = 0; j < 8; ++j) {
-            const uint32_t q = q4x_pick(c.low[j >> 2].v[j & 3] >> (4 * (ib & 1)), (c.high[j >> 2].v[j & 3] >> ib) << 4,
-                                        0x0f0f0f0fu);  // (bits 5 to 7 of a byte are its neighbours')
-            const float    w[4] = {scale * (float) (int) (q & 31u) - offset,
-                                   scale * (float) (int) ((q >> 8) & 31u) - offset,
-                                   scale * (float) (int) ((q >> 16) & 31u) - offset,
-                                   scale * (float) (int) ((q >> 24) & 31u) - offset};
+            // bit ib of every byte of the high bits goes to its bit 4; what is above that is the neighbours'
+            const uint32_t h = c.high[j >> 2].v[j & 3];
+            const uint32_t q = q4x_pick(c.low[j >> 2].v[j & 3] >> (4 * (ib & 1)), q4x_funnel(h, h, (ib + 28) & 31),
+                                        0x0f0f0f0fu) & 0x1f1f1f1fu;
+            const float    w[4] = {q4_fma((float) (uint8_t) q, scale, -offset),
+                                   q4_fma((float) (uint8_t) (q >> 8), scale, -offset),
+                                   q4_fma((float) (uint8_t) (q >> 16), scale, -offset),
+                                   q4_fma((float) (uint8_t) (q >> 24), scale, -offset)};
             Q4_UNROLL
             for (int t = 0; t < TC; ++t) {
                 const q4f_w4 x = q4f_ld16(xs + t * K + 4 * (seg * 8 + (j ^ (seg & 7))));
