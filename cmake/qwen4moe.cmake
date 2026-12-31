@@ -880,6 +880,23 @@ if(MAYA_QWEN4MOE)
           endif()
         endforeach()
       endforeach()
+      # The engine itself on an emulated card without room for an expert: its option reaches the backend. (Skipped
+      # without the model file or AVX2, and where the experts cannot be pinned.)
+      if(TARGET q4_gpu_emu_w32 AND EXISTS "${_q4_src}/q4_main.cpp" AND NOT TARGET q4_emu_engine)
+        add_executable(q4_emu_engine "${_q4_src}/q4_main.cpp")
+        target_compile_definitions(q4_emu_engine PRIVATE Q4_WITH_CUDA=1)
+        target_include_directories(q4_emu_engine PRIVATE "${_q4_gen}")
+        target_link_libraries(q4_emu_engine PRIVATE q4_gpu_emu_w32 q4_core)
+        set_target_properties(q4_emu_engine PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+        add_test(NAME q4_gpu_test_cpu_threads_w32
+                 COMMAND q4_emu_engine --model bench/qwen4moe/q4tiny-wide-IQ4_XS.gguf --backend cuda --max-context 512
+                         --cpu-threads 7 --ids 1,2,3 -n 1
+                 WORKING_DIRECTORY "${_q4_root}")
+        set_tests_properties(q4_gpu_test_cpu_threads_w32 PROPERTIES TIMEOUT 120
+                             ENVIRONMENT "Q4_EMU_DISCRETE=1;Q4_EMU_MEM_MB=160;MAYA_Q4_GPU_EXPERTS_VRAM=0"
+                             PASS_REGULAR_EXPRESSION "experts of a token are computed on the CPU, 7 threads"
+                             SKIP_REGULAR_EXPRESSION "cannot open;has no AVX2;, unpinned")
+      endif()
     endif()
     # CUDA/HIP-only dispatch is absent from the emulation. Match the backend's architecture list.
     if((MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP) AND TARGET q4_gpu)

@@ -349,6 +349,8 @@ struct gpu_backend_options {
     std::vector<uint64_t> vram_reserve_each;        // empty: vram_reserve on every device; else one per device, in device order
     uint64_t           ram_experts  = 0;              // bytes of RAM for the expert tier (0: what the plan needs)
     int                lane_threads  = 0;             // CPU lane threads (0: hardware threads - 1)
+    int                share_threads = 0;             // the CPU's for its part of a small card's routed experts
+                                                      // (--cpu-threads; 0: the fastest count, measured at the start)
     int64_t            ple_cache_mb  = -1;            // PLE row cache (4.10): -1 = min(512, RAM/16) MiB, 0 = none
     int32_t            verify_window = 8;             // max inputs for device-side verify window (0: off)
     // The calibration store (q4_cal.h) for what the backend measures on this PC at its start, and the model's and

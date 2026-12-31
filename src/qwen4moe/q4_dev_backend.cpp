@@ -6068,7 +6068,7 @@ class dev_backend final : public q4::backend {
         z.k_il    = k0;
         z.n_embd  = (int32_t) hp.n_embd;
         z.n_ff    = (int32_t) hp.n_ff_exp[0];
-        z.threads = opt_.lane_threads;
+        z.threads = opt_.share_threads;
         std::vector<q4_moe_share::layer> layers(hp.n_layer);
         fb_->set_fast_class(q4fast_experts);
         fb_->set_fast(true);
@@ -6293,9 +6293,9 @@ class dev_backend final : public q4::backend {
     std::string measure_share(int want) {
         dev_part &                   pt  = parts_[0];
         const int                    all = share_->k_il();
-        std::vector<int>             counts(1, opt_.lane_threads);
+        std::vector<int>             counts(1, opt_.share_threads);
         std::vector<q4_share_choice> c;
-        if (opt_.lane_threads <= 0) {
+        if (opt_.share_threads <= 0) {
             counts[0] = std::max(1, q4::physical_core_count());
             if (const int most = (int) std::thread::hardware_concurrency() - 1; most > 0 && most != counts[0]) {
                 counts.push_back(most);

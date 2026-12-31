@@ -1394,6 +1394,7 @@ int run(int argc, char ** argv) {
             g.kv_host_register = a.kv_host_register;
             g.mtp           = mtp;
             g.repeatable    = a.repeatable;  // the canonical paths only
+            g.share_threads = a.cpu_threads;
             g.verify_window = with_win ? 8 : 0;
             if (a.vram_gb > 0.0) {   // (--reserve-gb: the memory the plan must leave free on the card)
                 g.vram_reserve = (uint64_t) (a.vram_gb * (double) (1u << 30));

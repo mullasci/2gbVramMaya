@@ -317,8 +317,9 @@ The card held at most 1,974 MiB with drafting, and no request failed.
   tools, on both sides. Between the two sides the tasks take different ways, so single times differ widely. D1's one failure on
   each side is the same task, `comment`: two blank lines too many.
 - **How it ran.** B1's columns are the first and the third round. In the second the engine chose 10 threads with drafting and 19
-  without, which is no fair pair. From the third round on, both had `--cpu-threads 19`. The runs before D1 and E3 used an engine
-  with two print lines left in it; one without them, timed in the same slot, was as fast and wrote the same.
+  without, which is no fair pair. By their logs both used 19 in all runs from the third round on. (They were started with
+  `--cpu-threads 19`, which the engine did not pass on before 31 December: it chose 19 by itself.) The runs before D1 and E3 used an
+  engine with two print lines left in it; one without them, timed in the same slot, was as fast and wrote the same.
 
 **Long prompts** (A2, one run with drafting; stage A's means beside it). The password was found in all five.
 
@@ -367,10 +368,10 @@ One of ten is low, 0.013. The 500 seeds of its drafted side were run again witho
 
 ## The same tests once more, with the cheaper reading
 
-28 and 29 December 2026, engine and server of `5b84859e` with `--drafting mtp --cpu-threads 19`: the drafter's cheaper reading, the
-steadier drafting rule, the tool-call fix and Project Maya 1.2.45 are in it, the two repairs above are not. No request failed.
-The prompts of A2, B1, B2 and F1 are made of the project's files, which have changed since, so their texts cannot be compared.
-**Where the prompts were the same, in C1, C2 and C3, so were the texts.**
+28 and 29 December 2026, engine and server of `5b84859e` with `--drafting mtp`, 19 threads in all runs: the drafter's cheaper
+reading, the steadier drafting rule, the tool-call fix and Project Maya 1.2.45 are in it, the two repairs above are not. No request
+failed. The prompts of A2, B1, B2 and F1 are made of the project's files, which have changed since, so their texts cannot be
+compared. **Where the prompts were the same, in C1, C2 and C3, so were the texts.**
 
 | | 27 December, with drafting | Now |
 |---|---|---|

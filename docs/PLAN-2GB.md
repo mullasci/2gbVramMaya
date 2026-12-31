@@ -1345,6 +1345,8 @@ the four slow ones were those in which the system's compaction counter moved.
 - The rounds now go on, up to 12, until the samples of every choice that can still be the best agree within 10%.
 - No choice is left out for a single bad sample.
 - No count is fixed. Each start compares one thread a physical core with all logical CPUs but one. `--cpu-threads N` sets it.
+  Until 31 December 2026 the engine took that option but did not pass it on: every start still chose for itself. It came out when
+  two logs of M4 were compared. A test now starts the whole engine on the emulated card with 7 threads and looks for them.
 
 The rule replayed on the recorded samples, beginning at 10 places in each slow start and 16 in each quiet one:
 
