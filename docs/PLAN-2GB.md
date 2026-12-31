@@ -198,7 +198,7 @@ The pull requests, in order (each also lands on `planner-2gb`):
 | 6 | A small-card profile: the settings chosen on a card where the model does not fit today | M2 | unchanged |
 | 7 | GGUF experts of a small card shared by the card and the CPU: an AVX2 lane in the arithmetic of the card's fast passes | M2 | unchanged (only the small card's start uses it; the same bits) |
 | 8 | Dense matrices requantized at load, opt-in (`MAYA_Q4_GPU_DENSE_Q6`, off by default) | M3 | unchanged unless set |
-| 9 | Pascal decode products and CPU-lane AVX2 kernels | M4 | unchanged bits under `--repeatable`; speed only |
+| 9 | Pascal: decode products of the attention, the shared expert and two tokens at once, the mixer for a few tokens, the recurrent state a row at a time; a small card's routers in 16 bits where nothing is lost | M4 | the same bits; speed only (the routers: only a small card's start) |
 | 10 | Pascal: products of prompt steps that read the weights eight bytes at a time, the mixer for them, and the attention with a work-group for each token | M5 | the same bits; speed only. Except for a prompt's last step of 9 to 15 tokens, which now takes the attention kernel of the longer ones (last bits) |
 | 11 | Prompts of a small card: experts on the CPU for several tokens at once, two steps at once, the KV pages copied in blocks, steps of 128 or 64 | M5 | unchanged (only the small card's start uses it) |
 | 12 | Pascal: FP16 KV rows read 16 bytes at a time (choosing the cells of a token, its attention); the exact product of one token by the kernel of prompts | M5 | the same bits; speed only |
@@ -207,7 +207,7 @@ The pull requests, in order (each also lands on `planner-2gb`):
 
 ## Milestones
 
-**Status:** M0 complete; M1 implemented and tested, one criterion open (23 December 2026); M2 complete (24 December 2026): 19.3 to 19.5 tok/s on p1 to p3 after eight fixes, against 19.0; M5 (25 December 2026): the prompts of 32K, 64K and 120K tokens read, the password found every time, in single runs, and in three runs each in stage A; A (26 December 2026): every test run, results in [BENCH-2GB.md](BENCH-2GB.md); M6 (27 December 2026): drafting works on the card, 23.0 to 24.3 tok/s against 20.3 to 20.4 without, the text the same; M3 (30 December 2026) in a smaller form: with some matrices made smaller at load UD-Q2_K_XL drafts, 22.5 to 24.2 tok/s against 18.4 to 19.0 ([M3's results](#m3s-results-smaller-matrices-at-load)), UD-Q3_K_XL still does not fit; M4 not started.
+**Status:** M0 complete; M1 implemented and tested, one criterion open (23 December 2026); M2 complete (24 December 2026): 19.3 to 19.5 tok/s on p1 to p3 after eight fixes, against 19.0; M5 (25 December 2026): the prompts of 32K, 64K and 120K tokens read, the password found every time, in single runs, and in three runs each in stage A; A (26 December 2026): every test run, results in [BENCH-2GB.md](BENCH-2GB.md); M6 (27 December 2026): drafting works on the card, 23.0 to 24.3 tok/s against 20.3 to 20.4 without, the text the same; M3 (30 December 2026) in a smaller form: with some matrices made smaller at load UD-Q2_K_XL drafts, 22.5 to 24.2 tok/s against 18.4 to 19.0 ([M3's results](#m3s-results-smaller-matrices-at-load)), UD-Q3_K_XL still does not fit; M4 (31 December 2026): faster products on the card and the routers at half their size, 25.2 to 28.0 tok/s with drafting and 22.1 to 22.6 without, 12 to 15% more than before, the text the same ([M4's results](#m4s-results-faster-products-on-the-card)).
 
 The same shape as 2gbVramStrata's. "Done when" uses its measured numbers as **reference points**, not as predictions
 for Maya. Every measurement is on the ML350, under the same rules as `BENCH-2GB.md`: clocks set, 3 runs, warm page
@@ -1402,6 +1402,111 @@ by default, and the file stays as it is. All numbers: [BENCH-2GB.md](BENCH-2GB.m
   not see the setting missing in the planning of the automatic prompt steps or of a split over several cards. There the plan would
   only count too much memory.
 - **Open:** UD-Q3_K_XL is 356 MiB short, which this does not bring.
+
+## M4's results: faster products on the card
+
+30 and 31 December 2026, on the ML350, UD-Q2_K_XL with `MAYA_Q4_GPU_DENSE_Q6=1` unless it says otherwise.
+
+**Where a token's time went.** From a trace of a token without a draft, six of its eight experts on the CPU, about 56 ms. The
+largest parts beside the experts; a plain read of the card's memory reaches 104 GB/s:
+
+| Part | ms a token | Weights read at |
+|---|---:|---:|
+| Waiting, mostly for the CPU's rows of the output head | 8.3 | |
+| Recurrent layers, q k v gate (Q5_K) | 7.0 | 74 GB/s |
+| Attention products (Q6_K) | 5.1 | 41 to 45 GB/s |
+| Shared expert (Q5_K) | 4.7 | 17 to 21 GB/s |
+| Hyper-connection mix (Q6_K) | 4.3 | 32 GB/s |
+| Recurrent layers, the state's update | 2.6 | 49 GB/s, half of it written |
+
+**What was built.** Kernels that load 8 or 16 bytes at a time and share the inputs among many rows, on Pascal only, without a
+setting, each with the bits of the one it stands in for. One call on the card, µs:
+
+| | A token, before | Now | Two tokens, before | Now |
+|---|---:|---:|---:|---:|
+| Attention, q k v | 344 | **192** | 481 | **263** |
+| Attention, output | 164 | **82** | 218 | **117** |
+| Hyper-connection mix | 54 | **28** | 63 | **30** |
+| Shared expert, gate and up | 80 | **20** | 104 | **23** |
+| Shared expert, down | 25 | **10** | 58 | **14** |
+| Hyper-connections, down and inject | 26 | 26 | 49 | **30** |
+| Recurrent layers, q k v gate | 232 | **221** | 295 | **278** |
+| Recurrent layers, state and what is around it | 117 | **90** | 141 | **97** |
+
+- **The attention's sums are of whole numbers.** The old kernel adds them up with an instruction that this card has to emulate. The
+  sums stay below 2^24, so ordinary float operations give them exactly.
+- **Two tokens side by side.** The hyper-connections' down and inject products of two tokens read their weights twice, one token
+  after the other. Now both tokens run at the same time, and the second finds the weights in the card's cache.
+- **The recurrent state** goes through a row at a time, the next one on its way while one is computed.
+
+**The routers in 16 bits.** They are 32-bit numbers in the file, 86 MB, but not one of their 21.5 million values needs more than 16
+bits, in both files. On a small Pascal card the engine checks that at the start and stores them at half the size. Nothing is
+lost, and every sum keeps its order, so the bits stay the same. The 41 MiB go to rows of the output head, which the CPU then does
+not compute: 64,000 on the card instead of 41,728, and 39,552 instead of 17,280 with UD-IQ2_XS.
+
+**Whole answers.** p1 to p3, 128 tokens, a context of 131,072, the engine's own choices, both engines by turns, medians of four
+runs. The 600 tokens are one run each:
+
+| tok/s | Before | Now |
+|---|---:|---:|
+| UD-Q2_K_XL, drafting | 22.6 / 24.2 / 22.9 | **25.2 / 27.3 / 25.8** |
+| UD-Q2_K_XL, no draft | 19.2 / 19.3 / 19.3 | **22.2 / 22.1 / 22.2** |
+| UD-IQ2_XS, drafting | 23.3 / 24.4 / 23.0 | **26.9 / 28.0 / 26.4** |
+| UD-IQ2_XS, no draft | 19.9 / 19.9 / 19.9 | **22.6 / 22.6 / 22.6** |
+| 600 tokens, drafting: UD-Q2_K_XL | 21.2 / 23.7 / 23.2 | **23.4 / 26.7 / 26.1** |
+| 600 tokens, drafting: UD-IQ2_XS | 23.6 / 23.9 / 22.3 | **26.8 / 27.2 / 25.6** |
+
+The texts are the same, token for token. Long chats and long prompts are in
+[BENCH-2GB.md](BENCH-2GB.md#the-same-tests-with-the-faster-products).
+
+**Where a kernel's code lies on the card costs or saves time.** With the new kernels a long prompt first took about 1% longer to
+read, though its long steps use none of them. The kernels these do use had the same machine code as before and were launched in the
+same order, and the CPU needed the same time for its experts. The cause was the order at the start: the engine checks every kernel
+there once, and its code goes to the card then. Eight of the new ones came ahead of a prompt's and moved them. Now they are checked
+last, and on Pascal only. 6,144 tokens of UD-IQ2_XS, the engines by turns, each start left alone for 25 s until the system had
+compacted its memory:
+
+| | Seconds |
+|---|---:|
+| Before M4 | 45.6 / 45.6 |
+| The new kernels ahead of a prompt's | 45.9 / 45.9 |
+| The new kernels last | **45.5 / 45.5 / 45.3 / 45.5** |
+
+**The CPU's part.** With UD-Q2_K_XL the engine now gives it six of a token's eight experts instead of seven. The shared expert's
+faster kernels take 3 ms a token off the card's work, but only 1 ms off the whole: the CPU works on its experts at the same time
+and takes as long. Its AVX2 kernels were looked at, not changed: for the codebook formats of this file they are held up by loads,
+16 for every 32 weights where a core starts two a cycle, and no way around that was found on paper.
+
+**What is left of a token.** From the new trace, 49 ms:
+
+| Part | ms a token |
+|---|---:|
+| Experts: the card's two 11.0, waiting for the CPU's six and adding them up 4.0 | 15.0 |
+| Recurrent layers: q k v gate 6.7, output 2.8, state 1.8 | 11.4 |
+| Waiting for the CPU's rows of the head | 6.2 |
+| Hyper-connections: mix 2.6, down and inject 2.3 | 4.9 |
+| Attention products | 3.0 |
+| The head's rows on the card | 2.7 |
+| Shared expert | 1.7 |
+| Everything else | 4.1 |
+
+**Tried and left out.** The drafter computes all rows of the head that the card has, though the recent text may need fewer. With
+only the needed ones p1 to p3 were no faster, with either file.
+
+**Ideas, not built:**
+- **Start the draft earlier.** The drafter waits for the CPU's rows of the head, while the card is idle. The card's own 64,000 rows
+  are those of the vocabulary's first tokens, which are the frequent ones: 97% of a prompt of 2,539 tokens. It could begin with its
+  own best token, and begin again where the CPU finds a better one. The drafter's step takes about 7 ms of the 70 or so of a step
+  with a draft.
+- **Take an accepted draft's change with the next step.** The recurrent state goes through the card twice for it: 1.5 to 1.8 ms.
+- **Look for a better order of the kernels' code.** Only the two above were compared.
+
+**Tests.** Each kernel is held bit for bit to the one it stands in for (the mixer to the CPU's), in the emulation at the three
+widths and on the card at the real sizes. The weights take every code, in the products also factors that are zero, infinite or not
+a number. The attention's inputs take the largest and the smallest codes, the shared expert's also zeros, infinity and what is not
+a number. A new test makes a small model with 16-bit routers and compares whole runs. It found that two older kernels added such a
+matrix up in another order. The emulation now refuses the wide loads of these kernels off their boundary: a card cannot do them,
+and a PC does them without a word. Of 100 mistakes planted on purpose the tests find 99, and the address checker the last.
 
 ## Decisions
 

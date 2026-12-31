@@ -32,6 +32,8 @@ beside Maya's here, each with its date, because both engines still change. In A3
 - **A larger file, UD-Q2_K_XL, runs too, and its answers are better.** It writes and reads more slowly, and drafting does not fit
   beside it ([29 December](#a-larger-file-ud-q2_k_xl)). With some of its matrices made smaller at load drafting fits, and it is
   about as fast as UD-IQ2_XS ([30 December](#the-larger-file-with-smaller-matrices)).
+- **Since 31 December writing is 12 to 15% faster,** with the same text: 26.4 to 28.0 tok/s on short prompts with drafting, and
+  22 to 24 in long chats ([the last tests](#the-same-tests-with-the-faster-products)).
 - **The tests found seven weak spots** in Maya's engine and server. All are mended ([below](#what-the-tests-changed)).
 - **Two of the 85 modules of the server's own tests fail on this machine.** They fail in the original code too
   ([D2](#d2-the-servers-own-tests)).
@@ -480,6 +482,38 @@ in steps of 128 tokens instead of 64.** "As it is" and UD-IQ2_XS are the numbers
 - **Without drafting** the setting gives 19.9 tok/s.
 - The password of A2 was found in 10 of 10 prompts, and no request failed. The most seen: 1,972 MiB of the card, 28.5 GB of RAM.
 - The server starts in 13.3 s with the setting, instead of 9.5 s.
+
+## The same tests with the faster products
+
+31 December 2026, after M4 ([PLAN-2GB.md](PLAN-2GB.md#m4s-results-faster-products-on-the-card)): faster products on the card for
+one and two tokens, and the routers at half their size. A context of 131,072 tokens, with drafting unless it says otherwise,
+UD-Q2_K_XL with `MAYA_Q4_GPU_DENSE_Q6=1`. The first two rows are both engines by turns, medians of four runs. In the others "before"
+are the runs of 28 to 30 December above, and "now" is one run of each test.
+
+| | UD-IQ2_XS, before | Now | UD-Q2_K_XL, before | Now |
+|---|---:|---:|---:|---:|
+| Writing p1 to p3, a warm server, tok/s | 23.0 to 24.4 | **26.4 to 28.0** | 22.6 to 24.2 | **25.2 to 27.3** |
+| The same without drafting | 19.9 | **22.6** | 19.2 to 19.3 | **22.1 to 22.2** |
+| B1, writing in all 20 turns, tok/s | 20.8 / 21.3 / 21.1 | **23.4** | 20.3 / 20.4 | **22.6** |
+| A2, writing after 32,847 tokens, tok/s | 21.5 | **22.7** | 20.2 / 20.1 | **21.8** |
+| A2, writing after 65,616 tokens, tok/s | 20.6 | **21.6** | 20.8 / 19.6 | **21.1** |
+| A2, writing after 122,960 tokens, tok/s | 20.2 | **22.4** | 18.2 / 19.0 | **20.5** |
+| A2, one step of writing at these three lengths, ms | 88, 91, 96 | **78, 78, 87** | 88, 92, 97 | **82, 84, 87** |
+| A2, 32,847 tokens: the first word after, s | 265.9 | 265.0 | 268.2 / 268.3 | 267.4 |
+| A2, 122,960 tokens: the same | 1,171.5 | 1,167.9 | 1,179.2 / 1,179.6 | 1,177.6 |
+| B1, the first turn's wait, s | 211.9 / 212.0 / 212.1 | 210.7 | 215.7 / 220.6 | 218.1 |
+| B1, the other 19 waits together, s | 361 / 367 / 368 | 359 | 377 / 369 | 362 |
+
+- **Writing is 12 to 15% faster on short prompts.** The texts of p1 to p3 are the same, token for token.
+- **In the tool loop it is 11 to 12% faster.** B1 wrote the same texts in all 20 turns as both older runs with UD-Q2_K_XL and as the
+  first of the three with UD-IQ2_XS.
+- **After a long prompt a step takes 7 to 15% less time.** A2's tokens a second also depend on the text. It differs in every run,
+  because each prompt begins with the time of day, and it is only 64 tokens long. Of the drafts 26 to 31 were kept.
+- **Reading takes as long as before.** The first version of the new kernels made it about 1% slower
+  ([why](PLAN-2GB.md#m4s-results-faster-products-on-the-card)).
+- **The raw numbers of both engines are equal bit for bit,** with both files, in the default mode and with `--repeatable`. So the
+  gate, D1 and E3 were not run again.
+- The password of A2 was found in all six prompts, and no request failed. The most seen: 1,972 MiB of the card, 28.4 GB of RAM.
 
 ## What is left
 

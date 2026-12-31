@@ -21,12 +21,12 @@ Measured on the machine [below](#the-machine), with `UD-IQ2_XS` and a context of
 
 | | |
 |---|---|
-| Writing, short prompts | 23.0 to 24.3 tokens a second with drafting, 20.3 to 20.4 without |
-| Writing in long chats | about 21 tokens a second at 30,000 to 65,000 tokens, 19 at 123,000 |
-| Reading a prompt | 99 to 129 tokens a second |
-| An agent's first request, 25,000 tokens | 202 to 221 s until the first word |
+| Writing, short prompts | 26.4 to 28.0 tokens a second with drafting, 22.6 without |
+| Writing in long chats | 22 to 24 tokens a second at 27,000 to 123,000 tokens |
+| Reading a prompt | 105 to 128 tokens a second |
+| An agent's first request, 25,000 tokens | 200 s until the first word |
 | A new chat on the same system prompt | under 1 s |
-| Claude Code, ten small coding tasks, three times | 30 of 30 passed, half of them within 127 s |
+| Claude Code, ten small coding tasks, six times | 58 of 60 passed, half of them within 132 s |
 | Three hours of a tool loop | no error, the card's memory did not grow |
 
 - **The first request of a session is slow.** A long prompt has to be read once. After that, each turn reads only what it adds.
