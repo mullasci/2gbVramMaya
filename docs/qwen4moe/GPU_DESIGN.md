@@ -1642,6 +1642,13 @@ Q4X_HD float q4x_roundf(float x);    // C roundf (half away from zero): t = trun
   card computes its rows and the CPU the next ones, up to the prefix of the vocabulary that the recent text needs
   (`choose_draft_vocab`), and the host picks the draft as `q4k_draft_pick` does. The block's routed experts lie in
   RAM like the trunk's, and the card reads them.
+- There a draft can begin before its token is known (`append_options::draft_next`). The card is through with its rows of
+  the head before the CPU is with the others, and would wait. So the host takes the likeliest of the card's rows for the
+  next token and queues the draft step that follows it, while the CPU's threads are still computing (`begin_ahead`). If
+  the caller then takes that very token, `draft()` only fetches the result; if not, the draft is dropped. Nothing has to
+  be undone: the MTP layer's unfinished pool, the one thing the step changes in the sequence, is put back right behind
+  it, and its cell lies after the sequence's end. No draft begins early when the card's rows show that one of the step's
+  own drafts is refused (the sequence then ends elsewhere), nor when its cell would need a new page.
 
 ## 7. Testing without a GPU
 

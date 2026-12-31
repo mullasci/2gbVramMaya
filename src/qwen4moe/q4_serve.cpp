@@ -1335,6 +1335,8 @@ struct serve_session::impl {
     // the conversation cache (7): q4_convo
     convo cv;
 
+    draft_times draft_ms;  // what the steps and drafts of the last answers took (a request at a time)
+
     // Pictures (3.3, GENI). The tower is built when the first picture arrives: its weights stay in the mmproj file,
     // it runs on the CPU, and nothing of it is kept beside the model on a GPU. A picture's rows are kept by its
     // pixels and the position it is placed at (cached_picture), so the next turn of a conversation costs the tower
@@ -2011,6 +2013,7 @@ struct serve_session::impl {
                     ds.cvec         = cvec_on;
                     ds.ablate       = ablate_on;
                     ds.draft        = r.draft;
+                    ds.times        = &draft_ms;
                     ds.first_pos    = plan.next_pos;  // (a prompt that ended at a picture: the text goes on at p0 + max(nx, ny))
                     ds.stat_every   = opt.stat_every;
                     ds.emit         = [&](const std::string & s) { emit(s); };

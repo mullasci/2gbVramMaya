@@ -37,6 +37,7 @@
 
 #include "q4_canon.h"
 #include "q4_dev_lane.h"
+#include "q4_dev_lane_fitq.h"
 #include "q4_dev_moe_share.h"
 #include "q4_exact.h"
 #include "q4_gguf.h"
@@ -45,12 +46,14 @@
 #include "q4_threads.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <functional>
 #include <memory>
 #include <string>
 #include <thread>
@@ -607,9 +610,52 @@ void check_matrix_rows(const std::string & what, const q4_wdesc & w, int32_t r0,
     q4t::check_bits(what, got, want);
 }
 
+// q4_lane_matrix_rows with something else for the calling thread to look after: called there and nowhere else, before
+// each share until it says it is through, the rows as without it, and what it throws is thrown
+void check_matrix_between(const q4_wdesc & w, const float * x, q4::thread_pool * pool, q4_lane_pool * lanes) {
+    const std::string  what = lanes != nullptr ? "a lane pool" : pool != nullptr ? "a pool" : "no pool";
+    std::vector<float> want((size_t) (2 * w.n_out), -731.0f), got = want;
+    q4_lane_matrix_rows(w, 1, w.n_out, x, w.n_in, 2, want.data(), w.n_out, (q4::thread_pool *) nullptr);
+    const auto run = [&](const std::function<bool()> & between) {
+        if (lanes != nullptr) {
+            q4_lane_matrix_rows(w, 1, w.n_out, x, w.n_in, 2, got.data(), w.n_out, *lanes, between);
+        } else {
+            q4_lane_matrix_rows(w, 1, w.n_out, x, w.n_in, 2, got.data(), w.n_out, pool, between);
+        }
+    };
+    const std::thread::id me = std::this_thread::get_id();
+    for (const int last : {1, 3, 1000}) {  // (1000: the rows are done before it is through)
+        std::fill(got.begin(), got.end(), -731.0f);
+        std::atomic<int> calls{0}, strangers{0};
+        run([&] {
+            strangers += std::this_thread::get_id() != me ? 1 : 0;
+            return ++calls == last;
+        });
+        q4t::check_bits("matrix rows, something else between them, " + what + ", " + std::to_string(last), got, want);
+        // (alone it has five shares of 64 rows, and looks once more when none is left; the others may leave it none)
+        const bool alone = lanes == nullptr && pool == nullptr;
+        Q4T_CHECK(strangers == 0 && calls <= last && (!alone || calls == std::min(last, 6)),
+                  "%s: called %d times of %d, %d of them on another thread", what.c_str(), calls.load(), last,
+                  strangers.load());
+    }
+    std::string said;
+    int         thrown = 0;
+    try {
+        run([&]() -> bool {
+            ++thrown;
+            throw q4::error("between");
+        });
+    } catch (const q4::error & e) {
+        said = e.what();
+    }
+    Q4T_CHECK(said == (thrown > 0 ? "between" : ""), "%s: %d thrown, \"%s\" caught", what.c_str(), thrown,
+              said.c_str());
+}
+
 Q4T_CASE(matrix) {
     q4t::rng        r(11);
     q4::thread_pool pool(4);
+    q4_lane_pool    lanes(3);
     for (uint32_t type : {(uint32_t) q4::T_F32, (uint32_t) q4::T_Q8_0, (uint32_t) q4::T_Q4_0}) {
         store s(type, 512, 300);
         fill_random(s, r);
@@ -645,6 +691,9 @@ Q4T_CASE(matrix) {
         check_matrix_rows(n + ", T 2, a pool", s.desc(), 0, 299, x.data(), k, 2, &pool);
         check_matrix_rows(n + ", T 2, 2 rows", s.desc(), 10, 12, x.data(), k, 2, nullptr);
         check_matrix_rows(n + ", T 1, 1 row", s.desc(), 7, 8, x.data(), k, 1, nullptr);
+        check_matrix_between(s.desc(), x.data(), nullptr, nullptr);
+        check_matrix_between(s.desc(), x.data(), &pool, nullptr);
+        check_matrix_between(s.desc(), x.data(), nullptr, &lanes);
         std::vector<uint8_t> moved(s.b.size() + 1);
         std::memcpy(moved.data() + 1, s.b.data(), s.b.size());
         q4_wdesc odd = s.desc();

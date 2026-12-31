@@ -35,6 +35,7 @@
 #include "gpu/q4a_mm.h"  // q4_wdesc
 
 #include <cstdint>
+#include <functional>
 #include <string>
 
 namespace q4 {
@@ -75,7 +76,9 @@ void q4_lane_expert_rows(const q4_lane_layer & l, int32_t expert, const float * 
 // r0 <= r < r1: the rows of the output head the card has no room for. Each is one canonical dot, so a row has the bits
 // the canonical GPU kernel gives it, whatever the pool. y before r0 and from r1 is not touched. Throws q4::error for a
 // null pointer, a range outside the matrix, strides narrower than a row, and as q4_lane_check does for the matrix.
+// `between`, when there is one, is something else for the calling thread to look after: it calls it before each of its
+// shares of the rows until it returns true, and what it throws is thrown here.
 void q4_lane_matrix_rows(const q4_wdesc & w, int32_t r0, int32_t r1, const float * x, int64_t xs, int32_t T, float * y,
-                         int64_t ys, q4::thread_pool * pool = nullptr);
+                         int64_t ys, q4::thread_pool * pool = nullptr, const std::function<bool()> & between = {});
 void q4_lane_matrix_rows(const q4_wdesc & w, int32_t r0, int32_t r1, const float * x, int64_t xs, int32_t T, float * y,
-                         int64_t ys, q4_lane_pool & pool);
+                         int64_t ys, q4_lane_pool & pool, const std::function<bool()> & between = {});

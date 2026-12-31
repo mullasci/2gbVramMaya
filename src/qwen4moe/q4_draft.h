@@ -57,6 +57,7 @@
 #include "q4_backend.h"
 #include "q4_sampler.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -98,9 +99,9 @@ bool draft_key(const std::string & key, const std::string & value, draft_params 
 
 // The number of MTP drafts, 0 .. n, that writes the most tokens a second where a refused draft costs only its own time
 // (a verify window). keep[i]: how often draft i is kept when those before it were; step_ms[T], T = 1 .. n + 1: the time
-// of a step of T inputs; draft_ms: of one draft. A step with L drafts writes 1 + k0 + k0 k1 + ... tokens in
-// step_ms[1 + L] + L draft_ms.
-int32_t draft_len_by_rate(const double * keep, const double * step_ms, double draft_ms, int32_t n);
+// of a step of T inputs; draft_ms[L], L = 1 .. n: of L drafts. A step with L drafts writes 1 + k0 + k0 k1 + ... tokens
+// in step_ms[1 + L] + draft_ms[L].
+int32_t draft_len_by_rate(const double * keep, const double * step_ms, const double * draft_ms, int32_t n);
 
 // The middle one of n times (of an even number the lower of the two; 0 for none; n <= 16): one time far off does not
 // move it, where an average would keep the drafts away for many rounds.
@@ -217,6 +218,24 @@ struct draft_stats {
 
 // --- the decode loop -----------------------------------------------------------------------------------------------
 
+// How long the last steps and drafts of each kind took (ms): what spec_adapt's choice by draft_len_by_rate rests on.
+// Kept beyond an answer (decode_setup::times), it spares the next one the steps that would measure it again.
+struct draft_times {
+    static constexpr uint32_t N = 5;
+
+    double   step[SPEC_MAX + 1][N] = {};  // [T]: an append of T inputs
+    uint32_t steps[SPEC_MAX + 1]   = {};  // ... and how many there were
+    // a draft step: [0] of a draft asked for alone, which a backend may have begun before (draft_next), [1] of others
+    double   draft[2][N] = {};
+    uint32_t drafts[2]   = {};
+    uint64_t sixteens    = 0;  // full sixteens of rounds with the MTP head, over all answers
+
+    void   note_step(size_t T, double ms) { step[T][steps[T]++ % N] = ms; }
+    void   note_draft(int kind, double ms) { draft[kind][drafts[kind]++ % N] = ms; }
+    double step_ms(size_t T) const { return middle_time(step[T], std::min(steps[T], N)); }  // 0: none yet
+    double draft_ms(int kind) const { return middle_time(draft[kind], std::min(drafts[kind], N)); }
+};
+
 struct decode_setup {
     backend *              be       = nullptr;
     int32_t                seq      = -1;
@@ -233,6 +252,7 @@ struct decode_setup {
     bool                   cvec         = false;  // every append steers with the loaded control vector (append_options)
     bool                   ablate       = false;  // every append projects the loaded refusal direction out
     draft_params           draft;               // (mtp is dropped when the backend has no MTP head)
+    draft_times *          times        = nullptr;  // of the answers before, and this one's go there (nullptr: its own)
     std::vector<drafter *> more;                // further draft sources (a trained drafter), asked before the others
     std::string            tag;                 // "" or "<rid> ": after every reply line's type
     int                    stat_every = 8;      // a STAT line after every n-th T (0: none)
@@ -315,10 +335,14 @@ class spec_decoder {
     void           rp_drop();
     double rate(draft_source s) const;
     void   cut(draft_proposal & p, bool trusted) const;
-    // The MTP drafts a round offers at most, of n: positions while each is worth its cost (prepare's note)
-    int32_t mtp_len(int32_t n) const;
-    int32_t mtp_len_by_rate(int32_t n) const;  // the same by draft_len_by_rate
+    // The MTP drafts a round offers at most, of n: positions while each is worth its cost (prepare's note). round: how
+    // many rounds came before it that could ask the head
+    int32_t mtp_want(int32_t n, uint64_t round) const;
+    int32_t mtp_len(int32_t n, uint64_t round) const;
+    int32_t mtp_len_by_rate(int32_t n, uint64_t round) const;  // the same by draft_len_by_rate
     void    note_append(size_t T, double ms);  // an append's time, by its inputs (mtp_len's costs)
+    draft_times &       times() { return s_.times != nullptr ? *s_.times : own_times_; }
+    const draft_times & times() const { return s_.times != nullptr ? *s_.times : own_times_; }
 
     decode_setup s_;
     draft_params dp_;
@@ -347,14 +371,10 @@ class spec_decoder {
     // an append of T inputs (a moving average, 0: none yet) and of one MTP draft step
     uint32_t mtp_seen_[SPEC_MAX] = {}, mtp_kept_[SPEC_MAX] = {};
     double   append_ms_[SPEC_MAX + 1] = {};
-    // mtp_len_by_rate's: the last times of an append of T inputs and of a draft step, and how many there were
-    static constexpr uint32_t TIMES = 5;
-    double   append_last_[SPEC_MAX + 1][TIMES] = {};
-    uint32_t append_seen_[SPEC_MAX + 1] = {};
-    double   draft_last_[TIMES] = {};
-    uint32_t draft_seen_ = 0;
     double   draft_step_ms_ = 0.0;
     uint64_t mtp_rounds_    = 0;
+
+    draft_times                     own_times_;  // mtp_len_by_rate's, when none are kept beyond this answer
 
     mtp_drafter                     mtp_;
     std::unique_ptr<lookup_drafter> lookup_;

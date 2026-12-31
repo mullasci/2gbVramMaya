@@ -660,8 +660,10 @@ void test_set_aside(const std::string & name) {
     std::printf("set aside in the backend, %s: ok\n", name.c_str());
 }
 
-// Drafting on a card without room (q4t_window.h): `--window [models]`, a run of its own as it takes a while.
+// Drafting on a card without room (q4t_window.h): `--window [models]`, a run of its own as it takes a while, and
+// `--ahead [models]`, drafts begun before their token is known.
 int window_main(int argc, char ** argv) {
+    const bool               ahead = std::string(argv[1]) == "--ahead";
     q4t::aside_report        rep;
     std::vector<std::string> names(argv + 2, argv + argc);
     if (names.empty()) {
@@ -669,13 +671,17 @@ int window_main(int argc, char ** argv) {
     }
     for (const std::string & name : names) {
         try {
-            q4t::window_cases("bench/qwen4moe/" + name + ".gguf", rep, std::getenv("Q4T_QUICK") != nullptr);
+            if (ahead) {
+                q4t::ahead_cases("bench/qwen4moe/" + name + ".gguf", rep);
+            } else {
+                q4t::window_cases("bench/qwen4moe/" + name + ".gguf", rep, std::getenv("Q4T_QUICK") != nullptr);
+            }
         } catch (const std::exception & e) {
             rep.check(false, name + " threw: " + e.what());
         }
         std::printf("%s: %d checks so far, %d failed\n", name.c_str(), rep.checks, rep.fails);
     }
-    std::printf("test_tiers --window: %s\n", rep.fails ? "FAILED" : "ok");
+    std::printf("test_tiers %s: %s\n", argv[1], rep.fails ? "FAILED" : "ok");
     return rep.fails ? 1 : 0;
 }
 
@@ -1294,7 +1300,7 @@ void test_fitq_drive_prefill() {
 int main(int argc, char ** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     env_clear();
-    if (argc > 1 && std::string(argv[1]) == "--window") {
+    if (argc > 1 && (std::string(argv[1]) == "--window" || std::string(argv[1]) == "--ahead")) {
         return window_main(argc, argv);
     }
     test_budget();

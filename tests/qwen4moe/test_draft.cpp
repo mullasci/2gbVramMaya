@@ -211,7 +211,17 @@ class draft_fake final : public q4::backend {
     std::set<std::pair<size_t, int32_t>> spoiled;  // (position, token) of every spoiled draft
     q4::backend_info     info_;
     double               ms_first = 0.0, ms_more = 0.0;  // the time an append takes: its first input, each further one
+    double               ms_third = 0.0;                 // ... and what the third one takes beside that
+    double               ms_draft = 0.0;                 // the time of a draft where more than one is asked for
     uint64_t             slow_every = 0, pairs = 0;  // the first append of two inputs and each slow_every-th: ten times
+    struct step {
+        int64_t n     = 0;      // the append's inputs
+        int32_t asked = 0;      // the drafts asked for before it
+        bool    hint  = false;  // its draft_next
+        bool    all   = true;   // it keeps all of its inputs
+    };
+    std::vector<step>    steps;
+    int32_t              asked     = 0;
     uint64_t             win_calls = 0;
     uint64_t             rp_calls  = 0;
     int32_t              win_seq   = -1;
@@ -253,6 +263,7 @@ class draft_fake final : public q4::backend {
         }
         const int64_t keep = len - win_len0;
         const int32_t rp   = win_rp;
+        steps.back().all   = len == win_len1;
         win_seq            = -1;
         win_rp             = -1;
         if (len < win_len1) {
@@ -276,11 +287,13 @@ class draft_fake final : public q4::backend {
     q4::restore_point rp_read(const uint8_t * d, size_t n) override { return inner.rp_read(d, n); }
 
     q4::append_result append(int32_t seq, const q4::seq_input & in, const q4::append_options & opt) override {
+        steps.push_back({in.n, asked, opt.draft_next, true});
+        asked = 0;
         if (ms_first > 0.0) {
             const double slow = slow_every > 0 && in.n == 2 && pairs++ % slow_every == 0 ? 10.0 : 1.0;
             const auto end = std::chrono::steady_clock::now() +
                              std::chrono::duration<double, std::milli>(
-                                 slow * (ms_first + ms_more * (double) (in.n - 1)));
+                                 slow * (ms_first + ms_more * (double) (in.n - 1) + (in.n > 2 ? ms_third : 0.0)));
             while (std::chrono::steady_clock::now() < end) {
             }
         }
@@ -344,6 +357,11 @@ class draft_fake final : public q4::backend {
         out.clear();
         p.clear();
         ++draft_calls;
+        asked += n_max;
+        const auto end = std::chrono::steady_clock::now() +
+                         std::chrono::duration<double, std::milli>(n_max > 1 ? ms_draft * n_max : 0.0);
+        while (std::chrono::steady_clock::now() < end) {
+        }
         ids_t              h = inner.tokens(seq);
         std::vector<float> l(V);
         h.push_back(last);
@@ -570,6 +588,34 @@ void test_fake_mtp() {
     }
     std::printf("fake mtp: drafts kept %llu of %llu offered over every window and error rate\n",
                 (unsigned long long) total_kept, (unsigned long long) total_offered);
+}
+
+// append_options::draft_next: whether the next round asks for one draft, if this one's are all kept
+void test_draft_next() {
+    const ids_t p = {10, 20, 30, 40, 50, 60, 11, 21, 31};
+    for (int wrong : {0, 1, 3}) {
+        for (const char * keys : {"spec=2", "spec=3", "spec=4", "spec=1", "spec_mtp=0"}) {
+            for (int64_t n : {1, 2, 3, 4, 24, 25}) {
+                draft_fake be(q4test::fake_options(), 8);
+                be.wrong_every       = wrong;
+                q4::serve_options so = fake_opts(true, false);
+                session           s(be, so);
+                const reply       r   = s.ask(gen_line(n, p, std::string("logit_bias=1:-100,2:-100 ") + keys));
+                const std::string tag = std::string(keys) + ", " + std::to_string(n) + " tokens, a wrong draft every " +
+                                        std::to_string(wrong);
+                CHECKF(r.ok && r.T.size() == (size_t) n, "%s: %zu tokens", tag.c_str(), r.T.size());
+                be.steps.push_back({});
+                int hints = 0;
+                for (size_t i = 1; i + 1 < be.steps.size(); ++i) {  // (0: the prompt)
+                    const auto & a = be.steps[i], & b = be.steps[i + 1];
+                    CHECKF(!a.all || a.hint == (b.asked == 1), "%s: step %zu's hint is %d, and the next asks for %d",
+                           tag.c_str(), i, a.hint, b.asked);
+                    hints += a.hint;
+                }
+                CHECKF(hints > 5 || n < 24 || std::string(keys) != "spec=2", "%s: %d hints", tag.c_str(), hints);
+            }
+        }
+    }
 }
 
 // restore points taken while writing (snapshot_written) and a follow-up that goes on from the written text: the
@@ -1244,19 +1290,26 @@ void test_tap() {
 
 // the number of drafts by what they are worth: the choice itself, then a backend that asks for it
 void test_len_by_rate() {
-    const double ms[] = {0.0, 50.3, 75.0, 107.0, 129.8};  // measured on a GTX 1050 (docs/PLAN-2GB.md, M6), a draft 7 ms
+    // measured on a GTX 1050 (docs/PLAN-2GB.md, M6), a draft 7 ms; and as if one asked for alone took none
+    const double ms[] = {0.0, 50.3, 75.0, 107.0, 129.8}, draft[] = {0.0, 7.0, 14.0, 21.0};
+    const double begun[] = {0.0, 0.0, 14.0, 21.0};
     struct {
-        double  keep[3];
-        int32_t n, want;
-    } const cases[] = {{{0.89, 0.59, 0.36}, 3, 1}, {{0.85, 0.50, 0.41}, 3, 1}, {{0.95, 0.93, 0.93}, 3, 3},
-                       {{0.95, 0.93, 0.93}, 2, 1}, {{0.40, 0.90, 0.90}, 3, 0}, {{0.0, 1.0, 1.0}, 3, 0},
-                       {{1.0, 1.0, 1.0}, 1, 1},    {{1.0, 1.0, 1.0}, 0, 0}};
+        double         keep[3];
+        int32_t        n, want;
+        const double * drafts;
+    } const cases[] = {{{0.89, 0.59, 0.36}, 3, 1, draft}, {{0.85, 0.50, 0.41}, 3, 1, draft},
+                       {{0.95, 0.93, 0.93}, 3, 3, draft}, {{0.95, 0.93, 0.93}, 2, 1, draft},
+                       {{0.40, 0.90, 0.90}, 3, 0, draft}, {{0.0, 1.0, 1.0}, 3, 0, draft},
+                       {{1.0, 1.0, 1.0}, 1, 1, draft},    {{1.0, 1.0, 1.0}, 0, 0, draft},
+                       {{0.95, 0.93, 0.93}, 3, 1, begun}, {{0.52, 0.90, 0.90}, 3, 1, begun},
+                       {{0.45, 0.90, 0.90}, 3, 0, begun}};
     for (const auto & c : cases) {
-        const int32_t got = q4::draft_len_by_rate(c.keep, ms, 7.0, c.n);
+        const int32_t got = q4::draft_len_by_rate(c.keep, ms, c.drafts, c.n);
         CHECKF(got == c.want, "kept %.2f %.2f %.2f, up to %d: %d drafts, not %d", c.keep[0], c.keep[1], c.keep[2], c.n,
                got, c.want);
     }
     const ids_t p = {10, 20, 30, 40, 50, 60, 11, 21, 31};
+    long long   hints = 0;  // of draft_next, in the last request
     const auto  ask = [&](bool costly, int wrong, const std::string & keys, double more = 0.3) {
         draft_fake be(q4test::fake_options(), 8);
         be.wrong_every            = wrong;
@@ -1267,6 +1320,7 @@ void test_len_by_rate() {
         session           s(be, so);
         const reply       r = s.ask(gen_line(60, p, "logit_bias=1:-100,2:-100 " + keys));
         CHECK(r.ok && r.err.empty() && r.T.size() == 60);
+        hints = std::count_if(be.steps.begin(), be.steps.end(), [](const auto & x) { return x.hint; });
         return r;
     };
     // (these measure real time, which a busy machine disturbs: one good try of three will do)
@@ -1293,6 +1347,30 @@ void test_len_by_rate() {
           [](long long n) { return n > 40; });
     tries("kept where all are right and dear", [&] { return ask(true, 0, "", 0.39).kept(); },
           [](long long n) { return n <= 32; });
+    tries("hints where a draft is worth it", [&] { return ask(true, 0, "spec=2", 0.25), hints; },
+          [](long long n) { return n >= 20; });
+    tries("hints where none is", [&] { return ask(true, 1, "spec=2"), hints; }, [](long long n) { return n <= 12; });
+    // A second draft that costs more than it can save, by its step or by itself: two rounds find that out, and the next
+    // answer knows it. Then one round in 256 looks again, which here is one. (Else each answer would look 12 times.)
+    for (const bool by_step : {true, false}) tries("steps with two drafts, too dear, in two answers", [&] {
+        draft_fake be(q4test::fake_options(), 8);
+        be.info_.drafts_cost_time = true;
+        be.ms_first               = 0.4;
+        be.ms_more                = 0.1;
+        be.ms_third               = by_step ? 1.0 : 0.0;
+        be.ms_draft               = by_step ? 0.0 : 0.4;
+        q4::serve_options so      = fake_opts(true, false);
+        session           s(be, so);
+        long long         dear = 0;
+        for (int i = 0; i < 2; ++i) {
+            be.steps.clear();
+            const reply r = s.ask(gen_line(400, p, "logit_bias=1:-100,2:-100"));
+            dear += r.ok && r.T.size() == 400 && r.kept() > 150
+                        ? std::count_if(be.steps.begin() + 1, be.steps.end(), [](const auto & x) { return x.n > 2; })
+                        : 1000;
+        }
+        return dear;
+    }, [](long long n) { return n == 3; });
     const double times[] = {90.0, 70.0, 71.0, 300.0, 69.0};
     CHECK(q4::middle_time(times, 5) == 71.0 && q4::middle_time(times, 4) == 71.0 && q4::middle_time(times, 2) == 70.0 &&
           q4::middle_time(times, 1) == 90.0 && q4::middle_time(times, 0) == 0.0);
@@ -1335,6 +1413,7 @@ int main() {
     const auto t0 = std::chrono::steady_clock::now();
     test_batched_rows();
     test_fake_mtp();
+    test_draft_next();
     test_len_by_rate();
     test_fake_points();
     test_fake_nan();

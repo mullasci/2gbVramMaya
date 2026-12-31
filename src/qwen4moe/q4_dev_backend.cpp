@@ -992,6 +992,7 @@ class dev_backend final : public q4::backend {
             }
             draft_pin_ = nullptr;
         }
+        release_head_pins();
         rps_.clear();
         for (dev_part & pt : parts_) {
             for (void * p : pt.allocs) {
@@ -1138,7 +1139,7 @@ class dev_backend final : public q4::backend {
             return;
         }
         settle_window();
-        windows_.invalidate(dst);
+        drop_window(dst);
         free_pages((int64_t) pages_->n_pages(src) - pages_->n_pages(dst));
         const auto    pairs = pages_->copy(src, dst);
         reset_clock(dst);
@@ -1582,6 +1583,7 @@ class dev_backend final : public q4::backend {
             return res;
         }
         settle_window();
+        drop_ahead();
         windows_.begin_append(seq);
         if (!reserve_pages(seq, len0 + in.n)) {
             throw error("append: no room in the KV pages");
@@ -1931,7 +1933,10 @@ class dev_backend final : public q4::backend {
                     }
                     if (n_out > 0 && !want_argmax && !top_live) {
                         float * dst = all ? rows.data() + done * V : (rows.resize((size_t) V), rows.data());
-                        if (sharded_head_) {
+                        if (host_head_ && opt.draft_next && in.tokens != nullptr && n_out == in.n && can_ahead(seq)) {
+                            run_host_head(n_out, dst, 0,
+                                          [&](const float * y) { begin_ahead(seq, in.tokens, n_out, y); });
+                        } else if (sharded_head_) {
                             run_sharded_head(n_out, dst);
                         } else {
                             ops_->copy(parts_[(size_t) head_dev_].L, dst, parts_[(size_t) head_dev_].f.logits,
@@ -2007,7 +2012,7 @@ class dev_backend final : public q4::backend {
                 if (!hip_head_synced) {
                     ops_->sync(parts_[(size_t) head_dev_].L);
                 }
-            } else if (!(is_wsl2_sycl_ && n_dev_ == 1 && wsl_step_synced && tap_ids_.empty())) {
+            } else if (!(is_wsl2_sycl_ && n_dev_ == 1 && wsl_step_synced && tap_ids_.empty()) && ahead_.seq < 0) {
                 sync_all();
             }
         } catch (...) {
@@ -2405,23 +2410,24 @@ class dev_backend final : public q4::backend {
             n_max = std::min(n_max, 128);
         }
         n_max                = (int32_t) std::min<int64_t>(n_max, info_.n_ctx - len);
+        if (n_max == 1 && ahead_.seq == seq && ahead_.last == last && ahead_.len == len) {
+            int32_t     tok = 0;
+            const float p   = take_ahead(choose_draft_vocab(S, last, (int32_t) V), tok);
+            if (!(p < p_min)) {
+                out.push_back(tok);
+                p_out.push_back(p);
+            }
+            return (int32_t) out.size();
+        }
+        drop_ahead();
         if (n_max <= 0 || !reserve_pages(seq, len + n_max)) {
             return 0;
         }
         spare_kv_sync();
         upload_pages_dev(hp_dev, false);
-        const uint64_t pool_off = hp_dev.sl.pool.size() > m_.hp().n_layer ? hp_dev.sl.pool[m_.hp().n_layer] : q4_none;
-        const size_t   pool_bytes =
-            pool_off != q4_none ? (size_t) ((uint64_t) m_.hp().kpool *
-                                            q4_kv_row_bytes(kv_type_, (int32_t) m_.hp().indexer_head_size))
-                                : 0;
-        if (pool_bytes > 0) {
-            ops_->copy(hp_dev.L, mtp_pool_save_, slot_ptr(hp_dev, seq) + pool_off, pool_bytes);
-        }
+        copy_mtp_pool(seq, false);
         const auto put_back = [&]() {
-            if (pool_bytes > 0) {
-                ops_->copy(hp_dev.L, slot_ptr(hp_dev, seq) + pool_off, mtp_pool_save_, pool_bytes);
-            }
+            copy_mtp_pool(seq, true);
             reset_clock(seq, true);
             S.cells.truncate(len);
             pages_->truncate(seq, len);
@@ -2436,24 +2442,13 @@ class dev_backend final : public q4::backend {
             ~draft_vocab_guard() { field = 0; }
         } dvg(hp_dev.f.draft_vocab, v_draft < (int32_t) V && !host_head_ ? v_draft : 0);
         try {
-            float *        h0 = q4_dev_mtp_h(hp_dev.f, 0);
-            const uint64_t D  = m_.hp().hc_dim();
-            ops_->copy(hp_dev.L, h0, slot_ptr(hp_dev, seq) + hp_dev.sl.last_h, (size_t) D * sizeof(float));
+            copy_last_h(seq);
             int32_t tok = last;
             hp_dev.f.rec = hp_dev.rec_slots[0];
             for (int32_t i = 0; i < n_max; ++i) {
-                q4_step_input si;
-                si.T          = 1;
-                si.tokens     = &tok;
-                si.n_out      = 1;
-                si.slot       = seq;
-                si.flags      = opt_.repeatable ? q4_step_repeatable : 0;
-                uint8_t *     rec            = host_rec(0);
                 const bool    skip_ple_draft = builder_->layout().dims.ple;
-                const bool    compact_draft  = (n_dev_ == 1);
-                const q4_step st             = builder_->build(S.cells, si, rec, skip_ple_draft, compact_draft);
-                upload_step_record(hp_dev, st, rec, hp_dev.L, hp_dev.rec_slots[0], skip_ple_draft);
-                const auto t_step = std::chrono::steady_clock::now();
+                const q4_step st             = draft_record(seq, tok);
+                const auto    t_step         = std::chrono::steady_clock::now();
                 q4a_head ha{};
                 ha.logits  = hp_dev.f.logits;
                 ha.n_vocab = v_draft;
@@ -2804,6 +2799,9 @@ class dev_backend final : public q4::backend {
         windows_.invalidate(seq);
         if (noted_.seq == seq) {
             noted_ = {};
+        }
+        if (ahead_.seq == seq) {
+            drop_ahead();
         }
     }
 
@@ -4717,9 +4715,9 @@ class dev_backend final : public q4::backend {
             pt.f.skip_head_mm = true;
             pt.f.head_on_host = true;
             head_pin_rows_    = std::min<int32_t>(out_cap_, 8);
-            head_pin_         = static_cast<float *>(
-                ops_->alloc(head_dev_, (size_t) head_pin_rows_ * ((size_t) hp.n_embd + (size_t) pt.head_nr) * sizeof(float),
-                            q4_mem::host_pinned));
+            // (one row more, for the draft that begins while the CPU is still at the others: begin_ahead)
+            const size_t pin  = (size_t) (head_pin_rows_ + 1) * ((size_t) hp.n_embd + (size_t) pt.head_nr);
+            head_pin_         = static_cast<float *>(ops_->alloc(head_dev_, pin * sizeof(float), q4_mem::host_pinned));
             if (!head_pool_) {
                 head_pool_.reset(new q4::thread_pool(std::max(1, q4::physical_core_count()), q4::numa::mode::off));
             }
@@ -4728,6 +4726,20 @@ class dev_backend final : public q4::backend {
         }
         sync_all();
         return notes;
+    }
+
+    void release_head_pins() noexcept {
+        for (void * p : {(void *) head_pin_, (void *) head_arg_pin_}) {
+            if (p != nullptr) {
+                try {
+                    ops_->release(head_dev_, p, q4_mem::host_pinned);
+                } catch (...) {
+                }
+            }
+        }
+        head_pin_      = nullptr;
+        head_arg_pin_  = nullptr;
+        head_pin_rows_ = 0;
     }
 
     void unplace() {
@@ -4780,24 +4792,11 @@ class dev_backend final : public q4::backend {
             pt.kraw_need = 0;
             pt.pages_ver = ~(uint64_t) 0;
         }
-        if (head_pin_ != nullptr) {
-            try {
-                ops_->release(head_dev_, head_pin_, q4_mem::host_pinned);
-            } catch (...) {
-            }
-            head_pin_      = nullptr;
-            head_pin_rows_ = 0;
-        }
-        if (head_arg_pin_ != nullptr) {
-            try {
-                ops_->release(head_dev_, head_arg_pin_, q4_mem::host_pinned);
-            } catch (...) {
-            }
-            head_arg_pin_ = nullptr;
-        }
+        release_head_pins();
         sharded_head_ = false;
         split_head_   = false;
         host_head_    = false;
+        ahead_        = {};
         share_.reset();
         release_pair();
         release_near();
@@ -6599,47 +6598,212 @@ class dev_backend final : public q4::backend {
     // CPU computes its rows while the card computes and sends its own. Both sides use the canonical arithmetic, with
     // and without --repeatable, so the logits do not depend on how many rows the card had room for.
     // v_end: only the rows before it (a draft's, choose_draft_vocab), not fewer than the card has; 0: all.
-    void run_host_head(int32_t n_out, float * host_dst, int32_t v_end = 0) {
-        const dev_part & pt    = parts_[(size_t) head_dev_];
-        const int64_t    E     = (int64_t) info_.n_embd;
-        const int64_t    V     = (int64_t) info_.n_vocab;
-        const int64_t    nr    = pt.head_nr;
-        const int32_t    r1    = v_end > 0 ? v_end : (int32_t) V;
-        float * const    x_pin = head_pin_;
-        float * const    y_pin = head_pin_ + (int64_t) head_pin_rows_ * E;
-        fb_->set_kernels2(false);
-        fb_->set_fast(false);
+    // ahead: called once with the card's rows, on this thread, as soon as they have come, or when the CPU is through if
+    // that is earlier. What it queues runs while the CPU is still at its rows. (Not with more rows than go at once.)
+    void run_host_head(int32_t n_out, float * host_dst, int32_t v_end = 0,
+                       const std::function<void(const float *)> & ahead = {}) {
+        const dev_part & pt = parts_[(size_t) head_dev_];
+        const int64_t    V  = (int64_t) info_.n_vocab;
         for (int32_t at = 0; at < n_out; at += head_pin_rows_) {
-            const int32_t n   = std::min<int32_t>(head_pin_rows_, n_out - at);
-            float * const dst = host_dst + (int64_t) at * V;
-            ops_->copy(pt.L, x_pin, pt.head_cur + (int64_t) at * E, (size_t) (n * E) * sizeof(float));
-            const int ev = ops_->event_record(pt.L);
-            q4a_mm    a{};
-            a.w   = pt.head_w;
-            a.x   = pt.head_cur + (int64_t) at * E;
-            a.ldx = (int32_t) E;
-            a.y   = pt.head_logits;
-            a.ldy = (int32_t) nr;
-            a.T   = n;
-            ops_->mm(pt.L, a);
-            ops_->copy(pt.L, y_pin, pt.head_logits, (size_t) (n * nr) * sizeof(float));
+            const int32_t n  = std::min<int32_t>(head_pin_rows_, n_out - at);
+            head_rows     h  = queue_head(at, n, 0);
+            bool          on = ahead && n == n_out;
             if (pt.f.share != nullptr) {
                 pt.f.share->end();  // (the last layer is over: the wait below is short, and so exact)
             }
-            q4_dev_wait(*ops_, ev);
-            ops_->event_free(ev);
-            if (pt.f.share != nullptr) {  // the threads that computed the experts, which are looking for work
-                q4_lane_matrix_rows(plan_.host.output, (int32_t) nr, r1, x_pin, E, n, dst, V,
-                                    pt.f.share->pool());
-            } else {
-                q4_lane_matrix_rows(plan_.host.output, (int32_t) nr, r1, x_pin, E, n, dst, V,
-                                    head_pool_.get());
-            }
-            ops_->sync(pt.L);
-            for (int32_t r = 0; r < n; ++r) {
-                std::memcpy(dst + (int64_t) r * V, y_pin + (int64_t) r * nr, (size_t) nr * sizeof(float));
+            host_head_rows(h, v_end > 0 ? v_end : (int32_t) V, host_dst + (int64_t) at * V,
+                           !on ? std::function<bool()>() : [&] {
+                               if (on && ops_->event_done(h.got_y)) {
+                                   on = false;
+                                   ahead(h.y);
+                               }
+                               return !on;
+                           });
+            if (on) {
+                ahead(h.y);
             }
         }
+    }
+
+    // The head of n of the step's rows on its way: its input, and the logits of the card's rows, in the pinned memory
+    // from row `to` on.
+    struct head_rows {
+        int32_t       n = 0;
+        const float * x = nullptr, * y = nullptr;  // on the host ...
+        int           got_x = -1, got_y = -1;      // ... from these events on
+    };
+    head_rows queue_head(int32_t at, int32_t n, int32_t to) {
+        const dev_part & pt = parts_[(size_t) head_dev_];
+        const int64_t    E = (int64_t) info_.n_embd, nr = pt.head_nr;
+        float * const    x = head_pin_ + (int64_t) to * E;
+        float * const    y = head_pin_ + (int64_t) (head_pin_rows_ + 1) * E + (int64_t) to * nr;
+        head_rows        h;
+        h.n = n;
+        h.x = x;
+        h.y = y;
+        fb_->set_kernels2(false);
+        fb_->set_fast(false);
+        ops_->copy(pt.L, x, pt.head_cur + (int64_t) at * E, (size_t) (n * E) * sizeof(float));
+        h.got_x = ops_->event_record(pt.L);
+        q4a_mm a{};
+        a.w   = pt.head_w;
+        a.x   = pt.head_cur + (int64_t) at * E;
+        a.ldx = (int32_t) E;
+        a.y   = pt.head_logits;
+        a.ldy = (int32_t) nr;
+        a.T   = n;
+        ops_->mm(pt.L, a);
+        ops_->copy(pt.L, y, pt.head_logits, (size_t) (n * nr) * sizeof(float));
+        h.got_y = ops_->event_record(pt.L);
+        return h;
+    }
+    // The CPU's rows of it, up to r1, and the card's, into rows of the whole vocabulary
+    void host_head_rows(head_rows & h, int32_t r1, float * dst, const std::function<bool()> & between = {}) {
+        const dev_part & pt = parts_[(size_t) head_dev_];
+        const int64_t    E = (int64_t) info_.n_embd, V = (int64_t) info_.n_vocab, nr = pt.head_nr;
+        q4_dev_wait(*ops_, h.got_x);
+        if (pt.f.share != nullptr) {  // the threads that computed the experts, which are looking for work
+            q4_lane_matrix_rows(plan_.host.output, (int32_t) nr, r1, h.x, E, h.n, dst, V, pt.f.share->pool(), between);
+        } else {
+            q4_lane_matrix_rows(plan_.host.output, (int32_t) nr, r1, h.x, E, h.n, dst, V, head_pool_.get(), between);
+        }
+        q4_dev_wait(*ops_, h.got_y);
+        for (int32_t r = 0; r < h.n; ++r) {
+            std::memcpy(dst + (int64_t) r * V, h.y + (int64_t) r * nr, (size_t) nr * sizeof(float));
+        }
+        free_head(h);
+    }
+    void free_head(head_rows & h) {
+        ops_->event_free(h.got_x);
+        ops_->event_free(h.got_y);
+        h.got_x = h.got_y = -1;
+    }
+
+    // ---- a draft begun ahead of its token (append_options::draft_next) ----------------------------------------------
+    //
+    // With rows of the head on the CPU, the card is through with its own first and would wait. The next token is mostly
+    // one of the card's rows, the first of the vocabulary and so the frequent ones. So the drafter begins as soon as
+    // these have come, with the likeliest of them, while the CPU is still at the others. When the caller then asks for
+    // the draft that follows this very token, it is there or on its way. Any other: the draft is dropped, and nothing
+    // has to be undone. A draft step changes the MTP layer's unfinished pool, which is put back right behind it, and
+    // writes the cell after the sequence's last one, which whatever comes there writes again.
+    struct ahead_t {
+        int32_t   seq  = -1;  // -1: none is under way
+        int32_t   last = -1;  // the token it follows, after `len` inputs
+        int64_t   len  = 0;
+        head_rows h;
+    };
+
+    // (experts placed by use would count and move by a step that may be worth nothing)
+    bool can_ahead(int32_t seq) const {
+        const int64_t len = seqs_[(size_t) seq].cells.size();
+        return mtp_ && host_head_ && n_dev_ == 1 && !opt_.kv_resident && !swap_on_ && !mixed_ && len < info_.n_ctx &&
+               len % page_cells_ != 0 && !parts_[0].kl.ring_cells && tap_ids_.empty();  // (its cell needs no new page)
+    }
+
+    // toks: the step's inputs, after which the sequence ends; y: the card's rows of their logits
+    void begin_ahead(int32_t seq, const int32_t * toks, int32_t n, const float * y) {
+        dev_part &    pt  = parts_[(size_t) head_dev_];
+        seq_t &       S   = seqs_[(size_t) seq];
+        const int32_t nr  = pt.head_nr;
+        int32_t       tok = 0;
+        for (int32_t t = 0; t < n; ++t) {
+            tok = likeliest(y + (int64_t) t * nr, nr);
+            if (t + 1 < n && toks[t + 1] < nr && toks[t + 1] != tok) {
+                return;  // the input that follows is not what the model writes: the sequence will not end here
+            }
+        }
+        const int64_t len = S.cells.size();
+        struct cells_guard {
+            q4_cells & c;
+            int64_t    n;
+            ~cells_guard() { c.truncate(n); }
+        } cells{S.cells, len};
+        copy_mtp_pool(seq, false);
+        copy_last_h(seq);
+        const q4_step st = draft_record(seq, tok);
+        run_mtp_step(pt, st, 0);
+        ahead_ = {seq, tok, len, queue_head(0, 1, head_pin_rows_)};
+        copy_mtp_pool(seq, true);
+        ++counters_.drafts_begun;
+        if (builder_->layout().dims.ple) {
+            builder_->predecode_last_ple();
+        }
+    }
+
+    // The draft begun ahead, from the head's first v rows and at least the card's: its probability
+    float take_ahead(int32_t v, int32_t & tok) {
+        ahead_t a = std::move(ahead_);
+        ahead_    = {};
+        v         = std::max(v, parts_[(size_t) head_dev_].head_nr);
+        draft_row_.resize((size_t) info_.n_vocab);
+        host_head_rows(a.h, v, draft_row_.data());
+        ++counters_.drafts_taken;
+        return pick_draft(draft_row_.data(), v, tok);
+    }
+
+    void drop_ahead() {
+        if (ahead_.seq < 0) {
+            return;
+        }
+        q4_dev_wait(*ops_, ahead_.h.got_y);  // (it reads and writes host memory that the next step takes)
+        free_head(ahead_.h);
+        ahead_ = {};
+    }
+
+    // the id of the greatest of a row's first n logits (the first of equal ones)
+    static int32_t likeliest(const float * row, int32_t n) {
+        constexpr int32_t k  = 16;
+        float             m[k];
+        std::fill(m, m + k, -std::numeric_limits<float>::infinity());
+        int32_t i = 0;
+        for (; i + k <= n; i += k) {
+            for (int32_t j = 0; j < k; ++j) {
+                m[j] = row[i + j] > m[j] ? row[i + j] : m[j];
+            }
+        }
+        for (; i < n; ++i) {
+            m[0] = std::max(m[0], row[i]);
+        }
+        const float best = *std::max_element(m, m + k);
+        return (int32_t) std::min<ptrdiff_t>(std::find(row, row + n, best) - row, n - 1);
+    }
+
+    // ---- what a draft step reads beside the KV pages ----------------------------------------------------------------
+
+    // The MTP layer's unfinished pool of a sequence: saved, or put back
+    void copy_mtp_pool(int32_t seq, bool back) {
+        const dev_part & pt  = parts_[(size_t) head_dev_];
+        const uint64_t   off = pt.sl.pool.size() > m_.hp().n_layer ? pt.sl.pool[m_.hp().n_layer] : q4_none;
+        if (off == q4_none) {
+            return;
+        }
+        uint8_t * const at    = slot_ptr(pt, seq) + off;
+        const uint64_t  bytes = (uint64_t) m_.hp().kpool *
+                               q4_kv_row_bytes(kv_type_, (int32_t) m_.hp().indexer_head_size);
+        if (bytes > 0) {
+            ops_->copy(pt.L, back ? at : mtp_pool_save_, back ? mtp_pool_save_ : at, (size_t) bytes);
+        }
+    }
+    void copy_last_h(int32_t seq) {
+        dev_part & pt = parts_[(size_t) head_dev_];
+        ops_->copy(pt.L, q4_dev_mtp_h(pt.f, 0), slot_ptr(pt, seq) + pt.sl.last_h,
+                   (size_t) m_.hp().hc_dim() * sizeof(float));
+    }
+    // The record of a draft step with one token, on its way to the card. The token's cell is the sequence's last then.
+    q4_step draft_record(int32_t seq, int32_t tok) {
+        dev_part &    pt = parts_[(size_t) head_dev_];
+        q4_step_input si;
+        si.T                         = 1;
+        si.tokens                    = &tok;
+        si.n_out                     = 1;
+        si.slot                      = seq;
+        si.flags                     = opt_.repeatable ? q4_step_repeatable : 0;
+        uint8_t * const rec          = host_rec(0);
+        const bool      skip_ple     = builder_->layout().dims.ple;
+        const q4_step   st           = builder_->build(seqs_[(size_t) seq].cells, si, rec, skip_ple, n_dev_ == 1);
+        upload_step_record(pt, st, rec, pt.L, pt.rec_slots[0], skip_ple);
+        return st;
     }
 
     // The draft of a row of logits as q4k_draft_pick has it: the likeliest id (the lower one of two alike) and its
@@ -7672,6 +7836,7 @@ class dev_backend final : public q4::backend {
     std::unique_ptr<q4_kv_pages>     pages_;
     std::unique_ptr<q4::thread_pool> step_pool_;
     std::vector<float>               draft_row_;           // a draft's logits, with rows of the head on the CPU
+    ahead_t                          ahead_;               // the draft under way before its token is known
     std::unique_ptr<q4::thread_pool> head_pool_;           // the CPU's rows of the output head (run_host_head)
     bool                             host_head_  = false;  // the CPU computes the head's last rows (sharded_head_ too)
     bool                             small_card_ = false;  // planned for a card without room (small_card_start)

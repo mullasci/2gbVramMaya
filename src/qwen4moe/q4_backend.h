@@ -123,6 +123,8 @@ struct backend_counters {
     uint64_t ram_fetches    = 0;  // routed expert selections served from RAM
     uint64_t disk_fetches   = 0;  // actual drive-tier expert reads (ring misses)
     uint64_t promotions     = 0;  // experts promoted into VRAM
+    uint64_t drafts_begun   = 0;  // drafts begun during an append (append_options::draft_next) ...
+    uint64_t drafts_taken   = 0;  // ... and those of them that draft() then had to do no more than fetch
 };
 
 enum class logits_mode : uint8_t {
@@ -195,6 +197,9 @@ struct append_options {
     bool                 cvec          = false; // this call's inputs run with the loaded control vector
     bool                 ablate        = false; // ... with the refusal direction projected out of the writes
     bool                 verify_window = false; // keep intermediate device state for window_keep()
+    // The caller will ask for one draft that follows the token it takes from these rows. A backend may begin it while
+    // the rows are still being computed, with the token it expects. Rows, drafts and state do not depend on it.
+    bool                 draft_next    = false;
     // Sequence lengths at which a restore point is wanted, ascending, each above the sequence's length when the call
     // starts and at most its length after it. Steps end at each of them; a point that is not reached (a stop) is
     // not taken.

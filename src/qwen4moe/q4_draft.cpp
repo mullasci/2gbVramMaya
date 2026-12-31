@@ -768,14 +768,10 @@ const spec_decoder::plan & spec_decoder::prepare() {
             }
             const bool lk_first = have_lk && (dp_.lookup_trust || !dp_.mtp ||
                                               rate(draft_source::lookup) >= rate(draft_source::mtp));
-            // (spec_n_min drafts whatever their worth)
-            const bool    by_rate = dp_.adapt < 0 && s_.be->info().drafts_cost_time;
-            const int32_t n_mtp = !lk_first && dp_.mtp
-                                      ? (by_rate         ? std::max(std::min(n, dp_.n_min), mtp_len_by_rate(n))
-                                         : dp_.adapt > 0 ? std::max(std::min(n, dp_.n_min), mtp_len(n))
-                                                         : n)
-                                      : 0;
-            mtp_rounds_ += !lk_first && dp_.mtp ? 1u : 0u;  // (mtp_len's probes count these)
+            const int32_t n_mtp = !lk_first && dp_.mtp ? mtp_want(n, mtp_rounds_) : 0;
+            if (!lk_first && dp_.mtp && ++mtp_rounds_ % 16 == 0) {  // (mtp_len's probes count these)
+                ++times().sixteens;
+            }
             if (n_mtp > 0) {
                 flush_carry();  // the head reads the sequence's last hidden state
                 draft_query qm = q;
@@ -787,7 +783,7 @@ const spec_decoder::plan & spec_decoder::prepare() {
                 const size_t steps = std::min<size_t>((size_t) n_mtp, prop_.tokens.size() + 1);
                 const double per   = ms_since(tm) / (double) steps;
                 draft_step_ms_     = draft_step_ms_ > 0.0 ? 0.8 * draft_step_ms_ + 0.2 * per : per;
-                draft_last_[draft_seen_++ % TIMES] = per;
+                times().note_draft(n_mtp > 1 ? 1 : 0, per);
                 cut(prop_, false);
                 if (!prop_.tokens.empty()) {
                     src_ = draft_source::mtp;
@@ -1032,7 +1028,7 @@ void spec_decoder::note_append(size_t T, double ms) {
     if (T >= 1 && T <= (size_t) SPEC_MAX) {
         double & a = append_ms_[T];
         a          = a > 0.0 ? 0.8 * a + 0.2 * ms : ms;
-        append_last_[T][append_seen_[T]++ % TIMES] = ms;
+        times().note_step(T, ms);
     }
 }
 
@@ -1042,7 +1038,7 @@ void spec_decoder::note_append(size_t T, double ms) {
 // So position i pays while its rate a_i of being kept, once reached, is at least (m + d + s) / (2 s). Before two
 // append sizes are timed the bar is 0.75. Every 16th round probes one position past the bar. Written tokens do not
 // depend on it.
-int32_t spec_decoder::mtp_len(int32_t n) const {
+int32_t spec_decoder::mtp_len(int32_t n, uint64_t round) const {
     if (n <= 0) {
         return 0;
     }
@@ -1062,7 +1058,7 @@ int32_t spec_decoder::mtp_len(int32_t n) const {
     if (m >= 0.0 && s > 0.0) {
         bar = std::min(0.95, std::max(0.5, (m + draft_step_ms_ + s) / (2.0 * s)));
     }
-    const bool probe = mtp_rounds_ % 16 == 15;
+    const bool probe = round % 16 == 15;
     for (int32_t i = 0; i < n && i < SPEC_MAX; ++i) {
         const double a = ((double) mtp_kept_[i] + 4.0) / ((double) mtp_seen_[i] + 5.0);
         if (a < bar) {
@@ -1080,13 +1076,13 @@ double middle_time(const double * ms, size_t n) {
     return n > 0 ? x[(n - 1) / 2] : 0.0;
 }
 
-int32_t draft_len_by_rate(const double * keep, const double * step_ms, double draft_ms, int32_t n) {
+int32_t draft_len_by_rate(const double * keep, const double * step_ms, const double * draft_ms, int32_t n) {
     int32_t best = 0;
     double  rate = 1.0 / step_ms[1], tokens = 1.0, reach = 1.0;
     for (int32_t l = 1; l <= n; ++l) {
         reach *= keep[l - 1];
         tokens += reach;
-        const double r = tokens / (step_ms[1 + l] + l * draft_ms);
+        const double r = tokens / (step_ms[1 + l] + draft_ms[l]);
         if (r > rate) {
             rate = r;
             best = l;
@@ -1096,12 +1092,13 @@ int32_t draft_len_by_rate(const double * keep, const double * step_ms, double dr
 }
 
 // A time is the middle one of the last five, so that a single slow step does not end the drafts. Times not measured yet
-// in this request are taken from those that are: on a line through the shortest and the longest step, or from a single
-// one as if each further input took half of the first one's time, and a draft a seventh. A position counts as kept four
-// times of five before its first draft. Every 16th round offers one draft more, or its position would never be
-// measured; every 4th while there are no drafts and fewer than three times of a step with one. Written tokens do not
-// depend on any of it.
-int32_t spec_decoder::mtp_len_by_rate(int32_t n) const {
+// are taken from those that are: on a line through the shortest and the longest step, or from a single one as if each
+// further input took half of the first one's time, and a draft a seventh (one of several what one asked for alone
+// takes). A position counts as kept four times of five before its first draft. Every 16th round offers one draft more,
+// or its position would never be measured; every 4th while there are no drafts and fewer than three times of a step
+// with one. But not where it would cost more than it gives even if it were always kept, which two such steps have
+// shown: there only every 256th does, as times change. Written tokens do not depend on any of it.
+int32_t spec_decoder::mtp_len_by_rate(int32_t n, uint64_t round) const {
     n = std::min<int32_t>(n, SPEC_MAX - 1);
     if (n <= 0) {
         return 0;
@@ -1109,7 +1106,7 @@ int32_t spec_decoder::mtp_len_by_rate(int32_t n) const {
     double ms[SPEC_MAX + 1] = {};
     size_t lo = 0, hi = 0;
     for (size_t T = 1; T <= (size_t) SPEC_MAX; ++T) {
-        ms[T] = middle_time(append_last_[T], std::min(append_seen_[T], TIMES));
+        ms[T] = times().step_ms(T);
         if (ms[T] > 0.0) {
             lo = lo == 0 ? T : lo;
             hi = T;
@@ -1131,10 +1128,30 @@ int32_t spec_decoder::mtp_len_by_rate(int32_t n) const {
     for (int32_t T = 1; T <= n + 1; ++T) {
         step_ms[T] = ms[T] > 0.0 ? ms[T] : first + more * (double) (T - 1);
     }
-    const double   draft_ms = middle_time(draft_last_, std::min(draft_seen_, TIMES));
-    const int32_t  len      = draft_len_by_rate(keep, step_ms, draft_ms > 0.0 ? draft_ms : first / 7.0, n);
-    const uint64_t every    = len == 0 && append_seen_[2] < 3 ? 4 : 16;
-    return std::min(n, len + (mtp_rounds_ % every == every - 1 ? 1 : 0));
+    const auto draft_step = [&](int kind, double or_else) {
+        const double t = times().draft_ms(kind);
+        return t > 0.0 ? t : or_else;
+    };
+    const double alone = draft_step(0, first / 7.0), one_of = draft_step(1, alone);
+    double       draft_ms[SPEC_MAX + 1] = {};
+    for (int32_t l = 1; l <= n; ++l) {
+        draft_ms[l] = l > 1 ? l * one_of : alone;
+    }
+    const int32_t  len   = draft_len_by_rate(keep, step_ms, draft_ms, n);
+    const uint64_t every = len == 0 && times().steps[2] < 3 ? 4 : 16;
+    if (len == n || round % every != every - 1) {
+        return len;
+    }
+    keep[len] = 1.0;
+    const bool look = times().steps[len + 2] < 2 || times().sixteens % 16 == 15 ||
+                      draft_len_by_rate(keep, step_ms, draft_ms, len + 1) > len;
+    return look ? len + 1 : len;
+}
+
+int32_t spec_decoder::mtp_want(int32_t n, uint64_t round) const {
+    const bool    by_rate = dp_.adapt < 0 && s_.be->info().drafts_cost_time;
+    const int32_t len     = by_rate ? mtp_len_by_rate(n, round) : dp_.adapt > 0 ? mtp_len(n, round) : n;
+    return std::max(std::min(n, dp_.n_min), len);  // (spec_n_min drafts whatever their worth)
 }
 
 append_entry spec_decoder::prepare_batch() {
@@ -1164,6 +1181,11 @@ void spec_decoder::finish_batch(double elapsed_ms) {
 void spec_decoder::round() {
     append_entry entry = prepare_batch();
     auto & ao = entry.opt;
+    // Whether the next round will ask the MTP head for one draft: as it looks now, and if this round's are all kept.
+    const int64_t k   = (int64_t) prop_.tokens.size();
+    const int64_t cur = std::max<int64_t>(k > 0 ? 2 * n_cur_ : n_cur_, dp_.n_min);  // (n_cur_ as finish() will have it)
+    const int64_t n   = std::min<int64_t>({s_.max_new - n_gen_ - k - 2, (int64_t) dp_.window - 1, cur});
+    ao.draft_next     = dp_.mtp && !dp_.lookup && s_.more.empty() && n >= 1 && mtp_want((int32_t) n, mtp_rounds_) == 1;
     const bool use_argmax = s_.be->info().fast_greedy_argmax && s_.smp->plain_greedy() && !s_.want_lp && !s_.shape;
     if (use_argmax) {
         ao.logits_out = nullptr;

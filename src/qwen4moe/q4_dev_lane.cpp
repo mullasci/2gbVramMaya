@@ -26,6 +26,7 @@
 #include <functional>
 #include <limits>
 #include <string>
+#include <thread>
 #include <vector>
 
 #if defined(__x86_64__) || defined(_M_X64)
@@ -494,7 +495,7 @@ void q4_lane_expert_rows(const q4_lane_layer & l, int32_t expert, const float * 
 
 // q4_lane_matrix_rows on so many threads: on_threads(fn) calls fn once on each of them
 static void matrix_rows(const q4_wdesc & w, int32_t r0, int32_t r1, const float * x, int64_t xs, int32_t T, float * y,
-                        int64_t ys, int64_t threads,
+                        int64_t ys, int64_t threads, const std::function<bool()> & between,
                         const std::function<void(const std::function<void()> &)> & on_threads) {
     if (w.data == nullptr || x == nullptr || y == nullptr) {
         throw q4::error("q4_dev_lane: a null matrix, input or output");
@@ -567,25 +568,42 @@ static void matrix_rows(const q4_wdesc & w, int32_t r0, int32_t r1, const float 
     }
 #endif
     const int64_t n = r1 - r0;
-    if (threads == 1) {
+    if (threads == 1 && !between) {
         rows(r0, r1);
         return;
     }
     // Shares of up to 512 rows, taken by whoever is free: large enough that the rows asked for ahead at the end of one
-    // do not matter, small enough that no thread is left with much when the others are done.
-    const int64_t        share = std::max<int64_t>(64, std::min<int64_t>(512, n / (4 * threads) / 4 * 4));
-    std::atomic<int64_t> next{0};
-    on_threads([&] {
-        for (int64_t s = next.fetch_add(share); s < n; s = next.fetch_add(share)) {
-            rows(r0 + s, r0 + std::min(n, s + share));
+    // do not matter, small enough that no thread is left with much when the others are done. The calling thread takes
+    // small ones while it still has `between` to look after.
+    const int64_t               share = std::max<int64_t>(64, std::min<int64_t>(512, n / (4 * threads) / 4 * 4));
+    const std::thread::id       caller = std::this_thread::get_id();
+    std::atomic<int64_t>        next{0};
+    bool                        looks = (bool) between;  // (the calling thread's alone)
+    const std::function<void()> work  = [&] {
+        const bool mine = std::this_thread::get_id() == caller;
+        for (;;) {
+            if (mine && looks) {
+                looks = !between();
+            }
+            const int64_t k = mine && looks ? 64 : share;
+            const int64_t s = next.fetch_add(k);
+            if (s >= n) {
+                return;
+            }
+            rows(r0 + s, r0 + std::min(n, s + k));
         }
-    });
+    };
+    if (threads == 1) {
+        work();
+    } else {
+        on_threads(work);
+    }
 }
 
 void q4_lane_matrix_rows(const q4_wdesc & w, int32_t r0, int32_t r1, const float * x, int64_t xs, int32_t T, float * y,
-                         int64_t ys, q4::thread_pool * pool) {
+                         int64_t ys, q4::thread_pool * pool, const std::function<bool()> & between) {
     const int64_t threads = pool != nullptr ? pool->size() : 1;
-    matrix_rows(w, r0, r1, x, xs, T, y, ys, threads, [&](const std::function<void()> & fn) {
+    matrix_rows(w, r0, r1, x, xs, T, y, ys, threads, between, [&](const std::function<void()> & fn) {
         pool->parallel_for(threads, [&](int64_t b, int64_t e) {
             for (; b < e; ++b) {
                 fn();
@@ -595,8 +613,8 @@ void q4_lane_matrix_rows(const q4_wdesc & w, int32_t r0, int32_t r1, const float
 }
 
 void q4_lane_matrix_rows(const q4_wdesc & w, int32_t r0, int32_t r1, const float * x, int64_t xs, int32_t T, float * y,
-                         int64_t ys, q4_lane_pool & pool) {
-    matrix_rows(w, r0, r1, x, xs, T, y, ys, pool.size(), [&](const std::function<void()> & fn) {
+                         int64_t ys, q4_lane_pool & pool, const std::function<bool()> & between) {
+    matrix_rows(w, r0, r1, x, xs, T, y, ys, pool.size(), between, [&](const std::function<void()> & fn) {
         pool.run(pool.size(), [&](int64_t) { fn(); });
     });
 }

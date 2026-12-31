@@ -862,6 +862,8 @@ if(MAYA_QWEN4MOE)
               foreach(_m sparse full)
                 add_test(NAME ${_tg}_window_${_m} COMMAND ${_tg} --window q4tiny-${_m} WORKING_DIRECTORY "${_q4_root}")
                 set_tests_properties(${_tg}_window_${_m} PROPERTIES ENVIRONMENT "Q4T_QUICK=1" TIMEOUT 900)
+                add_test(NAME ${_tg}_ahead_${_m} COMMAND ${_tg} --ahead q4tiny-${_m} WORKING_DIRECTORY "${_q4_root}")
+                set_tests_properties(${_tg}_ahead_${_m} PROPERTIES TIMEOUT 600)
               endforeach()
             endif()
             if(_n STREQUAL "test_same_bits")  # many starts of small models
