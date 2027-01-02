@@ -203,11 +203,11 @@ The pull requests, in order (each also lands on `planner-2gb`):
 | 11 | Prompts of a small card: experts on the CPU for several tokens at once, two steps at once, the KV pages copied in blocks, steps of 128 or 64 | M5 | unchanged (only the small card's start uses it) |
 | 12 | Pascal: FP16 KV rows read 16 bytes at a time (choosing the cells of a token, its attention); the exact product of one token by the kernel of prompts | M5 | the same bits; speed only |
 | 13 | A small card's long contexts: the indexer's raw keys in RAM with the KV pages | M5 | unchanged |
-| 14 | MTP drafting with the head's rows split; drafts undone from notes and not from copies of the state; Pascal: the exact Q5_K product of one or two tokens, 16 bytes at a time, and Q6_K of two, and the products of prompts for Q4_K; the CPU's head rows for two tokens at once; the number of drafts by their worth on a small card; the next draft begun while the CPU is at its rows of the head | M6 | unchanged, but for a small card's start; the same bits |
+| 14 | MTP drafting with the head's rows split; drafts undone from notes and not from copies of the state; Pascal: the exact Q5_K product of one or two tokens, 16 bytes at a time, and Q6_K of two, and the products of prompts for Q4_K; the CPU's head rows for two tokens at once; the number of drafts by their worth on a small card; the next draft begun while the CPU is at its rows of the head; the tokens picked while those rows are computed | M6 | unchanged, but for a small card's start; the same bits |
 
 ## Milestones
 
-**Status:** M0 complete; M1 implemented and tested, one criterion open (23 December 2026); M2 complete (24 December 2026): 19.3 to 19.5 tok/s on p1 to p3 after eight fixes, against 19.0; M5 (25 December 2026): the prompts of 32K, 64K and 120K tokens read, the password found every time, in single runs, and in three runs each in stage A; A (26 December 2026): every test run, results in [BENCH-2GB.md](BENCH-2GB.md); M6 (27 December 2026): drafting works on the card, 23.0 to 24.3 tok/s against 20.3 to 20.4 without, the text the same; M3 (30 December 2026) in a smaller form: with some matrices made smaller at load UD-Q2_K_XL drafts, 22.5 to 24.2 tok/s against 18.4 to 19.0 ([M3's results](#m3s-results-smaller-matrices-at-load)), UD-Q3_K_XL still does not fit; M4 (31 December 2026): faster products on the card and the routers at half their size, 25.2 to 28.0 tok/s with drafting and 22.1 to 22.6 without, 12 to 15% more than before, the text the same ([M4's results](#m4s-results-faster-products-on-the-card)); after it, on the same day, the next draft begins while the CPU is still at its rows of the head: 26.8 to 29.9 tok/s with drafting ([results](#after-m4-a-draft-begins-before-its-token-is-known)).
+**Status:** M0 complete; M1 implemented and tested, one criterion open (23 December 2026); M2 complete (24 December 2026): 19.3 to 19.5 tok/s on p1 to p3 after eight fixes, against 19.0; M5 (25 December 2026): the prompts of 32K, 64K and 120K tokens read, the password found every time, in single runs, and in three runs each in stage A; A (26 December 2026): every test run, results in [BENCH-2GB.md](BENCH-2GB.md); M6 (27 December 2026): drafting works on the card, 23.0 to 24.3 tok/s against 20.3 to 20.4 without, the text the same; M3 (30 December 2026) in a smaller form: with some matrices made smaller at load UD-Q2_K_XL drafts, 22.5 to 24.2 tok/s against 18.4 to 19.0 ([M3's results](#m3s-results-smaller-matrices-at-load)), UD-Q3_K_XL still does not fit; M4 (31 December 2026): faster products on the card and the routers at half their size, 25.2 to 28.0 tok/s with drafting and 22.1 to 22.6 without, 12 to 15% more than before, the text the same ([M4's results](#m4s-results-faster-products-on-the-card)); after it, on the same day, the next draft begins while the CPU is still at its rows of the head: 26.8 to 29.9 tok/s with drafting ([results](#after-m4-a-draft-begins-before-its-token-is-known)); since 2 January 2027 the tokens are picked while those rows are computed: 27.2 to 30.6 tok/s with drafting and 22.4 to 22.8 without, the text the same ([results](#after-m4-the-tokens-are-picked-while-the-rows-are-computed)).
 
 The same shape as 2gbVramStrata's. "Done when" uses its measured numbers as **reference points**, not as predictions
 for Maya. Every measurement is on the ML350, under the same rules as `BENCH-2GB.md`: clocks set, 3 runs, warm page
@@ -1564,9 +1564,63 @@ turn, and no draft began early. Now it begins at the latest when the CPU is thro
 find 30; the other two change nothing. The address checker finds nothing in the new code. It did find that the engine never gave
 back the pinned memory of the shared head when it ended, which it now does.
 
+**Ideas from then:** picking the tokens while the rows are computed, which is done (next section), and two more that are still
+open (at its end).
+
+## After M4: the tokens are picked while the rows are computed
+
+2 January 2027, on the ML350, UD-Q2_K_XL with `MAYA_Q4_GPU_DENSE_Q6=1`.
+
+Once the output head's rows were there, one CPU thread went through all 248,320 logits of each row: first to check that they are
+plain numbers, then to find the likeliest token. That took 1.0 ms in a step with a draft and 0.5 in one without, and everything
+else waited for it.
+
+**What was built**
+- **The threads that compute the rows keep the best of them on the way** (`q4_row_best.h`; `run_host_head` in
+  `src/qwen4moe/q4_dev_backend.cpp`). Each looks through its share of a row as soon as it is there, and the main thread through the
+  card's rows. At the end of the step the likeliest token is known, or the best 20 where the tokens are drawn.
+- **The drafts are picked the same way.**
+- **An early draft guesses better.** It begins with the likeliest token of the card's rows and of those that the CPU has by then,
+  no longer of the card's alone.
+- **Requests that need a whole row still get it:** with penalties, a bias or log probabilities, or with a `top_k` above 32. A logit
+  that is not a plain number still ends the request with an error.
+
+**What it saves.** In a step that checks one draft and took an early one, UD-Q2_K_XL writes its tokens 1.1 ms earlier (8.5 ms
+after the layers instead of 9.6) and starts the next step 1.5 ms earlier (10.5 instead of 12.0). With UD-IQ2_XS it is 1.2 ms (9.4
+instead of 10.6) and 1.6 (12.2 instead of 13.8). The early draft begins with the right token in 87% of the steps instead of 83,
+and in 86% instead of 81 with UD-IQ2_XS. Not all of it reaches the whole step: with UD-IQ2_XS 1.6 ms do (63.2 ms instead of 64.8),
+with UD-Q2_K_XL only 0.3 (65.4 instead of 65.7), because there the card is still busy with the draft.
+
+**Measured.** p1 to p3, 128 tokens, a context of 131,072, both engines by turns, medians of four runs (of two for the 600 tokens).
+"Before" is the engine with the early draft:
+
+| tok/s | Before | Now |
+|---|---:|---:|
+| UD-Q2_K_XL, one draft a step | 26.90 / 29.70 / 27.65 | **27.15 / 29.85 / 27.95** |
+| UD-Q2_K_XL, the engine's own choice (the default) | 27.00 / 29.65 / 27.85 | **27.30 / 29.90 / 28.15** |
+| UD-Q2_K_XL, no draft | 22.10 / 22.05 / 22.10 | **22.35 / 22.40 / 22.40** |
+| UD-IQ2_XS, one draft a step | 28.25 / 29.90 / 27.75 | **29.05 / 30.60 / 28.45** |
+| UD-IQ2_XS, the engine's own choice (the default) | 28.35 / 29.85 / 27.70 | **29.00 / 30.55 / 28.35** |
+| UD-IQ2_XS, no draft | 22.60 / 22.55 / 22.55 | **22.80 / 22.80 / 22.80** |
+| p1, 600 tokens, the default: UD-Q2_K_XL / UD-IQ2_XS | 28.20 / 28.25 | **28.45 / 29.00** |
+
+With drafting that is about 1% more with UD-Q2_K_XL and 2.3 to 2.8% with UD-IQ2_XS, without it 0.9 to 1.6% with either file.
+
+Both engines had 8 MiB less of the card than on 31 December: since a restart the ML350's login screen holds 21 MiB. The card
+therefore keeps 59,520 of the head's rows with UD-Q2_K_XL instead of 64,000, and 35,072 with UD-IQ2_XS instead of 39,552. So
+compare speeds only within a day.
+
+The texts are the same, token for token, also where the tokens are drawn (temperature 1), and the raw numbers of both engines are
+equal bit for bit. Long chats: [BENCH-2GB.md](BENCH-2GB.md#the-same-tests-with-the-tokens-picked-on-the-way).
+
+**Tests.** `test_dev_lane` compares the picks with a plain sort of the row and with what the sampler takes from it: many equal
+logits, zeros of both signs, the largest and smallest numbers, shares in any order and on four threads. The new `--picks` runs of
+`test_tiers` and `q4_real_window` (on the card) ask the engine for picks and for whole rows, and compare tokens, lists, drafts and
+states, also with a head whose logits are now and then infinite. `test_draft` writes answers from picks and from whole rows, for
+every kind of request. 41 mistakes planted in the code were all noticed. On the ML350 the 12 card tests and the 62 tests without a
+card pass.
+
 **Ideas, not built:**
-- **Pick the tokens while the rows are computed.** Afterwards one CPU thread goes through all 248,320 logits of each row, 1.0 ms a
-  step with a draft and 0.5 without. The threads that compute the rows could do it on the way.
 - **The card's rows of the head for one or two tokens.** They still go through the prompts' kernel, which reads the weights at 32
   to 38 GB/s. With UD-Q2_K_XL it is now the card that the next step waits for. A kernel for one or two tokens, like M4's, could
   save about 1.5 ms a step there.
