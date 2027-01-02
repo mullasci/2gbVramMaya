@@ -865,6 +865,10 @@ if(MAYA_QWEN4MOE)
                 add_test(NAME ${_tg}_ahead_${_m} COMMAND ${_tg} --ahead q4tiny-${_m} WORKING_DIRECTORY "${_q4_root}")
                 set_tests_properties(${_tg}_ahead_${_m} PROPERTIES TIMEOUT 600)
               endforeach()
+              if(_w EQUAL 32)  # what the CPU picks from the head's rows: at one width, with one model
+                add_test(NAME ${_tg}_picks COMMAND ${_tg} --picks q4tiny-full WORKING_DIRECTORY "${_q4_root}")
+                set_tests_properties(${_tg}_picks PROPERTIES TIMEOUT 600)
+              endif()
             endif()
             if(_n STREQUAL "test_same_bits")  # many starts of small models
               set_tests_properties(${_tg} PROPERTIES TIMEOUT 3600)

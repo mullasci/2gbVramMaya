@@ -24,7 +24,9 @@
 //   matrix     q4_lane_matrix_rows (the rows of the output head the card has no room for): a range of rows of a 2-D
 //              matrix, with and without a pool, against q4c_gemv_row; nothing outside the range is written; Q6_K also
 //              with rows left over, odd addresses, and factors and inputs that are zero or not finite; what it
-//              refuses
+//              refuses; what it calls between the shares and after each
+//   best       q4_row_best, the best of a row that comes in pieces, in any order and on several threads: a sort of the
+//              row, and what the sampler takes from it
 //   share      q4_share_fastest, the start's choice of the host's threads and of its part of the experts: with times
 //              like a GTX 1050's and 10 cores', on a quiet machine and on one that slows the host's part at random
 //   refuse     the shapes, scales and types q4_lane_check rejects, the expert id its bound rejects, and the null and
@@ -43,10 +45,13 @@
 #include "q4_gguf.h"
 #include "q4_model.h"
 #include "q4_quant.h"
+#include "q4_row_best.h"
+#include "q4_sampler.h"
 #include "q4_threads.h"
 
 #include <algorithm>
 #include <atomic>
+#include <cfloat>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -57,6 +62,7 @@
 #include <memory>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -611,16 +617,18 @@ void check_matrix_rows(const std::string & what, const q4_wdesc & w, int32_t r0,
 }
 
 // q4_lane_matrix_rows with something else for the calling thread to look after: called there and nowhere else, before
-// each share until it says it is through, the rows as without it, and what it throws is thrown
+// each share until it says it is through, the rows as without it, and what it throws is thrown. And with something to
+// call once rows are there: once for each row, when it is in y for every t.
 void check_matrix_between(const q4_wdesc & w, const float * x, q4::thread_pool * pool, q4_lane_pool * lanes) {
     const std::string  what = lanes != nullptr ? "a lane pool" : pool != nullptr ? "a pool" : "no pool";
     std::vector<float> want((size_t) (2 * w.n_out), -731.0f), got = want;
     q4_lane_matrix_rows(w, 1, w.n_out, x, w.n_in, 2, want.data(), w.n_out, (q4::thread_pool *) nullptr);
-    const auto run = [&](const std::function<bool()> & between) {
+    const auto run = [&](const std::function<bool()> &                 between,
+                         const std::function<void(int32_t, int32_t)> & computed = {}) {
         if (lanes != nullptr) {
-            q4_lane_matrix_rows(w, 1, w.n_out, x, w.n_in, 2, got.data(), w.n_out, *lanes, between);
+            q4_lane_matrix_rows(w, 1, w.n_out, x, w.n_in, 2, got.data(), w.n_out, *lanes, between, computed);
         } else {
-            q4_lane_matrix_rows(w, 1, w.n_out, x, w.n_in, 2, got.data(), w.n_out, pool, between);
+            q4_lane_matrix_rows(w, 1, w.n_out, x, w.n_in, 2, got.data(), w.n_out, pool, between, computed);
         }
     };
     const std::thread::id me = std::this_thread::get_id();
@@ -650,6 +658,35 @@ void check_matrix_between(const q4_wdesc & w, const float * x, q4::thread_pool *
     }
     Q4T_CHECK(said == (thrown > 0 ? "between" : ""), "%s: %d thrown, \"%s\" caught", what.c_str(), thrown,
               said.c_str());
+    for (const bool both : {false, true}) {
+        std::fill(got.begin(), got.end(), -731.0f);
+        std::vector<std::atomic<int>> seen((size_t) w.n_out);
+        std::atomic<int>              early{0};
+        int                           calls = 0;
+        run(both ? std::function<bool()>([&] { return ++calls == 2; }) : std::function<bool()>(),
+            [&](int32_t b, int32_t e) {
+                for (int32_t i = b; i < e; ++i) {
+                    ++seen[(size_t) i];
+                    for (int32_t t = 0; t < 2; ++t) {
+                        const size_t at = (size_t) (t * w.n_out + i);
+                        early += std::memcmp(&got[at], &want[at], sizeof(float)) != 0 ? 1 : 0;
+                    }
+                }
+            });
+        int wrong = seen[0] != 0 ? 1 : 0;
+        for (int32_t i = 1; i < w.n_out; ++i) {
+            wrong += seen[(size_t) i] != 1 ? 1 : 0;
+        }
+        Q4T_CHECK(wrong == 0 && early == 0, "%s: %d rows not said once, %d said before they were there", what.c_str(),
+                  wrong, early.load());
+    }
+    said.clear();
+    try {
+        run({}, [&](int32_t, int32_t) { throw q4::error("computed"); });
+    } catch (const q4::error & e) {
+        said = e.what();
+    }
+    Q4T_CHECK(said == "computed", "%s: \"%s\" caught", what.c_str(), said.c_str());
 }
 
 Q4T_CASE(matrix) {
@@ -770,6 +807,135 @@ Q4T_CASE(matrix) {
     q4_wdesc scaled = w;
     scaled.scale    = 0.5f;
     Q4T_CHECK(refused(scaled, 0, 8, x.data(), 64, 1, 8), "a scale was accepted");
+}
+
+// A row of a kind, of n logits: plain ones; few values, so many alike; zeros of both signs above negative ones; the
+// greatest, the least and the smallest floats; rising; falling; all alike; zeros again, of one sign for a stretch
+std::vector<float> best_row(int kind, int32_t n, q4t::rng & r) {
+    static const float odd[] = {FLT_MAX, -FLT_MAX, 1e-45f, -1e-45f, 0.0f, -0.0f, FLT_MIN, 1.0f};
+    std::vector<float> x((size_t) n);
+    for (int32_t i = 0; i < n; ++i) {
+        const float g = r.normal();
+        x[(size_t) i] = kind == 0   ? g
+                        : kind == 1 ? std::round(g)
+                        : kind == 2 ? (g > 1.0f ? 0.0f : g > 0.0f ? -0.0f : g)
+                        : kind == 3 ? odd[r.range(0, 7)]
+                        : kind == 4 ? (float) i
+                        : kind == 5 ? (float) -i
+                        : kind == 6 ? -2.5f
+                        : g < 1.0f  ? -1.0f
+                                    : (i / 400 % 2 == 0 ? -0.0f : 0.0f);
+    }
+    return x;
+}
+
+Q4T_CASE(best) {
+    const auto same = [](const q4::top_logit & a, const q4::top_logit & b) {
+        return a.id == b.id && std::memcmp(&a.v, &b.v, sizeof a.v) == 0;
+    };
+    q4t::rng        r(12);
+    q4::thread_pool pool(4);
+    q4_row_best     best;  // (one for all rows: nothing is left of the last one)
+    for (int kind = 0; kind < 8; ++kind) {
+        for (const int32_t n : {1, 31, 255, 256, 257, 700, 5000}) {
+            for (const int32_t k : {1, 2, 10, 20, 32}) {
+                const std::string what = "the best " + std::to_string(k) + " of " + std::to_string(n) + ", kind " +
+                                         std::to_string(kind);
+                const std::vector<float>   x = best_row(kind, n, r);
+                std::vector<q4::top_logit> want;
+                for (int32_t i = 0; i < n; ++i) {
+                    want.push_back({x[(size_t) i], i});
+                }
+                std::sort(want.begin(), want.end(), [](const q4::top_logit & a, const q4::top_logit & b) {
+                    return a.v > b.v || (a.v == b.v && a.id < b.id);
+                });
+                // the pieces, in an order of their own
+                std::vector<std::pair<int32_t, int32_t>> pieces;
+                for (int32_t b = 0; b < n;) {
+                    const int32_t e = std::min<int32_t>(n, b + (int32_t) r.range(1, n > 1000 ? 900 : 300));
+                    pieces.push_back({b, e});
+                    b = e;
+                }
+                for (size_t i = pieces.size(); i > 1; --i) {
+                    std::swap(pieces[i - 1], pieces[(size_t) r.range(0, (int64_t) i - 1)]);
+                }
+                const auto right = [&](const char * how) {
+                    bool ok = best.finite() && best.size() == std::min(n, k);
+                    for (int32_t j = 0; ok && j < best.size(); ++j) {
+                        ok = same(best[j], want[(size_t) j]);
+                    }
+                    Q4T_CHECK(ok, "%s, %s: another list", what.c_str(), how);
+                };
+                best.start(k);
+                bool          first = best.so_far().id == -1;
+                q4::top_logit b{0.0f, -1};
+                for (const auto & p : pieces) {
+                    best.take(x.data() + p.first, p.first, p.second - p.first);
+                    for (int32_t i = p.first; i < p.second; ++i) {
+                        const float v = x[(size_t) i];
+                        b             = b.id < 0 || v > b.v || (v == b.v && i < b.id) ? q4::top_logit{v, i} : b;
+                    }
+                    first = first && same(best.so_far(), b);
+                }
+                Q4T_CHECK(first, "%s: not the best so far", what.c_str());
+                right("piece by piece");
+                best.start(k);
+                pool.parallel_for((int64_t) pieces.size(), [&](int64_t b0, int64_t e0) {
+                    for (int64_t i = b0; i < e0; ++i) {
+                        const auto & p = pieces[(size_t) i];
+                        best.take(x.data() + p.first, p.first, p.second - p.first);
+                    }
+                });
+                right("on four threads");
+                // the sampler: a greedy one takes the first, one with top_k the same draws from the list
+                q4::sampler by_row(n), by_list(n);
+                by_row.reset(q4::sampling_params(), 1);
+                Q4T_CHECK(by_row.sample(x.data()) == best[0].id, "%s: a greedy sampler takes another", what.c_str());
+                if (k < n) {
+                    q4::sampling_params sp;
+                    sp.temperature = 1.0f;
+                    sp.top_k       = k;
+                    sp.top_p       = 0.95f;
+                    by_row.reset(sp, 5);
+                    by_list.reset(sp, 5);
+                    bool draws = by_row.top_need() == k;
+                    for (int i = 0; i < 8; ++i) {
+                        draws = draws && by_row.sample(x.data()) == by_list.sample_top(&best[0], (size_t) k);
+                    }
+                    Q4T_CHECK(draws, "%s: other draws from the list", what.c_str());
+                }
+                // a logit that is not finite, in one of the pieces
+                for (const float v : {(float) INFINITY, (float) -INFINITY, (float) NAN, -(float) NAN}) {
+                    std::vector<float> y = x;
+                    y[(size_t) r.range(0, n - 1)] = v;
+                    best.start(k);
+                    for (const auto & p : pieces) {
+                        best.take(y.data() + p.first, p.first, p.second - p.first);
+                    }
+                    Q4T_CHECK(!best.finite(), "%s: %f went unseen", what.c_str(), (double) v);
+                }
+            }
+        }
+    }
+    // small pieces of a rising row, one after another: each changes the list, on four threads at once
+    std::vector<float> x(20000);
+    for (size_t i = 0; i < x.size(); ++i) {
+        x[i] = (float) i;
+    }
+    for (int again = 0; again < 20; ++again) {
+        best.start(32);
+        std::atomic<size_t> next{0};
+        pool.parallel_for(4, [&](int64_t, int64_t) {
+            for (size_t i = next.fetch_add(8); i < x.size(); i = next.fetch_add(8)) {
+                best.take(x.data() + i, (int32_t) i, 8);
+            }
+        });
+        bool ok = best.finite() && best.size() == 32;
+        for (int32_t j = 0; ok && j < 32; ++j) {
+            ok = best[j].id == (int32_t) x.size() - 1 - j;
+        }
+        Q4T_CHECK(ok, "small pieces on four threads: another list");
+    }
 }
 
 // the shapes, scales and types the lane refuses, the expert id its bound rejects, and the null and negative arguments

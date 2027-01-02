@@ -77,8 +77,11 @@ void q4_lane_expert_rows(const q4_lane_layer & l, int32_t expert, const float * 
 // the canonical GPU kernel gives it, whatever the pool. y before r0 and from r1 is not touched. Throws q4::error for a
 // null pointer, a range outside the matrix, strides narrower than a row, and as q4_lane_check does for the matrix.
 // `between`, when there is one, is something else for the calling thread to look after: it calls it before each of its
-// shares of the rows until it returns true, and what it throws is thrown here.
+// shares of the rows until it returns true. `computed(b, e)`, when there is one, is called for each share once its rows
+// b to e are in y, on the thread that computed them. What either throws is thrown here.
 void q4_lane_matrix_rows(const q4_wdesc & w, int32_t r0, int32_t r1, const float * x, int64_t xs, int32_t T, float * y,
-                         int64_t ys, q4::thread_pool * pool = nullptr, const std::function<bool()> & between = {});
+                         int64_t ys, q4::thread_pool * pool = nullptr, const std::function<bool()> & between = {},
+                         const std::function<void(int32_t, int32_t)> & computed = {});
 void q4_lane_matrix_rows(const q4_wdesc & w, int32_t r0, int32_t r1, const float * x, int64_t xs, int32_t T, float * y,
-                         int64_t ys, q4_lane_pool & pool, const std::function<bool()> & between = {});
+                         int64_t ys, q4_lane_pool & pool, const std::function<bool()> & between = {},
+                         const std::function<void(int32_t, int32_t)> & computed = {});

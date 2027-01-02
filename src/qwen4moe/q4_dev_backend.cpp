@@ -39,6 +39,7 @@
 #include "q4_model.h"
 #include "q4_kv_state.h"
 #include "q4_mixed_history.h"
+#include "q4_row_best.h"
 #include "q4_threads.h"
 
 #include <algorithm>
@@ -844,7 +845,7 @@ class dev_backend final : public q4::backend {
                ((n_dev_ > 1 || di0.caps.sched_units() >= 32) && di0.backend == "hip") ||
                (di0.backend == "cuda" && di0.cc >= 60)) &&
               !opt.repeatable && !sharded_head_ && argmax_scratch_ != nullptr) ||
-             (n_dev_ == 1 && bp4_ctrl_ != nullptr) || split_head_);
+             (n_dev_ == 1 && bp4_ctrl_ != nullptr) || split_head_ || host_head_);
         if (mtp_ && n_dev_ == 1) {
             info_.description += ", MTP block";
         }
@@ -1601,10 +1602,13 @@ class dev_backend final : public q4::backend {
                                            (!split_head_ || !all || in.n <= 8);
         int64_t              cap         = std::min<int64_t>(Tc_, opt.chunk > 0 ? opt.chunk : Tc_);
         // the verify step's top-k lists: one step's rows on one head device, every logit finite (else the rows)
-        bool want_top = opt.top_out != nullptr && opt.logits_out != nullptr && !want_argmax && top_ok_ &&
-                        top_out_dev_ != nullptr && opt.top_k >= 1 && opt.top_k <= Q4A_ROW_K && opt.top_k < V &&
-                        opt.logits != q4::logits_mode::none && !split_head_ &&
-                        (!sharded_head_ || parts_[0].head_top_out != nullptr) && (!all || in.n <= top_cap_);
+        // (with rows of the head on the CPU: run_host_head's)
+        bool want_top = opt.top_out != nullptr && opt.logits_out != nullptr && !want_argmax && opt.top_k >= 1 &&
+                        opt.top_k <= Q4A_ROW_K && opt.top_k < V && opt.logits != q4::logits_mode::none &&
+                        (host_head_ ? top_on_ && (!all || in.n <= head_pin_rows_)
+                                    : top_ok_ && top_out_dev_ != nullptr && !split_head_ &&
+                                          (!sharded_head_ || parts_[0].head_top_out != nullptr) &&
+                                          (!all || in.n <= top_cap_));
         bool                 top_live = false;  // the rows' top lists are in top_host_
         std::vector<float>   rows;
         std::vector<int32_t> argmax_rows;
@@ -1847,7 +1851,8 @@ class dev_backend final : public q4::backend {
                     ev_rec_up = ops_->event_record(parts_[0].L);
                 }
                 const auto t_step       = std::chrono::steady_clock::now();
-                const bool stage_argmax = want_argmax && !split_head_ && n_out > 0 && bp4_ctrl_ == nullptr;
+                const bool stage_argmax =
+                    want_argmax && !split_head_ && !host_head_ && n_out > 0 && bp4_ctrl_ == nullptr;
                 const bool step_win_commit =
                     n_dev_ == 1 && !split_head_ && opt.verify_window && want_argmax && win_commit_dev_ != nullptr &&
                     parts_[0].win_storage != nullptr && parts_[0].graphs && T >= 2 && T <= 8 && n_out == T && in.n == T &&
@@ -1869,7 +1874,41 @@ class dev_backend final : public q4::backend {
                     const size_t n_rows = (size_t) q4_dev_forward_sel_rows_ints(m_);
                     ops_->copy(parts_[0].L, sel_pin_, q4_dev_forward_sel_log(parts_[0].f), n_rows * sizeof(int32_t));
                 }
-                if (n_out > 0) {
+                if (n_out > 0 && host_head_) {
+                    std::function<void(const int32_t *)> ahead;
+                    if (opt.draft_next && in.tokens != nullptr && n_out == in.n && can_ahead(seq)) {
+                        ahead = [&](const int32_t * next) { begin_ahead(seq, in.tokens, n_out, next); };
+                    }
+                    // where the caller takes no more than the best of each row, they are kept while it is computed
+                    const int64_t at = all ? done : 0;
+                    const int32_t k  = want_argmax ? 1 : want_top && n_out == (all ? in.n : 1) ? opt.top_k : 0;
+                    q4_row_best * const best = k > 0 ? rows_best(n_out, k) : nullptr;
+                    if (k > 0) {
+                        run_host_head(n_out, host_scratch(n_out), ahead, best);
+                    }
+                    if (want_argmax) {
+                        argmax_rows.resize((size_t) (all ? in.n : 1), -1);
+                        for (int32_t r = 0; r < n_out; ++r) {
+                            argmax_rows[(size_t) (at + r)] = best[r].finite() ? best[r][0].id : -1;
+                        }
+                    } else if (k > 0 && all_finite(best, n_out)) {
+                        top_host_.assign((size_t) n_out * (Q4A_ROW_K + 1), q4a_top{});
+                        for (int32_t r = 0; r < n_out; ++r) {
+                            for (int32_t j = 0; j < k; ++j) {
+                                top_host_[(size_t) r * (Q4A_ROW_K + 1) + (size_t) j] = {best[r][j].v, best[r][j].id};
+                            }
+                        }
+                        top_live = true;
+                    } else {
+                        want_top = false;
+                        rows.resize((size_t) ((all ? in.n : 1) * V));
+                        if (k > 0) {  // a NaN or an infinity: the rows themselves
+                            std::memcpy(rows.data(), host_scratch(n_out), (size_t) (n_out * V) * sizeof(float));
+                        } else {
+                            run_host_head(n_out, rows.data() + at * V, ahead);
+                        }
+                    }
+                } else if (n_out > 0) {
                     if (want_argmax) {
                         int32_t * dst = all ? (argmax_rows.data() + done)
                                             : (argmax_rows.resize(1, -1), argmax_rows.data());
@@ -1933,10 +1972,7 @@ class dev_backend final : public q4::backend {
                     }
                     if (n_out > 0 && !want_argmax && !top_live) {
                         float * dst = all ? rows.data() + done * V : (rows.resize((size_t) V), rows.data());
-                        if (host_head_ && opt.draft_next && in.tokens != nullptr && n_out == in.n && can_ahead(seq)) {
-                            run_host_head(n_out, dst, 0,
-                                          [&](const float * y) { begin_ahead(seq, in.tokens, n_out, y); });
-                        } else if (sharded_head_) {
+                        if (sharded_head_) {
                             run_sharded_head(n_out, dst);
                         } else {
                             ops_->copy(parts_[(size_t) head_dev_].L, dst, parts_[(size_t) head_dev_].f.logits,
@@ -2464,9 +2500,11 @@ class dev_backend final : public q4::backend {
                 float   pick_p = 0.0f;
                 if (host_head_) {
                     run_mtp_step(hp_dev, st, i & 1);
-                    draft_row_.resize((size_t) V);
-                    run_host_head(1, draft_row_.data(), v_draft);
-                    pick_p = pick_draft(draft_row_.data(), v_draft, pick_tok);
+                    head_rows h = queue_head(0, 1, 0);
+                    if (hp_dev.f.share != nullptr) {
+                        hp_dev.f.share->end();
+                    }
+                    pick_p = draft_of(h, v_draft, pick_tok);
                 } else if (!run_mtp_step(hp_dev, st, i & 1, &ha)) {
                     ops_->fill(hp_dev.L, draft_buf_, 0, sizeof(int32_t));
                     ops_->draft_pick(hp_dev.L, ha);
@@ -6597,31 +6635,31 @@ class dev_backend final : public q4::backend {
     // The head with its first rows on the card and the others on the CPU: the head's input comes to the host, and the
     // CPU computes its rows while the card computes and sends its own. Both sides use the canonical arithmetic, with
     // and without --repeatable, so the logits do not depend on how many rows the card had room for.
-    // v_end: only the rows before it (a draft's, choose_draft_vocab), not fewer than the card has; 0: all.
-    // ahead: called once with the card's rows, on this thread, as soon as they have come, or when the CPU is through if
-    // that is earlier. What it queues runs while the CPU is still at its rows. (Not with more rows than go at once.)
-    void run_host_head(int32_t n_out, float * host_dst, int32_t v_end = 0,
-                       const std::function<void(const float *)> & ahead = {}) {
+    // ahead: called once with the likeliest token of each row, as far as it is known when the card's rows have come.
+    // What it queues runs while the CPU is still at its rows. (Not with more rows than go at once.)
+    // best: gets the best logits of each row (rows_best). host_dst is then scratch (host_scratch), which has the rows
+    // only if one of them is not finite, and if they went at once.
+    void run_host_head(int32_t n_out, float * host_dst, const std::function<void(const int32_t *)> & ahead = {},
+                       q4_row_best * best = nullptr) {
         const dev_part & pt = parts_[(size_t) head_dev_];
-        const int64_t    V  = (int64_t) info_.n_vocab;
+        const int64_t    V = (int64_t) info_.n_vocab, nr = pt.head_nr;
         for (int32_t at = 0; at < n_out; at += head_pin_rows_) {
-            const int32_t n  = std::min<int32_t>(head_pin_rows_, n_out - at);
-            head_rows     h  = queue_head(at, n, 0);
-            bool          on = ahead && n == n_out;
+            const int32_t               n    = std::min<int32_t>(head_pin_rows_, n_out - at);
+            head_rows                   h    = queue_head(at, n, 0);
+            const std::function<void()> come = [&] {
+                std::vector<int32_t> next;
+                for (int32_t r = 0; r < n; ++r) {  // of the card's rows, and of those that the CPU has so far
+                    const q4::top_logit a = likeliest(h.y + (int64_t) r * nr, (int32_t) nr);
+                    const q4::top_logit b = best != nullptr ? best[r].so_far() : q4::top_logit{0.0f, -1};
+                    next.push_back(b.id >= 0 && q4_row_best::before(b, a) ? b.id : a.id);
+                }
+                ahead(next.data());
+            };
             if (pt.f.share != nullptr) {
                 pt.f.share->end();  // (the last layer is over: the wait below is short, and so exact)
             }
-            host_head_rows(h, v_end > 0 ? v_end : (int32_t) V, host_dst + (int64_t) at * V,
-                           !on ? std::function<bool()>() : [&] {
-                               if (on && ops_->event_done(h.got_y)) {
-                                   on = false;
-                                   ahead(h.y);
-                               }
-                               return !on;
-                           });
-            if (on) {
-                ahead(h.y);
-            }
+            host_head_rows(h, (int32_t) V, best != nullptr ? host_dst : host_dst + (int64_t) at * V,
+                           ahead && n == n_out ? come : std::function<void()>(), best != nullptr ? best + at : nullptr);
         }
     }
 
@@ -6657,21 +6695,94 @@ class dev_backend final : public q4::backend {
         h.got_y = ops_->event_record(pt.L);
         return h;
     }
-    // The CPU's rows of it, up to r1, and the card's, into rows of the whole vocabulary
-    void host_head_rows(head_rows & h, int32_t r1, float * dst, const std::function<bool()> & between = {}) {
+    // The CPU's rows of it, up to r1, and the card's, into rows of the whole vocabulary. come: called once when the
+    // card's are there, on this thread, between two of its shares of the CPU's rows if it can be. best: see above.
+    void host_head_rows(head_rows & h, int32_t r1, float * dst, const std::function<void()> & come = {},
+                        q4_row_best * best = nullptr) {
         const dev_part & pt = parts_[(size_t) head_dev_];
         const int64_t    E = (int64_t) info_.n_embd, V = (int64_t) info_.n_vocab, nr = pt.head_nr;
+        std::function<bool()>                 between;
+        std::function<void(int32_t, int32_t)> computed;
+        bool                                  there = !come && best == nullptr;  // (nobody waits for the card's rows)
+        const auto                            card  = [&] {
+            there = true;
+            if (come) {
+                come();
+            }
+            for (int32_t r = 0; best != nullptr && r < h.n; ++r) {
+                best[r].take(h.y + (int64_t) r * nr, 0, (int32_t) nr);
+            }
+        };
+        if (!there) {
+            between = [&] {
+                if (!there && ops_->event_done(h.got_y)) {
+                    card();
+                }
+                return there;
+            };
+        }
+        if (best != nullptr) {
+            computed = [&](int32_t b, int32_t e) {
+                for (int32_t r = 0; r < h.n; ++r) {
+                    best[r].take(dst + (int64_t) r * V + b, b, e - b);
+                }
+            };
+        }
         q4_dev_wait(*ops_, h.got_x);
+        const q4_wdesc & w = plan_.host.output;
         if (pt.f.share != nullptr) {  // the threads that computed the experts, which are looking for work
-            q4_lane_matrix_rows(plan_.host.output, (int32_t) nr, r1, h.x, E, h.n, dst, V, pt.f.share->pool(), between);
+            q4_lane_matrix_rows(w, (int32_t) nr, r1, h.x, E, h.n, dst, V, pt.f.share->pool(), between, computed);
         } else {
-            q4_lane_matrix_rows(plan_.host.output, (int32_t) nr, r1, h.x, E, h.n, dst, V, head_pool_.get(), between);
+            q4_lane_matrix_rows(w, (int32_t) nr, r1, h.x, E, h.n, dst, V, head_pool_.get(), between, computed);
         }
         q4_dev_wait(*ops_, h.got_y);
-        for (int32_t r = 0; r < h.n; ++r) {
-            std::memcpy(dst + (int64_t) r * V, h.y + (int64_t) r * nr, (size_t) nr * sizeof(float));
+        if (!there) {
+            card();
+        }
+        if (best == nullptr || !all_finite(best, h.n)) {
+            for (int32_t r = 0; r < h.n; ++r) {
+                std::memcpy(dst + (int64_t) r * V, h.y + (int64_t) r * nr, (size_t) nr * sizeof(float));
+            }
         }
         free_head(h);
+    }
+    static bool all_finite(const q4_row_best * best, int32_t n) {
+        return std::all_of(best, best + n, [](const q4_row_best & b) { return b.finite(); });
+    }
+    // For n rows of which the best k are wanted
+    q4_row_best * rows_best(int32_t n, int32_t k) {
+        static_assert(Q4A_ROW_K <= q4_row_best::K_MAX && Q4A_DRAFT_K <= q4_row_best::K_MAX, "q4_row_best is too short");
+        if ((int32_t) best_.size() < n) {
+            std::vector<q4_row_best>((size_t) n).swap(best_);  // (they cannot be moved)
+        }
+        for (int32_t r = 0; r < n; ++r) {
+            best_[(size_t) r].start(k);
+        }
+        return best_.data();
+    }
+    // Room for the rows that go at once, of n
+    float * host_scratch(int32_t n) {
+        const size_t want = (size_t) std::min(n, head_pin_rows_) * (size_t) info_.n_vocab;
+        if (host_rows_.size() < want) {
+            host_rows_.resize(want);
+        }
+        return host_rows_.data();
+    }
+    // The draft of the one row on its way, from the head's first v rows, as q4k_draft_pick has it: the likeliest id
+    // (the lower one of two alike) and its probability among the ten likeliest; 0 when a logit is not finite.
+    float draft_of(head_rows & h, int32_t v, int32_t & tok) {
+        q4_row_best * const best = rows_best(1, Q4A_DRAFT_K);
+        host_head_rows(h, v, host_scratch(1), {}, best);
+        tok = 0;
+        if (!best->finite()) {
+            return 0.0f;
+        }
+        float sum = 0.0f;
+        for (int32_t j = 0; j < best->size(); ++j) {
+            sum += q4x_expf((*best)[j].v - (*best)[0].v);
+        }
+        tok = (*best)[0].id;
+        return 1.0f / sum;
     }
     void free_head(head_rows & h) {
         ops_->event_free(h.got_x);
@@ -6701,18 +6812,17 @@ class dev_backend final : public q4::backend {
                len % page_cells_ != 0 && !parts_[0].kl.ring_cells && tap_ids_.empty();  // (its cell needs no new page)
     }
 
-    // toks: the step's inputs, after which the sequence ends; y: the card's rows of their logits
-    void begin_ahead(int32_t seq, const int32_t * toks, int32_t n, const float * y) {
-        dev_part &    pt  = parts_[(size_t) head_dev_];
-        seq_t &       S   = seqs_[(size_t) seq];
-        const int32_t nr  = pt.head_nr;
-        int32_t       tok = 0;
-        for (int32_t t = 0; t < n; ++t) {
-            tok = likeliest(y + (int64_t) t * nr, nr);
-            if (t + 1 < n && toks[t + 1] < nr && toks[t + 1] != tok) {
+    // toks: the step's inputs, after which the sequence ends; next: the likeliest token after each of them, of the
+    // card's rows at least
+    void begin_ahead(int32_t seq, const int32_t * toks, int32_t n, const int32_t * next) {
+        dev_part & pt = parts_[(size_t) head_dev_];
+        seq_t &    S  = seqs_[(size_t) seq];
+        for (int32_t t = 0; t + 1 < n; ++t) {
+            if (toks[t + 1] < pt.head_nr && toks[t + 1] != next[t]) {
                 return;  // the input that follows is not what the model writes: the sequence will not end here
             }
         }
+        const int32_t tok = next[n - 1];
         const int64_t len = S.cells.size();
         struct cells_guard {
             q4_cells & c;
@@ -6735,11 +6845,8 @@ class dev_backend final : public q4::backend {
     float take_ahead(int32_t v, int32_t & tok) {
         ahead_t a = std::move(ahead_);
         ahead_    = {};
-        v         = std::max(v, parts_[(size_t) head_dev_].head_nr);
-        draft_row_.resize((size_t) info_.n_vocab);
-        host_head_rows(a.h, v, draft_row_.data());
         ++counters_.drafts_taken;
-        return pick_draft(draft_row_.data(), v, tok);
+        return draft_of(a.h, std::max(v, parts_[(size_t) head_dev_].head_nr), tok);
     }
 
     void drop_ahead() {
@@ -6751,8 +6858,8 @@ class dev_backend final : public q4::backend {
         ahead_ = {};
     }
 
-    // the id of the greatest of a row's first n logits (the first of equal ones)
-    static int32_t likeliest(const float * row, int32_t n) {
+    // the greatest of a row's first n logits (the first of equal ones)
+    static q4::top_logit likeliest(const float * row, int32_t n) {
         constexpr int32_t k  = 16;
         float             m[k];
         std::fill(m, m + k, -std::numeric_limits<float>::infinity());
@@ -6766,7 +6873,7 @@ class dev_backend final : public q4::backend {
             m[0] = std::max(m[0], row[i]);
         }
         const float best = *std::max_element(m, m + k);
-        return (int32_t) std::min<ptrdiff_t>(std::find(row, row + n, best) - row, n - 1);
+        return {best, (int32_t) std::min<ptrdiff_t>(std::find(row, row + n, best) - row, n - 1)};
     }
 
     // ---- what a draft step reads beside the KV pages ----------------------------------------------------------------
@@ -6804,34 +6911,6 @@ class dev_backend final : public q4::backend {
         const q4_step   st           = builder_->build(seqs_[(size_t) seq].cells, si, rec, skip_ple, n_dev_ == 1);
         upload_step_record(pt, st, rec, pt.L, pt.rec_slots[0], skip_ple);
         return st;
-    }
-
-    // The draft of a row of logits as q4k_draft_pick has it: the likeliest id (the lower one of two alike) and its
-    // probability among the ten likeliest.
-    static float pick_draft(const float * row, int32_t n, int32_t & tok) {
-        const auto before = [](const q4a_top & a, const q4a_top & b) {
-            const bool an = std::isnan(a.v), bn = std::isnan(b.v);
-            return an || bn ? (an != bn ? bn : a.id < b.id) : a.v > b.v || (a.v == b.v && a.id < b.id);
-        };
-        q4a_top best[Q4A_DRAFT_K];
-        int32_t k = 0;
-        for (int32_t i = 0; i < n; ++i) {
-            const q4a_top x{row[i], i};
-            if (k == Q4A_DRAFT_K && !before(x, best[k - 1])) {
-                continue;
-            }
-            int32_t at = k < Q4A_DRAFT_K ? k++ : k - 1;
-            for (; at > 0 && before(x, best[at - 1]); --at) {
-                best[at] = best[at - 1];
-            }
-            best[at] = x;
-        }
-        float sum = 0.0f;
-        for (int32_t j = 0; j < k; ++j) {
-            sum += q4x_expf(best[j].v - best[0].v);
-        }
-        tok = k > 0 ? best[0].id : 0;
-        return 1.0f / sum;
     }
 
     void run_sharded_head(int32_t n_out, float * host_dst) {
@@ -7835,7 +7914,8 @@ class dev_backend final : public q4::backend {
     std::unique_ptr<q4_expert_tiers> tiers_;
     std::unique_ptr<q4_kv_pages>     pages_;
     std::unique_ptr<q4::thread_pool> step_pool_;
-    std::vector<float>               draft_row_;           // a draft's logits, with rows of the head on the CPU
+    std::vector<float>               host_rows_;           // rows of logits of which only the best are wanted
+    std::vector<q4_row_best>         best_;                // ... these (rows_best)
     ahead_t                          ahead_;               // the draft under way before its token is known
     std::unique_ptr<q4::thread_pool> head_pool_;           // the CPU's rows of the output head (run_host_head)
     bool                             host_head_  = false;  // the CPU computes the head's last rows (sharded_head_ too)

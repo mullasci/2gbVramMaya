@@ -1,9 +1,9 @@
 // Project Maya - qwen4moe
 //
 // q4_real_window.cpp: drafting on a card without room, tests/qwen4moe/q4t_window.h on a real card: verify windows that
-// note the drafts' changes, an MTP block whose head is shared with the CPU, and drafts begun before their token is
-// known. On the tiny models of bench/qwen4moe. A CTest on a CUDA build (q4_gpu_test_window_device,
-// cmake/qwen4moe.cmake).
+// note the drafts' changes, an MTP block whose head is shared with the CPU, drafts begun before their token is known,
+// and what is picked from that head's rows. On the tiny models of bench/qwen4moe. A CTest on a CUDA build
+// (q4_gpu_test_window_device, cmake/qwen4moe.cmake).
 // usage: q4_real_window [--skip-if-no-device]. exit 1 on a failed check, 77 when nothing was tested.
 
 #include "q4_backend.h"
@@ -40,6 +40,7 @@ int main(int argc, char ** argv) {
         try {
             q4t::window_cases(file, rep);
             q4t::ahead_cases(file, rep);
+            q4t::picks_cases(file, rep);
         } catch (const std::exception & e) {
             rep.check(false, std::string(name) + " threw: " + e.what());
         }

@@ -5,7 +5,8 @@
 //      the same inputs appended one at a time (also after a restore point); greedy equality of drafting rests on it
 //   2. a fake backend with drafts (right, wrong, mixed): drafting on and off write the same tokens, LP and finish,
 //      at every window, with end ids, max_new, stop ids, the thinking budget, starts=, restore points taken while
-//      writing, a follow-up that reuses the state; no restore point is leaked; DP / DONE fields add up
+//      writing, a follow-up that reuses the state; no restore point is leaked; DP / DONE fields add up. The same
+//      answers from a backend that gives the likeliest ids or the top lists instead of the rows
 //   3. prompt lookup on a fake whose rows depend on the last input alone (a text that repeats): equal tokens, drafts
 //      kept
 //   4. sampling: a seed repeats its answer with drafts; sampled drafting is rejection sampling over the target's p
@@ -27,6 +28,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -206,6 +208,8 @@ class draft_fake final : public q4::backend {
     uint64_t             wrong_until = UINT64_MAX;  // the proposals after this one are right
     bool                 ngram       = false;
     bool                 nan_wrong   = false;  // the row read after a spoiled draft is NaN (its row is never used)
+    bool                 picks       = false;  // it gives ids and top lists where it is asked for them (give_picks)
+    uint64_t             id_steps = 0, list_steps = 0, row_steps = 0;
     bool                 batch_mismatch = false; // flip greedy argmax on multi-token verify batch (#2291)
     uint64_t             drafted = 0, draft_calls = 0;
     std::set<std::pair<size_t, int32_t>> spoiled;  // (position, token) of every spoiled draft
@@ -286,7 +290,57 @@ class draft_fake final : public q4::backend {
     void rp_write(int32_t r, std::vector<uint8_t> & o) const override { inner.rp_write(r, o); }
     q4::restore_point rp_read(const uint8_t * d, size_t n) override { return inner.rp_read(d, n); }
 
+    // argmax_out and top_out from the rows, as backend.h has them
+    q4::append_result give_picks(int32_t seq, const q4::seq_input & in, const q4::append_options & opt) {
+        std::vector<float>       rows;
+        const q4::append_options o = [&] {
+            auto x       = opt;
+            x.argmax_out = nullptr;
+            x.top_out    = nullptr;
+            x.logits_out = &rows;
+            return x;
+        }();
+        const q4::append_result r = append(seq, in, o);
+        std::vector<q4::top_logit> lists;
+        bool                       finite = true;
+        for (size_t at = 0; at < rows.size(); at += V) {
+            std::vector<q4::top_logit> l;
+            bool                       ok = true;
+            for (size_t i = 0; i < V; ++i) {
+                ok = ok && std::isfinite(rows[at + i]);
+                l.push_back({rows[at + i], (int32_t) i});
+            }
+            if (ok) {
+                std::sort(l.begin(), l.end(), [](const q4::top_logit & a, const q4::top_logit & b) {
+                    return a.v > b.v || (a.v == b.v && a.id < b.id);
+                });
+            }
+            if (opt.argmax_out) {
+                opt.argmax_out->push_back(ok ? l[0].id : -1);
+            } else {
+                lists.insert(lists.end(), l.begin(), l.begin() + opt.top_k);
+            }
+            finite = finite && ok;
+        }
+        if (opt.argmax_out) {
+            ++id_steps;
+        } else if (finite) {
+            ++list_steps;
+            opt.logits_out->clear();
+            *opt.top_out = std::move(lists);
+        } else {
+            ++row_steps;
+            opt.top_out->clear();
+            *opt.logits_out = std::move(rows);
+        }
+        return r;
+    }
+
     q4::append_result append(int32_t seq, const q4::seq_input & in, const q4::append_options & opt) override {
+        if (picks && opt.logits != q4::logits_mode::none &&
+            (opt.argmax_out || (opt.top_out && opt.top_k > 0 && opt.top_k <= 32))) {
+            return give_picks(seq, in, opt);
+        }
         steps.push_back({in.n, asked, opt.draft_next, true});
         asked = 0;
         if (ms_first > 0.0) {
@@ -616,6 +670,79 @@ void test_draft_next() {
             }
         }
     }
+}
+
+// A backend that gives the likeliest ids to a greedy request and the top lists to one with a top_k of 32 or less: the
+// answers that whole rows give, and their drafts kept. A row that is not finite ends an answer where it does with rows.
+// A request that reads more of a row gets the rows.
+void test_fake_picks() {
+    enum { IDS, LISTS, ROWS };
+    const std::pair<const char *, int> reqs[] = {
+        {"", IDS},
+        {"think_end=3 think_budget=7", IDS},
+        {"temperature=1 top_k=20 top_p=0.95 seed=7", LISTS},
+        {"temperature=1.4 top_k=1 seed=8", LISTS},
+        {"temperature=0.9 top_k=32 min_p=0.02 seed=9", LISTS},
+        {"temperature=1 top_k=20 seed=10 think_end=3 think_budget=5", LISTS},
+        {"temperature=1 top_k=33 seed=11", ROWS},
+        {"temperature=1 top_p=0.9 seed=12", ROWS},
+        {"logprobs=3", ROWS},
+        {"temperature=1 top_k=20 seed=13 logprobs=2", ROWS},
+        {"penalty_repeat=1.3 penalty_last_n=8", ROWS},
+        {"temperature=1 top_k=20 seed=14 penalty_repeat=1.3", ROWS},
+        {"logit_bias=7:2.5", ROWS},
+        {"starts=44,45;44,46,47", ROWS},
+        {"temperature=1 top_k=20 seed=15 starts=44,45;44,46,47", ROWS},
+    };
+    uint64_t ids = 0, lists = 0, kept = 0;
+    size_t   written = 0;
+    for (const auto & q : reqs) {
+        const char * const keys = q.first;
+        for (int wrong : {0, 1, 3}) {
+            for (const char * spec : {" spec=1", " spec=2", " spec=5"}) {
+                for (int64_t nan_at : {-1, 13}) {
+                    reply r[2];
+                    for (const bool picks : {false, true}) {
+                        draft_fake be(q4test::fake_options(), 8);
+                        be.picks                    = picks;
+                        be.info_.fast_greedy_argmax = picks;
+                        be.wrong_every              = wrong;
+                        be.inner.nan_at             = nan_at;
+                        session s(be, fake_opts(true, false));
+                        for (const ids_t & p : {ids_t{10, 20, 30, 40, 50, 60}, ids_t{11, 21, 31, 41, 51}}) {
+                            const reply a = s.ask(gen_line(30, p, std::string(keys) + spec));
+                            r[picks].T.insert(r[picks].T.end(), a.T.begin(), a.T.end());
+                            r[picks].lp.insert(r[picks].lp.end(), a.lp.begin(), a.lp.end());
+                            r[picks].done.push_back(a.ok ? a.finish() + " " + std::to_string(a.kept()) + " of " +
+                                                               std::to_string(a.offered())
+                                                         : "no end");
+                            r[picks].err.push_back(std::to_string(a.err.size()));
+                            kept += picks ? (uint64_t) std::max<int64_t>(0, a.kept()) : 0;
+                        }
+                        ids += be.id_steps;
+                        lists += be.list_steps;
+                        const int want = picks ? q.second : ROWS;
+                        CHECKF(want == IDS     ? be.id_steps > 0 && be.list_steps + be.row_steps == 0
+                               : want == LISTS ? be.id_steps == 0 && be.list_steps > 0
+                                               : be.id_steps + be.list_steps + be.row_steps == 0,
+                               "picks of \"%s\"%s: %llu steps with ids, %llu with lists, %llu with rows", keys, spec,
+                               (unsigned long long) be.id_steps, (unsigned long long) be.list_steps,
+                               (unsigned long long) be.row_steps);
+                    }
+                    written += r[0].T.size();
+                    CHECKF(r[0].T == r[1].T && r[0].done == r[1].done && r[0].err == r[1].err && r[0].lp == r[1].lp,
+                           "picks of \"%s\"%s, a wrong draft every %d, NaN at %lld: %s (%s, %s) vs %s (%s, %s)", keys,
+                           spec, wrong, (long long) nan_at, str(r[1].T).c_str(), r[1].done[0].c_str(),
+                           r[1].done[1].c_str(), str(r[0].T).c_str(), r[0].done[0].c_str(), r[0].done[1].c_str());
+                }
+            }
+        }
+    }
+    CHECKF(ids > 200 && lists > 400 && kept > 300 && written > 2000,
+           "picks: %llu steps with ids, %llu with lists, %llu drafts kept, %zu tokens", (unsigned long long) ids,
+           (unsigned long long) lists, (unsigned long long) kept, written);
+    std::printf("fake picks: %llu steps with ids and %llu with top lists, the answers of whole rows\n",
+                (unsigned long long) ids, (unsigned long long) lists);
 }
 
 // restore points taken while writing (snapshot_written) and a follow-up that goes on from the written text: the
@@ -1415,6 +1542,7 @@ int main() {
     test_fake_mtp();
     test_draft_next();
     test_len_by_rate();
+    test_fake_picks();
     test_fake_points();
     test_fake_nan();
     test_fake_lookup();
